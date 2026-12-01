@@ -1,0 +1,642 @@
+//! Motor de efectos. Los efectos portados reproducen la matemática de
+//! `luminargb/effects.py`; los nuevos (audio, núcleos, termómetro doble y ciclo
+//! solar) usan las entradas extra de [`Inputs`].
+
+use serde::{Deserialize, Serialize};
+
+use crate::color::{Rgb, kelvin_to_rgb, thermal_color};
+
+pub const DEFAULT_PRIMARY: Rgb = Rgb::new(0, 240, 255);
+pub const DEFAULT_SECONDARY: Rgb = Rgb::new(255, 0, 85);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EffectKind {
+    Static,
+    Off,
+    Breathe,
+    HyperRainbow,
+    LavaFlow,
+    ElectricLightning,
+    NeonHorizon,
+    AuroraBorealis,
+    ThermalReactive,
+    LoadReactive,
+    AudioSpectrum,
+    AudioPulse,
+    CoreMap,
+    DualThermo,
+    SolarCycle,
+}
+
+impl EffectKind {
+    pub const ALL: [EffectKind; 15] = [
+        EffectKind::Static,
+        EffectKind::Off,
+        EffectKind::Breathe,
+        EffectKind::HyperRainbow,
+        EffectKind::LavaFlow,
+        EffectKind::ElectricLightning,
+        EffectKind::NeonHorizon,
+        EffectKind::AuroraBorealis,
+        EffectKind::ThermalReactive,
+        EffectKind::LoadReactive,
+        EffectKind::AudioSpectrum,
+        EffectKind::AudioPulse,
+        EffectKind::CoreMap,
+        EffectKind::DualThermo,
+        EffectKind::SolarCycle,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            EffectKind::Static => "Color fijo",
+            EffectKind::Off => "Apagado",
+            EffectKind::Breathe => "Respiración",
+            EffectKind::HyperRainbow => "Arcoíris",
+            EffectKind::LavaFlow => "Magma",
+            EffectKind::ElectricLightning => "Rayos",
+            EffectKind::NeonHorizon => "Láseres neón",
+            EffectKind::AuroraBorealis => "Aurora",
+            EffectKind::ThermalReactive => "Temperatura CPU",
+            EffectKind::LoadReactive => "Carga CPU",
+            EffectKind::AudioSpectrum => "Audio · espectro",
+            EffectKind::AudioPulse => "Audio · pulso",
+            EffectKind::CoreMap => "Mapa de núcleos",
+            EffectKind::DualThermo => "Termómetro doble",
+            EffectKind::SolarCycle => "Ciclo solar",
+        }
+    }
+
+    pub fn icon(self) -> &'static str {
+        match self {
+            EffectKind::Static => "💡",
+            EffectKind::Off => "🌙",
+            EffectKind::Breathe => "🫁",
+            EffectKind::HyperRainbow => "🌈",
+            EffectKind::LavaFlow => "🌋",
+            EffectKind::ElectricLightning => "⚡",
+            EffectKind::NeonHorizon => "🌴",
+            EffectKind::AuroraBorealis => "🌌",
+            EffectKind::ThermalReactive => "🌡️",
+            EffectKind::LoadReactive => "📊",
+            EffectKind::AudioSpectrum => "🎵",
+            EffectKind::AudioPulse => "🥁",
+            EffectKind::CoreMap => "🧮",
+            EffectKind::DualThermo => "🌡️",
+            EffectKind::SolarCycle => "🌅",
+        }
+    }
+
+    pub fn needs_audio(self) -> bool {
+        matches!(self, EffectKind::AudioSpectrum | EffectKind::AudioPulse)
+    }
+
+    pub fn needs_telemetry(self) -> bool {
+        matches!(
+            self,
+            EffectKind::ThermalReactive
+                | EffectKind::LoadReactive
+                | EffectKind::CoreMap
+                | EffectKind::DualThermo
+        )
+    }
+
+    /// Efectos cuyo fotograma no cambia con el paso del tiempo.
+    pub fn is_static(self) -> bool {
+        matches!(self, EffectKind::Static | EffectKind::Off)
+    }
+
+    /// Efectos que cambian muy despacio (se refrescan ~1 vez por segundo).
+    pub fn is_slow(self) -> bool {
+        matches!(
+            self,
+            EffectKind::ThermalReactive | EffectKind::DualThermo | EffectKind::SolarCycle
+        )
+    }
+
+    pub fn uses_secondary(self) -> bool {
+        !matches!(
+            self,
+            EffectKind::Static
+                | EffectKind::Off
+                | EffectKind::HyperRainbow
+                | EffectKind::LavaFlow
+                | EffectKind::ThermalReactive
+                | EffectKind::DualThermo
+                | EffectKind::SolarCycle
+                | EffectKind::CoreMap
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EffectConfig {
+    pub kind: EffectKind,
+    pub primary: Rgb,
+    pub secondary: Rgb,
+    /// 1–100
+    pub speed: u8,
+    /// 0–100
+    pub brightness: u8,
+    /// 1–100, solo para efectos de audio.
+    pub sensitivity: u8,
+}
+
+impl Default for EffectConfig {
+    fn default() -> Self {
+        Self {
+            kind: EffectKind::Static,
+            primary: DEFAULT_PRIMARY,
+            secondary: DEFAULT_SECONDARY,
+            speed: 50,
+            brightness: 100,
+            sensitivity: 50,
+        }
+    }
+}
+
+impl EffectConfig {
+    pub fn normalized(mut self) -> Self {
+        self.speed = self.speed.clamp(1, 100);
+        self.brightness = self.brightness.min(100);
+        self.sensitivity = self.sensitivity.clamp(1, 100);
+        self
+    }
+
+    /// Intervalo entre fotogramas (segundos), igual que la versión Python.
+    pub fn frame_interval(&self) -> f64 {
+        (0.065 - self.speed as f64 / 2800.0).max(0.030)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeviceKind {
+    Motherboard,
+    Dram,
+    Gpu,
+    Cooler,
+    LedStrip,
+    Keyboard,
+    Mouse,
+    Mousemat,
+    Headset,
+    Other,
+}
+
+impl DeviceKind {
+    /// Dispositivos en bus SMBus/I²C, que conviene refrescar despacio.
+    pub fn is_smbus(self) -> bool {
+        matches!(
+            self,
+            DeviceKind::Dram | DeviceKind::Motherboard | DeviceKind::Gpu
+        )
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ZoneLayout {
+    pub name: String,
+    pub leds: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DeviceLayout {
+    /// Índice estable del dispositivo (orden de OpenRGB).
+    pub index: usize,
+    pub name: String,
+    pub kind: DeviceKind,
+    pub leds: usize,
+    pub zones: Vec<ZoneLayout>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Telemetry {
+    pub cpu_temp: f64,
+    pub gpu_temp: f64,
+    pub ram_temp: f64,
+    /// 0–100
+    pub cpu_load: f64,
+    /// 0–100 por hilo lógico.
+    pub core_loads: Vec<f64>,
+    pub ram_used_gib: f64,
+    pub ram_total_gib: f64,
+}
+
+pub const AUDIO_BANDS: usize = 16;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct AudioLevels {
+    /// Energía normalizada (0–1) por banda, de graves a agudos.
+    pub bands: [f32; AUDIO_BANDS],
+    /// Energía de graves (0–1).
+    pub bass: f32,
+}
+
+/// Entradas externas para un fotograma.
+#[derive(Clone, Debug, Default)]
+pub struct Inputs {
+    pub telemetry: Telemetry,
+    pub audio: AudioLevels,
+    /// Minutos desde la medianoche, hora local.
+    pub minutes_of_day: f64,
+    /// Patrones (minúsculas) de nombres de zona que siguen la temperatura de la GPU.
+    pub gpu_zone_patterns: Vec<String>,
+}
+
+fn custom_or_default(color: Rgb, sentinel: Rgb, fallback: Rgb) -> Rgb {
+    if color == sentinel { fallback } else { color }
+}
+
+/// Calcula el fotograma completo de un dispositivo.
+pub fn render_device(
+    cfg: &EffectConfig,
+    dev: &DeviceLayout,
+    step: u64,
+    inputs: &Inputs,
+) -> Vec<Rgb> {
+    let n = dev.leds;
+    let di = dev.index;
+    match cfg.kind {
+        EffectKind::Static => vec![cfg.primary.with_brightness(cfg.brightness as i32); n],
+        EffectKind::Off => vec![Rgb::BLACK; n],
+        EffectKind::Breathe => breathe(cfg, n, step),
+        EffectKind::HyperRainbow => hyper_rainbow(cfg, di, n, step),
+        EffectKind::LavaFlow => lava_flow(cfg, di, n, step),
+        EffectKind::ElectricLightning => electric_lightning(cfg, di, n, step),
+        EffectKind::NeonHorizon => neon_horizon(cfg, di, n, step),
+        EffectKind::AuroraBorealis => aurora_borealis(cfg, di, n, step),
+        EffectKind::ThermalReactive => {
+            vec![thermal_color(inputs.telemetry.cpu_temp).with_brightness(cfg.brightness as i32); n]
+        }
+        EffectKind::LoadReactive => load_reactive(cfg, n, inputs.telemetry.cpu_load),
+        EffectKind::AudioSpectrum => audio_spectrum(cfg, n, &inputs.audio),
+        EffectKind::AudioPulse => audio_pulse(cfg, di, n, &inputs.audio),
+        EffectKind::CoreMap => core_map(cfg, di, n, &inputs.telemetry.core_loads),
+        EffectKind::DualThermo => dual_thermo(cfg, dev, inputs),
+        EffectKind::SolarCycle => solar_cycle(cfg, n, inputs.minutes_of_day),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Efectos portados de Python
+
+fn breathe(cfg: &EffectConfig, n: usize, step: u64) -> Vec<Rgb> {
+    let speed = cfg.speed as f64 / 100.0;
+    let phase = (step as f64 * 0.05 * speed).sin();
+    let t = (phase + 1.0) / 2.0;
+    vec![
+        cfg.primary
+            .lerp(cfg.secondary, t)
+            .with_brightness(cfg.brightness as i32);
+        n
+    ]
+}
+
+fn hyper_rainbow(cfg: &EffectConfig, di: usize, n: usize, step: u64) -> Vec<Rgb> {
+    let speed = (cfg.speed as f64 / 100.0) * 0.03;
+    let base = step as f64 * speed + di as f64 * 0.15;
+    (0..n)
+        .map(|i| {
+            let hue = (base + i as f64 / n.max(1) as f64).rem_euclid(1.0);
+            Rgb::from_hsv(hue, 1.0, 1.0).with_brightness(cfg.brightness as i32)
+        })
+        .collect()
+}
+
+fn lava_flow(cfg: &EffectConfig, di: usize, n: usize, step: u64) -> Vec<Rgb> {
+    let speed = (cfg.speed as f64 / 100.0) * 0.035;
+    let vermilion = Rgb::new(255, 24, 0);
+    let orange = Rgb::new(255, 102, 0);
+    let amber = Rgb::new(255, 190, 20);
+    let crust = Rgb::new(32, 6, 2);
+    let s = step as f64;
+    (0..n)
+        .map(|i| {
+            let fi = i as f64;
+            let w1 = (s * speed + fi * 0.28 + di as f64 * 0.45).sin();
+            let w2 = (s * speed * 0.65 - fi * 0.15).cos();
+            let flow = (w1 + w2 + 2.0) / 4.0;
+            let c = if flow < 0.35 {
+                crust.lerp(vermilion, flow / 0.35)
+            } else if flow < 0.75 {
+                vermilion.lerp(orange, (flow - 0.35) / 0.40)
+            } else {
+                orange.lerp(amber, (flow - 0.75) / 0.25)
+            };
+            c.with_brightness(cfg.brightness as i32)
+        })
+        .collect()
+}
+
+/// Generador pseudoaleatorio determinista (splitmix64).
+fn hash64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
+fn electric_lightning(cfg: &EffectConfig, di: usize, n: usize, step: u64) -> Vec<Rgb> {
+    let period = (30 - (cfg.speed as f64 / 4.0) as i64).max(5) as u64;
+    let cycle = (step + di as u64 * 3) % period;
+    let strike = cycle < 3;
+    let white = Rgb::WHITE;
+    let deep_blue = custom_or_default(cfg.primary, DEFAULT_PRIMARY, Rgb::new(10, 40, 220));
+    let background = Rgb::new(12, 28, 90);
+    let decay = (1.0 - cycle as f64 / 3.0).max(0.0);
+    let center = if n == 0 {
+        0
+    } else {
+        (hash64(step / period + di as u64) % n as u64) as usize
+    };
+    let br = cfg.brightness as f64;
+    (0..n)
+        .map(|i| {
+            if strike {
+                let dist = i.abs_diff(center);
+                if dist == 0 {
+                    return white.with_brightness((br * decay) as i32);
+                }
+                if dist <= 2 {
+                    return deep_blue
+                        .lerp(white, 0.6)
+                        .with_brightness((br * decay * 0.8) as i32);
+                }
+            }
+            background.with_brightness(cfg.brightness as i32)
+        })
+        .collect()
+}
+
+fn neon_horizon(cfg: &EffectConfig, di: usize, n: usize, step: u64) -> Vec<Rgb> {
+    let speed = (cfg.speed as f64 / 100.0) * 0.14;
+    let night = Rgb::new(10, 4, 24);
+    let beam_a = custom_or_default(cfg.primary, DEFAULT_PRIMARY, Rgb::new(0, 245, 212));
+    let beam_b = custom_or_default(cfg.secondary, DEFAULT_SECONDARY, Rgb::new(247, 37, 133));
+    let clash = Rgb::new(240, 220, 255);
+    let span = n.max(1) as f64;
+    let s = step as f64;
+    let pos_a = (s * speed + di as f64 * 1.7).rem_euclid(span);
+    let pos_b = span - 1.0 - (s * speed * 1.15 + di as f64 * 2.1).rem_euclid(span);
+    (0..n)
+        .map(|i| {
+            let fi = i as f64;
+            let ia = (1.0 - (fi - pos_a).abs() / 2.6).max(0.0);
+            let ib = (1.0 - (fi - pos_b).abs() / 2.6).max(0.0);
+            let mut c = night.lerp(beam_a, ia).lerp(beam_b, ib);
+            if ia > 0.4 && ib > 0.4 {
+                c = c.lerp(clash, ((ia + ib) * 0.6).min(1.0));
+            }
+            c.with_brightness(cfg.brightness as i32)
+        })
+        .collect()
+}
+
+fn aurora_borealis(cfg: &EffectConfig, di: usize, n: usize, step: u64) -> Vec<Rgb> {
+    let speed = (cfg.speed as f64 / 100.0) * 0.04;
+    let sky = Rgb::new(4, 14, 28);
+    let green = custom_or_default(cfg.primary, DEFAULT_PRIMARY, Rgb::new(16, 245, 140));
+    let cyan = Rgb::new(0, 205, 255);
+    let violet = custom_or_default(cfg.secondary, DEFAULT_SECONDARY, Rgb::new(140, 20, 255));
+    let s = step as f64;
+    (0..n)
+        .map(|i| {
+            let fi = i as f64;
+            let curtain = (s * speed + fi * 0.32 + di as f64 * 0.7).sin();
+            let shimmer = (s * speed * 1.9 - fi * 0.45).cos();
+            let intensity = ((curtain + shimmer + 2.0) / 4.0).powf(1.4).clamp(0.0, 1.0);
+            let shift = ((s * speed * 0.5 + fi * 0.1).sin() + 1.0) / 2.0;
+            let ribbon = if shift < 0.5 {
+                green.lerp(cyan, shift * 2.0)
+            } else {
+                cyan.lerp(violet, (shift - 0.5) * 2.0)
+            };
+            sky.lerp(ribbon, 0.20 + 0.80 * intensity)
+                .with_brightness(cfg.brightness as i32)
+        })
+        .collect()
+}
+
+fn load_reactive(cfg: &EffectConfig, n: usize, load: f64) -> Vec<Rgb> {
+    let active = ((load / 100.0) * n as f64).round_ties_even() as usize;
+    let on = cfg.primary.with_brightness(cfg.brightness as i32);
+    let dim = cfg.secondary.with_brightness(cfg.brightness as i32);
+    (0..n).map(|i| if i < active { on } else { dim }).collect()
+}
+
+// ---------------------------------------------------------------------------
+// Efectos nuevos
+
+fn audio_spectrum(cfg: &EffectConfig, n: usize, audio: &AudioLevels) -> Vec<Rgb> {
+    let gain = 0.5 + cfg.sensitivity as f64 / 100.0;
+    (0..n)
+        .map(|i| {
+            let pos = if n > 1 {
+                i as f64 / (n - 1) as f64
+            } else {
+                0.0
+            };
+            let band = ((pos * AUDIO_BANDS as f64) as usize).min(AUDIO_BANDS - 1);
+            let level = (audio.bands[band] as f64 * gain).clamp(0.0, 1.0);
+            let base = cfg.primary.lerp(cfg.secondary, pos);
+            base.scale(0.04 + 0.96 * level)
+                .with_brightness(cfg.brightness as i32)
+        })
+        .collect()
+}
+
+fn audio_pulse(cfg: &EffectConfig, di: usize, n: usize, audio: &AudioLevels) -> Vec<Rgb> {
+    let gain = 0.5 + cfg.sensitivity as f64 / 100.0;
+    let bass = (audio.bass as f64 * gain).clamp(0.0, 1.0);
+    // Los agudos dan un brillo extra a dispositivos alternos.
+    let highs = audio.bands[AUDIO_BANDS / 2..]
+        .iter()
+        .copied()
+        .fold(0.0_f32, f32::max) as f64;
+    let mut c = Rgb::BLACK.lerp(cfg.primary, 0.08 + 0.92 * bass);
+    if bass > 0.85 {
+        c = c.lerp(cfg.secondary, (bass - 0.85) / 0.15);
+    }
+    if di % 2 == 1 {
+        c = c.lerp(cfg.secondary, (highs * gain * 0.5).clamp(0.0, 0.5));
+    }
+    vec![c.with_brightness(cfg.brightness as i32); n]
+}
+
+/// Paleta de carga: reposo azul oscuro → cian → amarillo → rojo.
+fn load_heat(load: f64) -> Rgb {
+    let idle = Rgb::new(0, 10, 40);
+    let cool = Rgb::new(0, 200, 255);
+    let warm = Rgb::new(255, 200, 0);
+    let hot = Rgb::new(255, 20, 0);
+    let t = (load / 100.0).clamp(0.0, 1.0);
+    if t < 0.15 {
+        idle.lerp(cool, t / 0.15)
+    } else if t < 0.6 {
+        cool.lerp(warm, (t - 0.15) / 0.45)
+    } else {
+        warm.lerp(hot, (t - 0.6) / 0.4)
+    }
+}
+
+fn core_map(cfg: &EffectConfig, di: usize, n: usize, cores: &[f64]) -> Vec<Rgb> {
+    if cores.is_empty() {
+        return vec![load_heat(0.0).with_brightness(cfg.brightness as i32); n];
+    }
+    let nc = cores.len();
+    (0..n)
+        .map(|i| {
+            // Cada dispositivo empieza en un núcleo distinto para que no se vean idénticos.
+            let idx = (i * nc / n.max(1) + di * 7) % nc;
+            load_heat(cores[idx]).with_brightness(cfg.brightness as i32)
+        })
+        .collect()
+}
+
+fn ram_color(celsius: f64) -> Rgb {
+    // La RAM trabaja más fría: se reescala 25–60 °C al rango de la CPU.
+    thermal_color(40.0 + (celsius - 30.0) * (45.0 / 25.0))
+}
+
+fn dual_thermo(cfg: &EffectConfig, dev: &DeviceLayout, inputs: &Inputs) -> Vec<Rgb> {
+    let t = &inputs.telemetry;
+    let br = cfg.brightness as i32;
+    let cpu = thermal_color(t.cpu_temp).with_brightness(br);
+    let gpu = thermal_color(t.gpu_temp).with_brightness(br);
+    match dev.kind {
+        DeviceKind::Dram => vec![ram_color(t.ram_temp).with_brightness(br); dev.leds],
+        DeviceKind::Gpu | DeviceKind::Mousemat | DeviceKind::Mouse => vec![gpu; dev.leds],
+        DeviceKind::Motherboard if !dev.zones.is_empty() => {
+            let mut out = Vec::with_capacity(dev.leds);
+            for z in &dev.zones {
+                let name = z.name.to_lowercase();
+                let is_gpu = inputs
+                    .gpu_zone_patterns
+                    .iter()
+                    .any(|p| name.contains(p.as_str()));
+                out.extend(std::iter::repeat_n(if is_gpu { gpu } else { cpu }, z.leds));
+            }
+            out.resize(dev.leds, cpu);
+            out
+        }
+        _ => vec![cpu; dev.leds],
+    }
+}
+
+/// Temperatura de color según la hora local. Devuelve (Kelvin, factor de brillo).
+pub fn solar_profile(minutes: f64) -> (f64, f64) {
+    let h = (minutes / 60.0).rem_euclid(24.0);
+    // Puntos clave (hora, K, brillo); interpolación lineal entre ellos.
+    const KEYS: [(f64, f64, f64); 8] = [
+        (0.0, 1800.0, 0.35),
+        (5.5, 1800.0, 0.35),
+        (7.0, 3500.0, 0.7),
+        (9.0, 5500.0, 1.0),
+        (16.0, 6000.0, 1.0),
+        (19.0, 3500.0, 0.8),
+        (21.5, 2200.0, 0.5),
+        (24.0, 1800.0, 0.35),
+    ];
+    for w in KEYS.windows(2) {
+        let (h0, k0, b0) = w[0];
+        let (h1, k1, b1) = w[1];
+        if h >= h0 && h <= h1 {
+            let f = if h1 > h0 { (h - h0) / (h1 - h0) } else { 0.0 };
+            return (k0 + (k1 - k0) * f, b0 + (b1 - b0) * f);
+        }
+    }
+    (1800.0, 0.35)
+}
+
+fn solar_cycle(cfg: &EffectConfig, n: usize, minutes: f64) -> Vec<Rgb> {
+    let (k, b) = solar_profile(minutes);
+    vec![
+        kelvin_to_rgb(k)
+            .scale(b)
+            .with_brightness(cfg.brightness as i32);
+        n
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dev(index: usize, leds: usize) -> DeviceLayout {
+        DeviceLayout {
+            index,
+            name: "t".into(),
+            kind: DeviceKind::LedStrip,
+            leds,
+            zones: vec![],
+        }
+    }
+
+    #[test]
+    fn every_effect_fills_all_leds() {
+        let inputs = Inputs {
+            telemetry: Telemetry {
+                core_loads: vec![10.0; 32],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        for kind in EffectKind::ALL {
+            let cfg = EffectConfig {
+                kind,
+                ..Default::default()
+            };
+            for leds in [0, 1, 8, 30, 132] {
+                let f = render_device(&cfg, &dev(2, leds), 123, &inputs);
+                assert_eq!(f.len(), leds, "{kind:?} con {leds} LEDs");
+            }
+        }
+    }
+
+    #[test]
+    fn dual_thermo_splits_zones() {
+        let d = DeviceLayout {
+            index: 0,
+            name: "mb".into(),
+            kind: DeviceKind::Motherboard,
+            leds: 5,
+            zones: vec![
+                ZoneLayout {
+                    name: "Aura Mainboard".into(),
+                    leds: 2,
+                },
+                ZoneLayout {
+                    name: "Addressable 2".into(),
+                    leds: 3,
+                },
+            ],
+        };
+        let inputs = Inputs {
+            telemetry: Telemetry {
+                cpu_temp: 30.0,
+                gpu_temp: 90.0,
+                ..Default::default()
+            },
+            gpu_zone_patterns: vec!["addressable 2".into()],
+            ..Default::default()
+        };
+        let cfg = EffectConfig {
+            kind: EffectKind::DualThermo,
+            ..Default::default()
+        };
+        let f = render_device(&cfg, &d, 0, &inputs);
+        assert_eq!(f[0], thermal_color(30.0));
+        assert_eq!(f[4], thermal_color(90.0));
+    }
+
+    #[test]
+    fn solar_is_warm_at_night_and_bright_at_noon() {
+        let (k_night, b_night) = solar_profile(60.0 * 2.0);
+        let (k_noon, b_noon) = solar_profile(60.0 * 12.0);
+        assert!(k_night < 2000.0 && b_night < 0.5);
+        assert!(k_noon > 5000.0 && (b_noon - 1.0).abs() < 1e-9);
+    }
+}

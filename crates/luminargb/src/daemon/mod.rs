@@ -1,0 +1,344 @@
+//! Daemon de LuminaRGB: motor RGB, modos de energía, servicios activos, bandeja e IPC.
+
+mod audio;
+mod engine;
+mod ipc;
+mod power;
+mod proc;
+mod services;
+mod spawn;
+mod telemetry;
+mod tray;
+
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use lumina_core::Rgb;
+use lumina_core::config::{Config, SavedState, config_dir};
+use lumina_core::effects::{DeviceLayout, EffectConfig, EffectKind, Telemetry};
+use lumina_core::ipc::{Request, Response, ServiceInfo, Snapshot};
+use lumina_core::power::PowerStatus;
+use lumina_core::profiles::ProfileStore;
+use tokio::sync::{Notify, mpsc, watch};
+
+pub struct Shared {
+    pub cfg: Config,
+    pub profiles: ProfileStore,
+    pub effect: EffectConfig,
+    pub profile_name: String,
+    pub devices: Vec<DeviceLayout>,
+    pub openrgb_connected: bool,
+    pub power: PowerStatus,
+    pub telemetry: Telemetry,
+    pub services: Vec<ServiceInfo>,
+    pub subscribers: usize,
+}
+
+pub struct Ctx {
+    state: Mutex<Shared>,
+    /// Cambia con cualquier modificación visible (bandeja, suscriptores).
+    pub changed: watch::Sender<u64>,
+    /// Despierta al motor cuando cambia el efecto.
+    pub effect_changed: Notify,
+    /// Pide un reescaneo de servicios.
+    pub services_refresh: Notify,
+    /// Pide guardar el estado en disco.
+    save_requested: Notify,
+    pub session: zbus::Connection,
+    pub system: Option<zbus::Connection>,
+    pub power_ctl: power::PowerCtl,
+}
+
+impl Ctx {
+    pub fn lock(&self) -> MutexGuard<'_, Shared> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn bump(&self) {
+        self.changed.send_modify(|v| *v = v.wrapping_add(1));
+    }
+
+    pub fn snapshot(&self) -> Snapshot {
+        let s = self.lock();
+        Snapshot {
+            profile_name: s.profile_name.clone(),
+            effect: s.effect,
+            openrgb_connected: s.openrgb_connected,
+            devices: s.devices.clone(),
+            power: s.power.clone(),
+            telemetry: s.telemetry.clone(),
+            services: s.services.clone(),
+            ssh_user: s.cfg.ssh_user(),
+        }
+    }
+
+    /// Aplica un efecto, lo guarda y despierta al motor.
+    pub fn apply_effect(&self, effect: EffectConfig, name: impl Into<String>) {
+        {
+            let mut s = self.lock();
+            s.effect = effect.normalized();
+            s.profile_name = name.into();
+        }
+        self.effect_changed.notify_one();
+        self.save_requested.notify_one();
+        self.bump();
+    }
+
+    pub fn apply_profile(&self, name: &str) -> Result<String, String> {
+        let profile = self.lock().profiles.get(name).cloned();
+        match profile {
+            Some(p) => {
+                self.apply_effect(p.effect, p.name.clone());
+                Ok(p.name)
+            }
+            None => Err(format!("no existe el perfil «{name}»")),
+        }
+    }
+}
+
+/// Nombres de color aceptados por `luminargb set`.
+pub fn parse_color(s: &str) -> Option<Rgb> {
+    let named = match s.trim().to_lowercase().as_str() {
+        "cyan" | "cian" => "#00f0ff",
+        "magenta" => "#ff0055",
+        "turquoise" | "turquesa" => "#00f5d4",
+        "purple" | "morado" | "purpura" | "púrpura" => "#7928ca",
+        "green" | "verde" => "#00ff66",
+        "amber" | "ambar" | "ámbar" => "#ffaa00",
+        "red" | "rojo" => "#ef4444",
+        "blue" | "azul" => "#38bdf8",
+        "white" | "blanco" => "#fef3c7",
+        other => return Rgb::from_hex(other),
+    };
+    Rgb::from_hex(named)
+}
+
+pub async fn handle(ctx: &Arc<Ctx>, req: Request) -> Response {
+    match req {
+        Request::Status => {
+            ctx.power_ctl.refresh_ips(ctx);
+            Response::Status {
+                snapshot: Box::new(ctx.snapshot()),
+            }
+        }
+        Request::Subscribe => Response::err("subscribe solo por conexión dedicada"),
+        Request::ListProfiles => Response::Profiles {
+            profiles: ctx.lock().profiles.list(),
+        },
+        Request::LoadProfile { name } => match ctx.apply_profile(&name) {
+            Ok(n) => Response::msg(format!("Perfil activado: {n}")),
+            Err(e) => Response::err(e),
+        },
+        Request::SaveProfile { profile } => {
+            let name = profile.name.clone();
+            let res = ctx.lock().profiles.save(profile);
+            match res {
+                Ok(()) => {
+                    ctx.lock().profile_name = name.trim().to_string();
+                    ctx.bump();
+                    Response::msg(format!("Perfil guardado: {}", name.trim()))
+                }
+                Err(e) => Response::err(e.to_string()),
+            }
+        }
+        Request::DeleteProfile { name } => {
+            let res = ctx.lock().profiles.delete(&name);
+            match res {
+                Ok(()) => {
+                    ctx.bump();
+                    Response::msg(format!("Perfil borrado: {name}"))
+                }
+                Err(e) => Response::err(e.to_string()),
+            }
+        }
+        Request::SetEffect { effect } => {
+            ctx.apply_effect(effect, "Personalizado");
+            Response::ok()
+        }
+        Request::SetColor { color, brightness } => match parse_color(&color) {
+            Some(c) => {
+                let effect = EffectConfig {
+                    kind: EffectKind::Static,
+                    primary: c,
+                    brightness: brightness.unwrap_or(100).min(100),
+                    ..Default::default()
+                };
+                ctx.apply_effect(effect, format!("Color {}", c.to_hex()));
+                Response::msg(format!("Color aplicado: {}", c.to_hex()))
+            }
+            None => Response::err(format!("color inválido: {color}")),
+        },
+        Request::SetBrightness { brightness } => {
+            let (mut effect, name) = {
+                let s = ctx.lock();
+                (s.effect, s.profile_name.clone())
+            };
+            effect.brightness = brightness.min(100);
+            ctx.apply_effect(effect, name);
+            Response::msg(format!("Brillo: {}%", effect.brightness))
+        }
+        Request::Off => match ctx.apply_profile("Stealth Night") {
+            Ok(_) => Response::msg("LEDs apagados"),
+            Err(e) => Response::err(e),
+        },
+        Request::SetPowerMode { mode } => match power::set_mode(ctx, mode).await {
+            Ok(msg) => Response::msg(msg),
+            Err(e) => Response::err(format!("{e:#}")),
+        },
+        Request::ScreenOff => match power::set_screen(false).await {
+            Ok(()) => Response::msg("Pantalla apagada"),
+            Err(e) => Response::err(format!("{e:#}")),
+        },
+        Request::ToggleScreen => match power::toggle_screen().await {
+            Ok(on) => Response::msg(if on {
+                "Pantalla encendida"
+            } else {
+                "Pantalla apagada"
+            }),
+            Err(e) => Response::err(format!("{e:#}")),
+        },
+        Request::Services => {
+            services::rescan(ctx).await;
+            Response::Services {
+                services: ctx.lock().services.clone(),
+            }
+        }
+        Request::StopService { id } => match services::stop(ctx, &id).await {
+            Ok(()) => Response::msg(format!("Detenido: {id}")),
+            Err(e) => Response::err(format!("{e:#}")),
+        },
+        Request::OpenService { id } => {
+            let url = ctx
+                .lock()
+                .services
+                .iter()
+                .find(|s| s.id == id)
+                .and_then(|s| s.url.clone());
+            match url {
+                Some(u) => {
+                    spawn::detached(&["xdg-open", &u]);
+                    Response::msg(format!("Abriendo {u}"))
+                }
+                None => Response::err(format!("«{id}» no tiene interfaz web")),
+            }
+        }
+        Request::OpenGui => {
+            spawn::open_gui();
+            Response::ok()
+        }
+    }
+}
+
+/// Guarda el estado en disco como mucho una vez por segundo.
+async fn saver(ctx: Arc<Ctx>) {
+    loop {
+        ctx.save_requested.notified().await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let saved = {
+            let s = ctx.lock();
+            SavedState {
+                profile_name: s.profile_name.clone(),
+                effect: s.effect,
+            }
+        };
+        let dir = config_dir();
+        if let Err(e) = tokio::task::spawn_blocking(move || saved.save(&dir))
+            .await
+            .unwrap_or(Ok(()))
+        {
+            eprintln!("[estado] no se pudo guardar: {e:#}");
+        }
+    }
+}
+
+pub async fn run() -> Result<()> {
+    let dir = config_dir();
+    let cfg = Config::load_or_create(&Config::path())
+        .with_context(|| format!("config inválida en {}", Config::path().display()))?;
+    let profiles = ProfileStore::load(&dir.join("profiles.toml"));
+    let saved = SavedState::load(&dir);
+
+    let session = zbus::Connection::session()
+        .await
+        .context("sin bus de sesión D-Bus")?;
+    let system = match zbus::Connection::system().await {
+        Ok(c) => Some(c),
+        Err(e) => {
+            eprintln!("[dbus] sin bus del sistema: {e}");
+            None
+        }
+    };
+
+    let (changed, _) = watch::channel(0u64);
+    let ctx = Arc::new(Ctx {
+        state: Mutex::new(Shared {
+            cfg,
+            profiles,
+            effect: saved.effect.normalized(),
+            profile_name: saved.profile_name,
+            devices: vec![],
+            openrgb_connected: false,
+            power: PowerStatus::default(),
+            telemetry: Telemetry::default(),
+            services: vec![],
+            subscribers: 0,
+        }),
+        changed,
+        effect_changed: Notify::new(),
+        services_refresh: Notify::new(),
+        save_requested: Notify::new(),
+        session,
+        system,
+        power_ctl: power::PowerCtl::default(),
+    });
+
+    power::init(&ctx).await;
+
+    let (tray_tx, mut tray_rx) = mpsc::unbounded_channel::<Request>();
+
+    let listener = ipc::bind().context("no se pudo crear el socket IPC")?;
+    eprintln!(
+        "[ipc] escuchando en {}",
+        lumina_core::ipc::socket_path().display()
+    );
+
+    tokio::spawn(saver(ctx.clone()));
+    tokio::spawn(engine::run(ctx.clone()));
+    tokio::spawn(telemetry::run(ctx.clone()));
+    tokio::spawn(services::run(ctx.clone()));
+    tokio::spawn(power::watch_tuned(ctx.clone()));
+    tokio::spawn(ipc::serve(ctx.clone(), listener));
+    tokio::spawn(tray::run(ctx.clone(), tray_tx));
+
+    // Las acciones de la bandeja se ejecutan aquí, nunca en el hilo del menú.
+    let ctx2 = ctx.clone();
+    tokio::spawn(async move {
+        while let Some(req) = tray_rx.recv().await {
+            let ctx = ctx2.clone();
+            tokio::spawn(async move {
+                if let Response::Error { message } = handle(&ctx, req).await {
+                    eprintln!("[bandeja] {message}");
+                    spawn::notify("LuminaRGB", &message);
+                }
+            });
+        }
+    });
+
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {},
+        _ = term.recv() => {},
+    }
+    let saved = {
+        let s = ctx.lock();
+        SavedState {
+            profile_name: s.profile_name.clone(),
+            effect: s.effect,
+        }
+    };
+    saved.save(&dir).ok();
+    ipc::cleanup();
+    eprintln!("[daemon] detenido");
+    Ok(())
+}

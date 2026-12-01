@@ -1,0 +1,328 @@
+//! Modos de energía: TuneD y logind por D-Bus, PowerDevil y DPMS solo al cambiar de modo.
+
+use std::sync::{Arc, Mutex};
+
+use anyhow::{Context, Result, anyhow};
+use futures_util::StreamExt;
+use lumina_core::power::PowerMode;
+use tokio::process::Command;
+use zbus::zvariant::OwnedFd;
+
+use super::{Ctx, proc};
+
+#[zbus::proxy(
+    interface = "com.redhat.tuned.control",
+    default_service = "com.redhat.tuned",
+    default_path = "/Tuned"
+)]
+trait Tuned {
+    fn active_profile(&self) -> zbus::Result<String>;
+    fn switch_profile(&self, profile: &str) -> zbus::Result<(bool, String)>;
+    #[zbus(signal)]
+    fn profile_changed(&self, profile: String, result: bool, message: String) -> zbus::Result<()>;
+}
+
+#[zbus::proxy(
+    interface = "org.freedesktop.login1.Manager",
+    default_service = "org.freedesktop.login1",
+    default_path = "/org/freedesktop/login1"
+)]
+trait Login {
+    fn inhibit(&self, what: &str, who: &str, why: &str, mode: &str) -> zbus::Result<OwnedFd>;
+}
+
+#[zbus::proxy(
+    interface = "org.freedesktop.systemd1.Manager",
+    default_service = "org.freedesktop.systemd1",
+    default_path = "/org/freedesktop/systemd1"
+)]
+pub trait SystemdManager {
+    fn stop_unit(&self, name: &str, mode: &str) -> zbus::Result<zbus::zvariant::OwnedObjectPath>;
+    fn start_unit(&self, name: &str, mode: &str) -> zbus::Result<zbus::zvariant::OwnedObjectPath>;
+    fn restart_unit(&self, name: &str, mode: &str)
+    -> zbus::Result<zbus::zvariant::OwnedObjectPath>;
+    fn subscribe(&self) -> zbus::Result<()>;
+    #[allow(clippy::type_complexity)]
+    fn list_units(
+        &self,
+    ) -> zbus::Result<
+        Vec<(
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+            zbus::zvariant::OwnedObjectPath,
+            u32,
+            String,
+            zbus::zvariant::OwnedObjectPath,
+        )>,
+    >;
+    #[zbus(signal)]
+    fn job_removed(
+        &self,
+        id: u32,
+        job: zbus::zvariant::OwnedObjectPath,
+        unit: String,
+        result: String,
+    ) -> zbus::Result<()>;
+    #[zbus(signal)]
+    fn unit_removed(&self, unit: String, path: zbus::zvariant::OwnedObjectPath)
+    -> zbus::Result<()>;
+}
+
+#[derive(Default)]
+pub struct PowerCtl {
+    /// Mientras exista, logind no suspende ni considera la sesión inactiva.
+    inhibit: Mutex<Option<OwnedFd>>,
+    /// Serializa los cambios de modo.
+    switching: tokio::sync::Mutex<()>,
+}
+
+impl PowerCtl {
+    pub fn refresh_ips(&self, ctx: &Ctx) {
+        let (lan, ts) = proc::network_ips();
+        let mut s = ctx.lock();
+        s.power.lan_ip = lan;
+        s.power.tailscale_ip = ts;
+    }
+
+    fn set_inhibit(&self, fd: Option<OwnedFd>) {
+        *self.inhibit.lock().unwrap_or_else(|e| e.into_inner()) = fd;
+    }
+
+    fn is_inhibited(&self) -> bool {
+        self.inhibit.lock().map(|g| g.is_some()).unwrap_or(false)
+    }
+}
+
+async fn tuned(ctx: &Ctx) -> Result<TunedProxy<'static>> {
+    let sys = ctx
+        .system
+        .as_ref()
+        .ok_or_else(|| anyhow!("sin bus del sistema"))?;
+    Ok(TunedProxy::new(sys).await?)
+}
+
+async fn acquire_inhibit(ctx: &Ctx) -> Result<OwnedFd> {
+    let sys = ctx
+        .system
+        .as_ref()
+        .ok_or_else(|| anyhow!("sin bus del sistema"))?;
+    let login = LoginProxy::new(sys).await?;
+    Ok(login
+        .inhibit(
+            "idle:sleep",
+            "LuminaRGB",
+            "Modo Performance: pantalla siempre encendida",
+            "block",
+        )
+        .await?)
+}
+
+/// Lee el modo actual y restaura el inhibidor si el sistema ya está en Performance.
+pub async fn init(ctx: &Arc<Ctx>) {
+    ctx.power_ctl.refresh_ips(ctx);
+    let profile = match tuned(ctx).await {
+        Ok(t) => t.active_profile().await.unwrap_or_default(),
+        Err(_) => String::new(),
+    };
+    let mode = PowerMode::from_tuned(&profile);
+    let wants_inhibit = ctx.lock().cfg.modes.get(mode).inhibit_sleep;
+    if wants_inhibit {
+        match acquire_inhibit(ctx).await {
+            Ok(fd) => ctx.power_ctl.set_inhibit(Some(fd)),
+            Err(e) => eprintln!("[energía] no se pudo inhibir la suspensión: {e:#}"),
+        }
+    }
+    let mut s = ctx.lock();
+    s.power.tuned_profile = profile;
+    s.power.mode = mode;
+    s.power.sleep_inhibited = ctx.power_ctl.is_inhibited();
+}
+
+/// Sigue los cambios de perfil de TuneD hechos fuera de LuminaRGB.
+pub async fn watch_tuned(ctx: Arc<Ctx>) {
+    let Ok(proxy) = tuned(&ctx).await else { return };
+    let Ok(mut stream) = proxy.receive_profile_changed().await else {
+        return;
+    };
+    while let Some(sig) = stream.next().await {
+        if let Ok(args) = sig.args() {
+            if !args.result {
+                continue;
+            }
+            {
+                let mut s = ctx.lock();
+                s.power.tuned_profile = args.profile.clone();
+                s.power.mode = PowerMode::from_tuned(&args.profile);
+            }
+            ctx.bump();
+        }
+    }
+}
+
+async fn run_cmd(program: &str, args: &[&str]) -> Result<String> {
+    let mut cmd = Command::new(program);
+    cmd.args(args).kill_on_drop(true);
+    ensure_wayland_env(&mut cmd);
+    let out = tokio::time::timeout(std::time::Duration::from_secs(10), cmd.output())
+        .await
+        .with_context(|| format!("{program} tardó demasiado"))?
+        .with_context(|| format!("no se pudo ejecutar {program}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        return Err(anyhow!("{program} falló: {}", err.trim()));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// Si el servicio arrancó sin las variables de la sesión gráfica, las deduce.
+fn ensure_wayland_env(cmd: &mut Command) {
+    if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        return;
+    }
+    let uid = unsafe { libc::getuid() };
+    let dir = format!("/run/user/{uid}");
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for e in entries.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if name.starts_with("wayland-") && !name.ends_with(".lock") {
+                cmd.env("WAYLAND_DISPLAY", name)
+                    .env("XDG_RUNTIME_DIR", &dir);
+                return;
+            }
+        }
+    }
+}
+
+async fn write_powerdevil(off_after: i64, dim_after: i64) -> Result<()> {
+    let kw = |key: &'static str, value: String| async move {
+        run_cmd(
+            "kwriteconfig6",
+            &[
+                "--file",
+                "powerdevilrc",
+                "--group",
+                "AC",
+                "--group",
+                "Display",
+                "--key",
+                key,
+                "--",
+                &value,
+            ],
+        )
+        .await
+    };
+    kw("TurnOffDisplayWhenIdle", (off_after >= 0).to_string()).await?;
+    kw("TurnOffDisplayIdleTimeoutSec", off_after.to_string()).await?;
+    kw("DimDisplayWhenIdle", (dim_after >= 0).to_string()).await?;
+    kw("DimDisplayIdleTimeoutSec", dim_after.to_string()).await?;
+    Ok(())
+}
+
+async fn reparse_powerdevil(ctx: &Ctx) {
+    let res = ctx
+        .session
+        .call_method(
+            Some("org.kde.Solid.PowerManagement"),
+            "/org/kde/Solid/PowerManagement",
+            Some("org.kde.Solid.PowerManagement"),
+            "reparseConfiguration",
+            &(),
+        )
+        .await;
+    if let Err(e) = res {
+        eprintln!("[energía] PowerDevil no recargó la configuración: {e}");
+    }
+}
+
+pub async fn set_screen(on: bool) -> Result<()> {
+    run_cmd("kscreen-doctor", &["--dpms", if on { "on" } else { "off" }])
+        .await
+        .map(|_| ())
+}
+
+/// Alterna la pantalla y devuelve si quedó encendida.
+pub async fn toggle_screen() -> Result<bool> {
+    let out = run_cmd("kscreen-doctor", &["--dpms", "show"]).await?;
+    let currently_on = !out.to_lowercase().contains("off");
+    set_screen(!currently_on).await?;
+    Ok(!currently_on)
+}
+
+pub async fn set_mode(ctx: &Arc<Ctx>, mode: PowerMode) -> Result<String> {
+    let _guard = ctx.power_ctl.switching.lock().await;
+    let mc = ctx.lock().cfg.modes.get(mode).clone();
+    let mut warnings: Vec<String> = Vec::new();
+
+    // 1. Inhibidor de suspensión
+    if mc.inhibit_sleep {
+        match acquire_inhibit(ctx).await {
+            Ok(fd) => ctx.power_ctl.set_inhibit(Some(fd)),
+            Err(e) => warnings.push(format!("inhibidor: {e:#}")),
+        }
+    } else {
+        ctx.power_ctl.set_inhibit(None);
+    }
+
+    // 2. Pantalla (PowerDevil + DPMS)
+    if let Err(e) = write_powerdevil(mc.screen_off_after, mc.dim_after).await {
+        warnings.push(format!("PowerDevil: {e:#}"));
+    }
+    reparse_powerdevil(ctx).await;
+    if let Err(e) = set_screen(!mc.screen_off_now).await {
+        warnings.push(format!("pantalla: {e:#}"));
+    }
+
+    // 3. Unidades pesadas
+    if !mc.stop_units.is_empty()
+        && let Ok(mgr) = SystemdManagerProxy::new(&ctx.session).await
+    {
+        for unit in &mc.stop_units {
+            let _ = mgr.stop_unit(unit, "replace").await;
+        }
+    }
+
+    // 4. TuneD (puede tardar unos segundos)
+    let tuned_res = async {
+        let t = tuned(ctx).await?;
+        let (ok, msg) = t.switch_profile(&mc.tuned_profile).await?;
+        if !ok {
+            return Err(anyhow!("{msg}"));
+        }
+        anyhow::Ok(())
+    }
+    .await;
+    if let Err(e) = tuned_res {
+        warnings.push(format!("TuneD: {e:#}"));
+    }
+
+    // 5. Iluminación
+    if !mc.profile.is_empty()
+        && let Err(e) = ctx.apply_profile(&mc.profile)
+    {
+        warnings.push(e);
+    }
+
+    {
+        let mut s = ctx.lock();
+        s.power.mode = mode;
+        s.power.tuned_profile = mc.tuned_profile.clone();
+        s.power.sleep_inhibited = ctx.power_ctl.is_inhibited();
+    }
+    ctx.services_refresh.notify_one();
+    ctx.bump();
+
+    if warnings.is_empty() {
+        Ok(format!("Modo {} activo", mode.label()))
+    } else {
+        Ok(format!(
+            "Modo {} activo, con avisos: {}",
+            mode.label(),
+            warnings.join("; ")
+        ))
+    }
+}

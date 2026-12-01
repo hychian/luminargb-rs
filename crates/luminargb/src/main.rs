@@ -1,0 +1,271 @@
+//! `luminargb`: daemon (`luminargb daemon`) y CLI que habla con él por el socket local.
+
+mod daemon;
+
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::UnixStream;
+use std::process::ExitCode;
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use clap::{Parser, Subcommand};
+use lumina_core::ipc::{Request, Response, ServiceKind, Snapshot, socket_path};
+use lumina_core::power::PowerMode;
+
+#[derive(Parser)]
+#[command(
+    name = "luminargb",
+    version,
+    about = "Iluminación RGB y modos de energía de la PC"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Option<Cmd>,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Ejecuta el daemon (motor RGB, bandeja y socket local)
+    Daemon,
+    /// Estado de la iluminación, dispositivos y sensores
+    Status,
+    /// Modos de energía: status | server | desktop | performance | dpms
+    Power {
+        #[arg(default_value = "status")]
+        action: String,
+    },
+    /// Aplica un color fijo (#hex o nombre: cyan, magenta, red…)
+    Set {
+        color: String,
+        #[arg(short, long)]
+        brightness: Option<u8>,
+    },
+    /// Apaga todos los LEDs
+    Off,
+    /// Cambia el brillo del efecto actual (0–100)
+    Brightness { value: u8 },
+    /// Aplica un perfil por nombre
+    Profile { name: Vec<String> },
+    /// Lista los perfiles
+    Profiles,
+    /// Lista los servicios activos con puerto
+    Services,
+    /// Controla un servicio activo: `luminargb service <id> stop|open`
+    Service { id: String, action: String },
+    /// Abre la ventana de LuminaRGB
+    Gui,
+}
+
+fn request(req: &Request) -> Result<Response> {
+    let path = socket_path();
+    let mut stream = UnixStream::connect(&path).with_context(|| {
+        format!(
+            "el daemon de LuminaRGB no está corriendo ({}).\n  Arráncalo con: systemctl --user start luminargb",
+            path.display()
+        )
+    })?;
+    // Los cambios de modo pueden tardar (TuneD).
+    stream.set_read_timeout(Some(Duration::from_secs(60)))?;
+    let mut line = serde_json::to_vec(req)?;
+    line.push(b'\n');
+    stream.write_all(&line)?;
+    let mut reader = BufReader::new(stream);
+    let mut resp = String::new();
+    reader.read_line(&mut resp)?;
+    serde_json::from_str(&resp).context("respuesta inválida del daemon")
+}
+
+fn expect_ok(resp: Response) -> Result<()> {
+    match resp {
+        Response::Ok { message } => {
+            if let Some(m) = message {
+                println!("[✓] {m}");
+            }
+            Ok(())
+        }
+        Response::Error { message } => bail!("{message}"),
+        other => bail!("respuesta inesperada: {other:?}"),
+    }
+}
+
+fn snapshot() -> Result<Snapshot> {
+    match request(&Request::Status)? {
+        Response::Status { snapshot } => Ok(*snapshot),
+        Response::Error { message } => bail!("{message}"),
+        other => bail!("respuesta inesperada: {other:?}"),
+    }
+}
+
+fn print_power(s: &Snapshot) {
+    let badge = match s.power.mode {
+        PowerMode::Server => "🌿 Servidor",
+        PowerMode::Desktop => "⚡ Escritorio",
+        PowerMode::Performance => "🔥 Performance",
+    };
+    let line = "=".repeat(64);
+    println!("\n{line}\n         LUMINARGB — ENERGÍA Y RED\n{line}");
+    println!(" Modo actual:        {badge} ({})", s.power.tuned_profile);
+    println!(
+        " Suspensión:         {}",
+        if s.power.sleep_inhibited {
+            "bloqueada (pantalla siempre encendida)"
+        } else {
+            "normal"
+        }
+    );
+    println!(
+        " Memoria RAM:        {} / {} GiB",
+        s.telemetry.ram_used_gib, s.telemetry.ram_total_gib
+    );
+    if let Some(ip) = &s.power.lan_ip {
+        println!(" Conexión LAN:       ssh {}@{ip}", s.ssh_user);
+    }
+    if let Some(ip) = &s.power.tailscale_ip {
+        println!(" Conexión Tailscale: ssh {}@{ip}", s.ssh_user);
+    }
+    println!("{line}\n");
+}
+
+fn print_status(s: &Snapshot) {
+    let line = "=".repeat(64);
+    let t = &s.telemetry;
+    println!("\n{line}\n           LUMINARGB — ESTADO\n{line}");
+    println!(
+        " CPU: {:.1} °C | carga {:.0}%   GPU: {:.1} °C   RAM: {:.1} °C | {}/{} GiB",
+        t.cpu_temp, t.cpu_load, t.gpu_temp, t.ram_temp, t.ram_used_gib, t.ram_total_gib
+    );
+    println!(" Modo de energía: {}", s.power.mode.label());
+    println!("{}", "-".repeat(64));
+    println!(
+        " Perfil: {}  ({} {}, brillo {}%, velocidad {}%)",
+        s.profile_name,
+        s.effect.kind.icon(),
+        s.effect.kind.label(),
+        s.effect.brightness,
+        s.effect.speed
+    );
+    println!("{}", "-".repeat(64));
+    if !s.openrgb_connected {
+        println!(" OpenRGB: desconectado");
+    } else {
+        let total: usize = s.devices.iter().map(|d| d.leds).sum();
+        println!(" Dispositivos: {} ({total} LEDs)", s.devices.len());
+        for d in &s.devices {
+            println!("  [{}] {:<42} {:>4} LEDs", d.index, d.name, d.leds);
+        }
+    }
+    println!("{line}\n");
+}
+
+fn print_services(s: &Snapshot) {
+    if s.services.is_empty() {
+        println!("Ningún servicio de usuario o contenedor con puertos en escucha.");
+        return;
+    }
+    println!(
+        "{:<34} {:<11} {:<18} {:>8}  WEB",
+        "ID", "TIPO", "PUERTOS", "RAM"
+    );
+    for svc in &s.services {
+        let kind = match svc.kind {
+            ServiceKind::Unit => "unidad",
+            ServiceKind::Container => "contenedor",
+        };
+        let ports = svc
+            .ports
+            .iter()
+            .map(u16::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        let mem = svc
+            .memory_mb
+            .map(|m| format!("{m} MB"))
+            .unwrap_or_else(|| "—".into());
+        println!(
+            "{:<34} {:<11} {:<18} {:>8}  {}",
+            svc.id,
+            kind,
+            ports,
+            mem,
+            svc.url.as_deref().unwrap_or("—")
+        );
+    }
+}
+
+fn run_cli(cmd: Cmd) -> Result<()> {
+    match cmd {
+        Cmd::Daemon => unreachable!(),
+        Cmd::Status => print_status(&snapshot()?),
+        Cmd::Power { action } => {
+            match action.as_str() {
+                "status" => print_power(&snapshot()?),
+                "dpms" => expect_ok(request(&Request::ToggleScreen)?)?,
+                other => {
+                    let mode = PowerMode::parse(other)
+                    .with_context(|| format!("acción desconocida «{other}» (status, server, desktop, performance, dpms)"))?;
+                    println!("[+] Activando modo {}…", mode.label());
+                    expect_ok(request(&Request::SetPowerMode { mode })?)?;
+                }
+            }
+        }
+        Cmd::Set { color, brightness } => {
+            expect_ok(request(&Request::SetColor { color, brightness })?)?
+        }
+        Cmd::Off => expect_ok(request(&Request::Off)?)?,
+        Cmd::Brightness { value } => {
+            expect_ok(request(&Request::SetBrightness { brightness: value })?)?
+        }
+        Cmd::Profile { name } => expect_ok(request(&Request::LoadProfile {
+            name: name.join(" "),
+        })?)?,
+        Cmd::Profiles => match request(&Request::ListProfiles)? {
+            Response::Profiles { profiles } => {
+                for p in profiles {
+                    let tag = if p.builtin { "" } else { "  (propio)" };
+                    println!(
+                        " {} {:<20} {}{tag}",
+                        p.profile.effect.kind.icon(),
+                        p.profile.name,
+                        p.profile.description
+                    );
+                }
+            }
+            other => bail!("respuesta inesperada: {other:?}"),
+        },
+        Cmd::Services => match request(&Request::Services)? {
+            Response::Services { services } => print_services(&Snapshot {
+                services,
+                ..Default::default()
+            }),
+            other => bail!("respuesta inesperada: {other:?}"),
+        },
+        Cmd::Service { id, action } => match action.as_str() {
+            "stop" => expect_ok(request(&Request::StopService { id })?)?,
+            "open" => expect_ok(request(&Request::OpenService { id })?)?,
+            other => bail!("acción desconocida «{other}» (stop, open)"),
+        },
+        Cmd::Gui => expect_ok(request(&Request::OpenGui)?)?,
+    }
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    let result = match cli.command {
+        Some(Cmd::Daemon) => tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .map_err(anyhow::Error::from)
+            .and_then(|rt| rt.block_on(daemon::run())),
+        Some(cmd) => run_cli(cmd),
+        None => snapshot().map(|s| print_status(&s)),
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("[-] {e:#}");
+            ExitCode::FAILURE
+        }
+    }
+}

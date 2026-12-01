@@ -1,0 +1,287 @@
+//! Perfiles de fábrica y perfiles propios (`profiles.toml`).
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+
+use crate::color::Rgb;
+use crate::effects::{EffectConfig, EffectKind};
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Profile {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    pub effect: EffectConfig,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ProfileInfo {
+    pub profile: Profile,
+    pub builtin: bool,
+}
+
+fn hex(s: &str) -> Rgb {
+    Rgb::from_hex(s).expect("color de fábrica válido")
+}
+
+fn p(name: &str, description: &str, effect: EffectConfig) -> Profile {
+    Profile {
+        name: name.into(),
+        description: description.into(),
+        effect,
+    }
+}
+
+fn fx(
+    kind: EffectKind,
+    primary: Option<&str>,
+    secondary: Option<&str>,
+    speed: u8,
+    brightness: u8,
+) -> EffectConfig {
+    let d = EffectConfig::default();
+    EffectConfig {
+        kind,
+        primary: primary.map(hex).unwrap_or(d.primary),
+        secondary: secondary.map(hex).unwrap_or(d.secondary),
+        speed,
+        brightness,
+        sensitivity: 50,
+    }
+}
+
+pub fn builtin_profiles() -> Vec<Profile> {
+    use EffectKind::*;
+    vec![
+        p(
+            "Hyper Rainbow",
+            "Espectro HSV continuo y saturado recorriendo todos los LEDs.",
+            fx(HyperRainbow, None, None, 70, 95),
+        ),
+        p(
+            "Magma Core",
+            "Magma viscoso entre bermellón, naranja volcánico y ámbar.",
+            fx(LavaFlow, None, None, 55, 95),
+        ),
+        p(
+            "Tesla Lightning",
+            "Descargas eléctricas sobre azul cósmico profundo.",
+            fx(ElectricLightning, Some("#0a28dc"), Some("#ffffff"), 65, 95),
+        ),
+        p(
+            "Miami Vice 84",
+            "Dos láseres turquesa y magenta que chocan con destello blanco.",
+            fx(NeonHorizon, Some("#00f5d4"), Some("#f72585"), 60, 90),
+        ),
+        p(
+            "Aurora Polare",
+            "Cortinas polares entre esmeralda, cian ártico y violeta.",
+            fx(AuroraBorealis, Some("#10b981"), Some("#8b5cf6"), 40, 85),
+        ),
+        p(
+            "Vaporwave 80s",
+            "Respiración lenta entre violeta eléctrico y coral.",
+            fx(Breathe, Some("#7928ca"), Some("#ff4d4d"), 40, 85),
+        ),
+        p(
+            "Clean Studio",
+            "Luz cálida 4500K para concentrarse.",
+            fx(Static, Some("#fef3c7"), None, 50, 50),
+        ),
+        p(
+            "Thermal Sentinel",
+            "Color según la temperatura del Ryzen en tiempo real.",
+            fx(ThermalReactive, Some("#10b981"), Some("#ef4444"), 50, 90),
+        ),
+        p(
+            "Pulso de Carga",
+            "Barra de progreso con la carga de la CPU.",
+            fx(LoadReactive, Some("#00f0ff"), Some("#0f172a"), 50, 90),
+        ),
+        p(
+            "Audio Espectro",
+            "Barras de graves a agudos con el audio que suena en la PC.",
+            EffectConfig {
+                sensitivity: 60,
+                ..fx(AudioSpectrum, Some("#00f0ff"), Some("#ff0055"), 50, 100)
+            },
+        ),
+        p(
+            "Audio Pulso",
+            "Toda la PC late con los graves de la música.",
+            EffectConfig {
+                sensitivity: 55,
+                ..fx(AudioPulse, Some("#7928ca"), Some("#ffffff"), 50, 100)
+            },
+        ),
+        p(
+            "Mapa de Núcleos",
+            "Los 32 hilos del 5950X como mapa de calor; útil al compilar.",
+            fx(CoreMap, None, None, 50, 90),
+        ),
+        p(
+            "Doble Termómetro",
+            "Placa y AIO con la temperatura de la CPU, chasis con la de la GPU y RAM con la suya.",
+            fx(DualThermo, None, None, 50, 90),
+        ),
+        p(
+            "Ciclo Solar",
+            "Temperatura de color que sigue la hora del día; cálida de noche.",
+            fx(SolarCycle, None, None, 50, 80),
+        ),
+        p(
+            "Stealth Night",
+            "Todos los LEDs apagados.",
+            EffectConfig {
+                primary: Rgb::BLACK,
+                ..fx(Off, None, None, 50, 0)
+            },
+        ),
+    ]
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct ProfilesFile {
+    #[serde(default, rename = "profile")]
+    profiles: Vec<Profile>,
+}
+
+pub struct ProfileStore {
+    path: PathBuf,
+    builtin: Vec<Profile>,
+    custom: Vec<Profile>,
+}
+
+impl ProfileStore {
+    pub fn load(path: &Path) -> Self {
+        let builtin = builtin_profiles();
+        let custom = std::fs::read_to_string(path)
+            .ok()
+            .and_then(|s| toml::from_str::<ProfilesFile>(&s).ok())
+            .map(|f| f.profiles)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|c| !builtin.iter().any(|b| b.name.eq_ignore_ascii_case(&c.name)))
+            .collect();
+        Self {
+            path: path.to_path_buf(),
+            builtin,
+            custom,
+        }
+    }
+
+    pub fn list(&self) -> Vec<ProfileInfo> {
+        self.builtin
+            .iter()
+            .map(|p| ProfileInfo {
+                profile: p.clone(),
+                builtin: true,
+            })
+            .chain(self.custom.iter().map(|p| ProfileInfo {
+                profile: p.clone(),
+                builtin: false,
+            }))
+            .collect()
+    }
+
+    /// Búsqueda sin distinguir mayúsculas.
+    pub fn get(&self, name: &str) -> Option<&Profile> {
+        self.builtin
+            .iter()
+            .chain(self.custom.iter())
+            .find(|p| p.name.eq_ignore_ascii_case(name.trim()))
+    }
+
+    pub fn is_builtin(&self, name: &str) -> bool {
+        self.builtin
+            .iter()
+            .any(|p| p.name.eq_ignore_ascii_case(name.trim()))
+    }
+
+    pub fn save(&mut self, mut profile: Profile) -> Result<()> {
+        profile.name = profile.name.trim().to_string();
+        if profile.name.is_empty() {
+            bail!("el perfil necesita un nombre");
+        }
+        if self.is_builtin(&profile.name) {
+            bail!(
+                "«{}» es un perfil de fábrica; usa otro nombre",
+                profile.name
+            );
+        }
+        profile.effect = profile.effect.normalized();
+        match self
+            .custom
+            .iter_mut()
+            .find(|p| p.name.eq_ignore_ascii_case(&profile.name))
+        {
+            Some(existing) => *existing = profile,
+            None => self.custom.push(profile),
+        }
+        self.write()
+    }
+
+    pub fn delete(&mut self, name: &str) -> Result<()> {
+        if self.is_builtin(name) {
+            bail!("los perfiles de fábrica no se pueden borrar");
+        }
+        let before = self.custom.len();
+        self.custom
+            .retain(|p| !p.name.eq_ignore_ascii_case(name.trim()));
+        if self.custom.len() == before {
+            bail!("no existe el perfil «{name}»");
+        }
+        self.write()
+    }
+
+    fn write(&self) -> Result<()> {
+        let file = ProfilesFile {
+            profiles: self.custom.clone(),
+        };
+        crate::write_atomic(&self.path, &toml::to_string_pretty(&file)?)
+            .with_context(|| format!("no se pudo guardar {}", self.path.display()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn custom_cannot_shadow_or_delete_builtin() {
+        let dir = std::env::temp_dir().join(format!("lumina-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("profiles.toml");
+        let mut store = ProfileStore::load(&path);
+        let mut prof = store.get("magma core").unwrap().clone();
+        assert!(store.save(prof.clone()).is_err());
+        assert!(store.delete("Magma Core").is_err());
+        prof.name = "Mío".into();
+        store.save(prof).unwrap();
+        let reloaded = ProfileStore::load(&path);
+        assert!(reloaded.get("mío").is_some());
+        assert!(
+            !reloaded
+                .list()
+                .iter()
+                .find(|p| p.profile.name == "Mío")
+                .unwrap()
+                .builtin
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn builtin_names_are_unique() {
+        let all = builtin_profiles();
+        for (i, a) in all.iter().enumerate() {
+            assert!(
+                !all[i + 1..]
+                    .iter()
+                    .any(|b| b.name.eq_ignore_ascii_case(&a.name))
+            );
+        }
+    }
+}
