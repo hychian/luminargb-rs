@@ -54,6 +54,8 @@ enum Cmd {
     Service { id: String, action: String },
     /// Abre la ventana de LuminaRGB
     Gui,
+    /// Ventiladores: `fans` (estado), `fans <perfil>`, `fans manual fan2=40 fan5=70`
+    Fans { args: Vec<String> },
 }
 
 fn request(req: &Request) -> Result<Response> {
@@ -192,6 +194,62 @@ fn print_services(s: &Snapshot) {
     }
 }
 
+fn print_fans(s: &Snapshot) {
+    let f = &s.fans;
+    if !f.available {
+        println!("No se encontró el chip de ventiladores (o está desactivado en config.toml).");
+        return;
+    }
+    println!(
+        "Perfil: {}{}",
+        f.profile,
+        if f.writable {
+            ""
+        } else {
+            "  (sin permiso de escritura)"
+        }
+    );
+    for fan in &f.fans {
+        let manual = f
+            .manual
+            .get(&fan.id)
+            .map(|v| format!("  manual {v}%"))
+            .unwrap_or_default();
+        println!(
+            "  {:<5} {:<22} {:>5} rpm  {:>3}%  (mín. {}%){manual}",
+            fan.id, fan.label, fan.rpm, fan.percent, fan.min_percent
+        );
+    }
+    println!("Perfiles: {}", f.profiles.join(", "));
+    if let Some(n) = &f.notice {
+        println!("\n[!] {n}");
+    }
+}
+
+fn fans_cmd(args: Vec<String>) -> Result<()> {
+    if args.is_empty() {
+        print_fans(&snapshot()?);
+        return Ok(());
+    }
+    if args[0].eq_ignore_ascii_case("manual") && args.len() > 1 {
+        let mut values = std::collections::BTreeMap::new();
+        for a in &args[1..] {
+            let (k, v) = a.split_once('=').with_context(|| {
+                format!("formato «canal=porcentaje», p. ej. fan2=40 (recibido «{a}»)")
+            })?;
+            let v: u8 = v
+                .trim_end_matches('%')
+                .parse()
+                .with_context(|| format!("porcentaje inválido en «{a}»"))?;
+            values.insert(k.to_string(), v);
+        }
+        return expect_ok(request(&Request::SetManualFans { values })?);
+    }
+    expect_ok(request(&Request::SetFanProfile {
+        name: args.join(" "),
+    })?)
+}
+
 fn run_cli(cmd: Cmd) -> Result<()> {
     match cmd {
         Cmd::Daemon => unreachable!(),
@@ -245,6 +303,7 @@ fn run_cli(cmd: Cmd) -> Result<()> {
             other => bail!("acción desconocida «{other}» (stop, open)"),
         },
         Cmd::Gui => expect_ok(request(&Request::OpenGui)?)?,
+        Cmd::Fans { args } => fans_cmd(args)?,
     }
     Ok(())
 }

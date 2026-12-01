@@ -7,7 +7,10 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+use std::collections::BTreeMap;
+
 use crate::effects::{DeviceLayout, EffectConfig, Telemetry};
+use crate::fans::FansSnapshot;
 use crate::power::{PowerMode, PowerStatus};
 use crate::profiles::{Profile, ProfileInfo};
 
@@ -41,6 +44,8 @@ pub struct Snapshot {
     pub telemetry: Telemetry,
     pub services: Vec<ServiceInfo>,
     pub ssh_user: String,
+    #[serde(default)]
+    pub fans: FansSnapshot,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -82,6 +87,14 @@ pub enum Request {
         id: String,
     },
     OpenGui,
+    /// Aplica un perfil de ventiladores (o "Manual").
+    SetFanProfile {
+        name: String,
+    },
+    /// Cambia porcentajes del modo manual (y lo activa).
+    SetManualFans {
+        values: BTreeMap<String, u8>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

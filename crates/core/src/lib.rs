@@ -3,6 +3,7 @@
 pub mod color;
 pub mod config;
 pub mod effects;
+pub mod fans;
 pub mod ipc;
 pub mod power;
 pub mod profiles;

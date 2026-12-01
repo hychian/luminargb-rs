@@ -2,6 +2,7 @@
 
 mod audio;
 mod engine;
+mod fans;
 mod ipc;
 mod power;
 mod proc;
@@ -10,6 +11,7 @@ mod spawn;
 mod telemetry;
 mod tray;
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -33,6 +35,10 @@ pub struct Shared {
     pub telemetry: Telemetry,
     pub services: Vec<ServiceInfo>,
     pub subscribers: usize,
+    /// Perfil de ventiladores activo ("" = ninguno aplicado todavía).
+    pub fan_profile: String,
+    pub fan_manual: BTreeMap<String, u8>,
+    pub fan_notice: Option<String>,
 }
 
 pub struct Ctx {
@@ -59,9 +65,34 @@ impl Ctx {
         self.changed.send_modify(|v| *v = v.wrapping_add(1));
     }
 
+    pub fn request_save(&self) {
+        self.save_requested.notify_one();
+    }
+
+    fn saved_state(&self) -> SavedState {
+        let s = self.lock();
+        SavedState {
+            profile_name: s.profile_name.clone(),
+            effect: s.effect,
+            fan_profile: (!s.fan_profile.is_empty()).then(|| s.fan_profile.clone()),
+            fan_manual: s.fan_manual.clone(),
+        }
+    }
+
     pub fn snapshot(&self) -> Snapshot {
+        let (fan_cfg, fan_profile, fan_manual, fan_notice) = {
+            let s = self.lock();
+            (
+                s.cfg.fans.clone(),
+                s.fan_profile.clone(),
+                s.fan_manual.clone(),
+                s.fan_notice.clone(),
+            )
+        };
+        let fans = fans::snapshot(&fan_cfg, &fan_profile, &fan_manual, fan_notice);
         let s = self.lock();
         Snapshot {
+            fans,
             profile_name: s.profile_name.clone(),
             effect: s.effect,
             openrgb_connected: s.openrgb_connected,
@@ -227,6 +258,14 @@ pub async fn handle(ctx: &Arc<Ctx>, req: Request) -> Response {
             spawn::open_gui();
             Response::ok()
         }
+        Request::SetFanProfile { name } => match fans::apply(ctx, &name).await {
+            Ok(m) => Response::msg(m),
+            Err(e) => Response::err(format!("{e:#}")),
+        },
+        Request::SetManualFans { values } => match fans::set_manual(ctx, values).await {
+            Ok(m) => Response::msg(m),
+            Err(e) => Response::err(format!("{e:#}")),
+        },
     }
 }
 
@@ -235,13 +274,7 @@ async fn saver(ctx: Arc<Ctx>) {
     loop {
         ctx.save_requested.notified().await;
         tokio::time::sleep(Duration::from_secs(1)).await;
-        let saved = {
-            let s = ctx.lock();
-            SavedState {
-                profile_name: s.profile_name.clone(),
-                effect: s.effect,
-            }
-        };
+        let saved = ctx.saved_state();
         let dir = config_dir();
         if let Err(e) = tokio::task::spawn_blocking(move || saved.save(&dir))
             .await
@@ -260,7 +293,9 @@ fn supervise(name: &'static str, ctx: Arc<Ctx>, make: fn(Arc<Ctx>) -> TaskFuture
         loop {
             let res = tokio::spawn(make(ctx.clone())).await;
             match res {
-                Err(e) if e.is_panic() => eprintln!("[{name}] la tarea falló (pánico); se relanza en 3 s"),
+                Err(e) if e.is_panic() => {
+                    eprintln!("[{name}] la tarea falló (pánico); se relanza en 3 s")
+                }
                 _ => eprintln!("[{name}] la tarea terminó; se relanza en 3 s"),
             }
             tokio::time::sleep(Duration::from_secs(3)).await;
@@ -299,6 +334,9 @@ pub async fn run() -> Result<()> {
             telemetry: Telemetry::default(),
             services: vec![],
             subscribers: 0,
+            fan_profile: saved.fan_profile.clone().unwrap_or_default(),
+            fan_manual: saved.fan_manual.clone(),
+            fan_notice: None,
         }),
         changed,
         effect_changed: Notify::new(),
@@ -310,6 +348,7 @@ pub async fn run() -> Result<()> {
     });
 
     power::init(&ctx).await;
+    fans::init(&ctx).await;
 
     let (tray_tx, mut tray_rx) = mpsc::unbounded_channel::<Request>();
 
@@ -346,14 +385,8 @@ pub async fn run() -> Result<()> {
         _ = tokio::signal::ctrl_c() => {},
         _ = term.recv() => {},
     }
-    let saved = {
-        let s = ctx.lock();
-        SavedState {
-            profile_name: s.profile_name.clone(),
-            effect: s.effect,
-        }
-    };
-    saved.save(&dir).ok();
+    ctx.saved_state().save(&dir).ok();
+    fans::on_shutdown(&ctx);
     ipc::cleanup();
     eprintln!("[daemon] detenido");
     Ok(())

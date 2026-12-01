@@ -261,6 +261,52 @@ impl Tray for LuminaTray {
         light.push(std_item("Más opciones…", |t| t.send(Request::OpenGui)));
         menu.push(submenu("Iluminación", light));
 
+        // Ventiladores
+        if s.fans.available {
+            let f = &s.fans;
+            let mut items: Vec<MenuItem<Self>> = f
+                .fans
+                .iter()
+                .map(|fan| disabled(format!("{}: {} rpm · {}%", fan.label, fan.rpm, fan.percent)))
+                .collect();
+            items.push(MenuItem::Separator);
+            if f.writable {
+                let names = f.profiles.clone();
+                items.push(
+                    RadioGroup {
+                        selected: names
+                            .iter()
+                            .position(|n| *n == f.profile)
+                            .unwrap_or(usize::MAX),
+                        select: Box::new(move |t: &mut Self, i| {
+                            if let Some(name) = t.snap.fans.profiles.get(i).cloned() {
+                                t.snap.fans.profile = name.clone();
+                                t.send(Request::SetFanProfile { name });
+                            }
+                        }),
+                        options: names
+                            .iter()
+                            .map(|n| RadioItem {
+                                label: n.clone(),
+                                ..Default::default()
+                            })
+                            .collect(),
+                    }
+                    .into(),
+                );
+                items.push(std_item("Ajustar a mano…", |t| t.send(Request::OpenGui)));
+            } else {
+                items.push(disabled("Sin permiso de escritura"));
+                items.push(disabled("(ver ~/luminargb-rs/README.md)"));
+            }
+            let title = if f.profile.is_empty() {
+                "—".to_string()
+            } else {
+                f.profile.clone()
+            };
+            menu.push(submenu(format!("Ventiladores: {title}"), items));
+        }
+
         // Servicios activos
         let services: Vec<MenuItem<Self>> = if s.services.is_empty() {
             vec![disabled("Ningún servicio con puerto activo")]

@@ -26,34 +26,23 @@ echo 10 > /proc/sys/vm/swappiness
 echo 0 > /proc/sys/kernel/nmi_watchdog 2>/dev/null || true
 echo 1500 > /proc/sys/vm/dirty_writeback_centisecs 2>/dev/null || true
 
-# --- 6. Curvas SmartFan en Hardware (NCT6798D) ---
+# --- 6. Ventiladores (NCT6798): perfil "Equilibrado" de LuminaRGB hasta que inicie la sesión ---
+# Puntos (°C → %): 30→30, 45→40, 60→60, 72→85, 82→100. fan5 (posible bomba) nunca baja de 60 %.
+# Después, LuminaRGB aplica el perfil elegido (config: ~/.config/luminargb/config.toml).
+curve() {  # canal  pwm1 pwm2 pwm3 pwm4 pwm5
+    local n=$1; shift
+    local temps=(30000 45000 60000 72000 82000) k=1
+    for pwm in "$@"; do
+        echo "${temps[$((k-1))]}" > "${HWMON}/pwm${n}_auto_point${k}_temp" 2>/dev/null || true
+        echo "$pwm"               > "${HWMON}/pwm${n}_auto_point${k}_pwm"  2>/dev/null || true
+        k=$((k+1))
+    done
+    echo 5 > "${HWMON}/pwm${n}_enable" 2>/dev/null || true
+}
 if [ -n "$HWMON" ] && [ -d "$HWMON" ]; then
-
-    # fan2: curva SmartFan 5 puntos (sensor CPU PECI, temp_sel=8)
-    echo 1     > "${HWMON}/pwm2_auto_point1_pwm" 2>/dev/null || true
-    echo 20000 > "${HWMON}/pwm2_auto_point1_temp" 2>/dev/null || true
-    echo 100   > "${HWMON}/pwm2_auto_point2_pwm" 2>/dev/null || true
-    echo 50000 > "${HWMON}/pwm2_auto_point2_temp" 2>/dev/null || true
-    echo 160   > "${HWMON}/pwm2_auto_point3_pwm" 2>/dev/null || true
-    echo 65000 > "${HWMON}/pwm2_auto_point3_temp" 2>/dev/null || true
-    echo 220   > "${HWMON}/pwm2_auto_point4_pwm" 2>/dev/null || true
-    echo 75000 > "${HWMON}/pwm2_auto_point4_temp" 2>/dev/null || true
-    echo 255   > "${HWMON}/pwm2_auto_point5_pwm" 2>/dev/null || true
-    echo 85000 > "${HWMON}/pwm2_auto_point5_temp" 2>/dev/null || true
-    echo 5     > "${HWMON}/pwm2_enable" 2>/dev/null || true
-
-    # fan5: curva SmartFan silenciosa (~780 RPM en reposo, en lugar de 100% fijo)
-    echo 76    > "${HWMON}/pwm5_auto_point1_pwm" 2>/dev/null || true
-    echo 20000 > "${HWMON}/pwm5_auto_point1_temp" 2>/dev/null || true
-    echo 100   > "${HWMON}/pwm5_auto_point2_pwm" 2>/dev/null || true
-    echo 50000 > "${HWMON}/pwm5_auto_point2_temp" 2>/dev/null || true
-    echo 160   > "${HWMON}/pwm5_auto_point3_pwm" 2>/dev/null || true
-    echo 65000 > "${HWMON}/pwm5_auto_point3_temp" 2>/dev/null || true
-    echo 220   > "${HWMON}/pwm5_auto_point4_pwm" 2>/dev/null || true
-    echo 75000 > "${HWMON}/pwm5_auto_point4_temp" 2>/dev/null || true
-    echo 255   > "${HWMON}/pwm5_auto_point5_pwm" 2>/dev/null || true
-    echo 85000 > "${HWMON}/pwm5_auto_point5_temp" 2>/dev/null || true
-    echo 5     > "${HWMON}/pwm5_enable" 2>/dev/null || true
+    curve 2  77 102 153 217 255   # CPU
+    curve 4  77 102 153 217 255   # chasis
+    curve 5 153 153 153 217 255   # bomba / AIO (mínimo 60 %)
 fi
 
 exit 0

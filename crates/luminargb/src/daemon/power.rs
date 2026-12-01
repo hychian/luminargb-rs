@@ -302,7 +302,19 @@ pub async fn set_mode(ctx: &Arc<Ctx>, mode: PowerMode) -> Result<String> {
         warnings.push(format!("TuneD: {e:#}"));
     }
 
-    // 5. Iluminación
+    // 5. Ventiladores
+    let fan_profile = {
+        let s = ctx.lock();
+        super::fans::profile_for_mode(&s.cfg.fans, mode).to_string()
+    };
+    if !fan_profile.is_empty()
+        && ctx.lock().cfg.fans.enabled
+        && let Err(e) = super::fans::apply(ctx, &fan_profile).await
+    {
+        warnings.push(format!("ventiladores: {e:#}"));
+    }
+
+    // 6. Iluminación
     if !mc.profile.is_empty()
         && let Err(e) = ctx.apply_profile(&mc.profile)
     {

@@ -126,7 +126,9 @@ pub async fn run(ctx: Arc<Ctx>) {
         let (fast, subscribed) = {
             let s = ctx.lock();
             (
-                s.effect.kind.needs_telemetry() || s.subscribers > 0,
+                s.effect.kind.needs_telemetry()
+                    || s.subscribers > 0
+                    || s.fan_profile == lumina_core::fans::MANUAL,
                 s.subscribers > 0,
             )
         };
@@ -159,7 +161,9 @@ pub async fn run(ctx: Arc<Ctx>) {
             ram_used_gib: ram_used,
             ram_total_gib: ram_total,
         };
+        let cpu_temp = t.cpu_temp;
         ctx.lock().telemetry = t;
+        super::fans::safety_check(&ctx, cpu_temp).await;
         // La bandeja solo necesita refrescarse cada ~10 s; los suscriptores reciben
         // la telemetría con sus propios eventos periódicos.
         if !fast || (!subscribed && ticks.is_multiple_of(20)) {

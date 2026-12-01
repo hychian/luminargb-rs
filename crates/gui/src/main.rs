@@ -10,9 +10,11 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, Color32, RichText};
 use lumina_core::Rgb;
 use lumina_core::effects::{EffectConfig, EffectKind, Inputs, render_device};
+use lumina_core::fans::MANUAL;
 use lumina_core::ipc::{Request, Response, ServiceKind, Snapshot, socket_path};
 use lumina_core::power::PowerMode;
 use lumina_core::profiles::{Profile, ProfileInfo};
+use std::collections::BTreeMap;
 
 #[derive(Default)]
 struct Shared {
@@ -117,6 +119,9 @@ struct App {
     remote_effect: Option<EffectConfig>,
     pending_since: Option<Instant>,
     new_profile_name: String,
+    /// Porcentajes del modo manual mientras se arrastran los deslizadores.
+    fan_draft: BTreeMap<String, u8>,
+    fan_pending: Option<Instant>,
     started: Instant,
 }
 
@@ -330,6 +335,64 @@ impl App {
         }
     }
 
+    fn fans(&mut self, ui: &mut egui::Ui, snap: &Snapshot) {
+        let f = &snap.fans;
+        if !f.available {
+            return;
+        }
+        ui.heading("Ventiladores");
+        if !f.writable {
+            ui.colored_label(
+                Color32::from_rgb(245, 158, 11),
+                f.notice
+                    .clone()
+                    .unwrap_or_else(|| "Sin permiso para escribir en los ventiladores.".into()),
+            );
+        }
+        ui.horizontal_wrapped(|ui| {
+            for name in &f.profiles {
+                let active = *name == f.profile;
+                if ui
+                    .add_enabled(f.writable, egui::Button::selectable(active, name))
+                    .clicked()
+                    && !active
+                {
+                    self.send(Request::SetFanProfile { name: name.clone() });
+                }
+            }
+        });
+        if self.fan_pending.is_none() {
+            self.fan_draft = f.manual.clone();
+        }
+        let manual_active = f.profile == MANUAL;
+        ui.add_space(4.0);
+        egui::Grid::new("fans").num_columns(4).spacing([14.0, 6.0]).show(ui, |ui| {
+            for fan in &f.fans {
+                ui.label(&fan.label).on_hover_text(&fan.id);
+                ui.label(format!("{} rpm", fan.rpm));
+                ui.add(egui::ProgressBar::new(fan.percent as f32 / 100.0).text(format!("{}%", fan.percent)).desired_width(140.0));
+                let mut v = *self.fan_draft.get(&fan.id).unwrap_or(&fan.min_percent);
+                let slider = egui::Slider::new(&mut v, fan.min_percent..=100).suffix("%").text("manual");
+                let resp = ui.add_enabled(f.writable, slider).on_hover_text(format!(
+                    "Velocidad fija en modo Manual (mínimo {}%). Si la CPU pasa de 85 °C, se vuelve a «Máximo».",
+                    fan.min_percent
+                ));
+                if resp.changed() {
+                    self.fan_draft.insert(fan.id.clone(), v);
+                    self.fan_pending = Some(Instant::now());
+                }
+                ui.end_row();
+            }
+        });
+        if !manual_active && f.writable {
+            ui.label(
+                RichText::new("Mover un deslizador activa el modo Manual.")
+                    .small()
+                    .weak(),
+            );
+        }
+    }
+
     fn services(&self, ui: &mut egui::Ui, snap: &Snapshot) {
         ui.heading(format!("Servicios activos ({})", snap.services.len()));
         if snap.services.is_empty() {
@@ -420,6 +483,16 @@ impl eframe::App for App {
             self.remote_effect = Some(s.effect);
         }
 
+        // Modo manual de ventiladores: envía al soltar o tras 250 ms quieto.
+        if let Some(t) = self.fan_pending
+            && t.elapsed() >= Duration::from_millis(250)
+        {
+            self.send(Request::SetManualFans {
+                values: self.fan_draft.clone(),
+            });
+            self.fan_pending = None;
+        }
+
         // Aplica los cambios del editor en vivo (agrupados cada 120 ms).
         if let (Some(t), Some(d)) = (self.pending_since, self.draft)
             && t.elapsed() >= Duration::from_millis(120)
@@ -467,6 +540,9 @@ impl eframe::App for App {
                     ui.add_space(14.0);
                     ui.separator();
                     self.preview(ui, s);
+                    ui.add_space(14.0);
+                    ui.separator();
+                    self.fans(ui, s);
                     ui.add_space(14.0);
                     ui.separator();
                     self.services(ui, s);
@@ -519,6 +595,8 @@ fn main() -> eframe::Result {
                 remote_effect: None,
                 pending_since: None,
                 new_profile_name: String::new(),
+                fan_draft: BTreeMap::new(),
+                fan_pending: None,
                 started: Instant::now(),
             }))
         }),

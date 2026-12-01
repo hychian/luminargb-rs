@@ -1,0 +1,268 @@
+//! Control de ventiladores sobre el chip hwmon (NCT6798).
+//!
+//! - Curvas: se escriben los 5 puntos `pwmN_auto_pointK_{temp,pwm}` y se pone
+//!   `pwmN_enable = 5` (SmartFan IV). El chip sigue la curva sin ayuda del daemon.
+//! - Fijo: `pwmN_enable = 1` y `pwmN = valor`.
+//!
+//! Escribir requiere la regla udev de `extras/` (grupo wheel con escritura en pwm*).
+
+use std::collections::BTreeMap;
+use std::ffi::CString;
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use anyhow::{Context, Result, anyhow};
+use lumina_core::fans::{
+    FanChannel, FanConfig, FanSetting, FanStatus, FansSnapshot, MANUAL, pct_to_pwm, pwm_to_pct,
+};
+use lumina_core::power::PowerMode;
+
+use super::Ctx;
+
+pub const PERMISSION_HINT: &str = "Sin permiso para escribir en los ventiladores. Instala la regla udev: \
+     sudo install -m644 ~/luminargb-rs/extras/90-luminargb-fans.rules /etc/udev/rules.d/ && \
+     sudo udevadm trigger --action=add --subsystem-match=hwmon";
+
+pub fn find_hwmon(chip: &str) -> Option<PathBuf> {
+    std::fs::read_dir("/sys/class/hwmon")
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| {
+            std::fs::read_to_string(p.join("name"))
+                .map(|n| n.trim() == chip)
+                .unwrap_or(false)
+        })
+}
+
+fn writable(path: &Path) -> bool {
+    CString::new(path.as_os_str().as_bytes())
+        .map(|c| unsafe { libc::access(c.as_ptr(), libc::W_OK) } == 0)
+        .unwrap_or(false)
+}
+
+fn can_write(hw: &Path, channels: &[FanChannel]) -> bool {
+    !channels.is_empty()
+        && channels.iter().filter_map(|c| c.index()).all(|i| {
+            writable(&hw.join(format!("pwm{i}"))) && writable(&hw.join(format!("pwm{i}_enable")))
+        })
+}
+
+fn write(hw: &Path, file: &str, value: impl ToString) -> Result<()> {
+    std::fs::write(hw.join(file), value.to_string())
+        .with_context(|| format!("no se pudo escribir {file}"))
+}
+
+fn read_num(hw: &Path, file: &str) -> Option<u32> {
+    std::fs::read_to_string(hw.join(file))
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+}
+
+fn apply_setting(hw: &Path, idx: u8, setting: &FanSetting) -> Result<()> {
+    match setting {
+        FanSetting::Fixed { percent } => {
+            write(hw, &format!("pwm{idx}_enable"), 1)?;
+            write(hw, &format!("pwm{idx}"), pct_to_pwm(*percent))?;
+        }
+        FanSetting::Curve { points } => {
+            for (k, (temp, pct)) in points.iter().enumerate() {
+                let k = k + 1;
+                write(
+                    hw,
+                    &format!("pwm{idx}_auto_point{k}_temp"),
+                    *temp as u32 * 1000,
+                )?;
+                write(hw, &format!("pwm{idx}_auto_point{k}_pwm"), pct_to_pwm(*pct))?;
+            }
+            write(hw, &format!("pwm{idx}_enable"), 5)?;
+        }
+    }
+    Ok(())
+}
+
+/// Escribe un perfil en el chip (sin tocar el estado del daemon).
+fn write_profile(cfg: &FanConfig, profile: &str, manual: &BTreeMap<String, u8>) -> Result<()> {
+    let hw =
+        find_hwmon(&cfg.chip).ok_or_else(|| anyhow!("no se encontró el chip «{}»", cfg.chip))?;
+    if !can_write(&hw, &cfg.channels) {
+        return Err(anyhow!(PERMISSION_HINT));
+    }
+    for (ch, setting) in cfg.resolve(profile, manual)? {
+        let idx = ch
+            .index()
+            .ok_or_else(|| anyhow!("canal inválido «{}»", ch.id))?;
+        apply_setting(&hw, idx, &setting).with_context(|| format!("{} ({})", ch.label, ch.id))?;
+    }
+    Ok(())
+}
+
+/// Aplica un perfil y lo deja como activo.
+pub async fn apply(ctx: &Arc<Ctx>, name: &str) -> Result<String> {
+    let (cfg, manual) = {
+        let s = ctx.lock();
+        (s.cfg.fans.clone(), s.fan_manual.clone())
+    };
+    if !cfg.enabled {
+        return Err(anyhow!(
+            "el control de ventiladores está desactivado en config.toml"
+        ));
+    }
+    let canonical = cfg.canonical_name(name).ok_or_else(|| {
+        anyhow!(
+            "no existe el perfil «{name}». Disponibles: {}",
+            cfg.profile_names().join(", ")
+        )
+    })?;
+    let c2 = canonical.clone();
+    tokio::task::spawn_blocking(move || write_profile(&cfg, &c2, &manual)).await??;
+    {
+        let mut s = ctx.lock();
+        s.fan_profile = canonical.clone();
+        s.fan_notice = None;
+    }
+    ctx.request_save();
+    ctx.bump();
+    Ok(format!("Ventiladores: {canonical}"))
+}
+
+/// Cambia porcentajes del modo manual y lo activa.
+pub async fn set_manual(ctx: &Arc<Ctx>, values: BTreeMap<String, u8>) -> Result<String> {
+    {
+        let mut s = ctx.lock();
+        let known: Vec<String> = s.cfg.fans.channels.iter().map(|c| c.id.clone()).collect();
+        for (k, v) in values {
+            if !known.contains(&k) {
+                return Err(anyhow!(
+                    "canal desconocido «{k}» (disponibles: {})",
+                    known.join(", ")
+                ));
+            }
+            s.fan_manual.insert(k, v.min(100));
+        }
+    }
+    apply(ctx, MANUAL).await
+}
+
+/// Perfil asociado a un modo de energía ("" = no cambiar).
+pub fn profile_for_mode(cfg: &FanConfig, mode: PowerMode) -> &str {
+    match mode {
+        PowerMode::Server => &cfg.modes.server,
+        PowerMode::Desktop => &cfg.modes.desktop,
+        PowerMode::Performance => &cfg.modes.performance,
+    }
+}
+
+/// Al arrancar: restaura el último perfil o el del modo actual.
+pub async fn init(ctx: &Arc<Ctx>) {
+    let (cfg, saved, mode) = {
+        let s = ctx.lock();
+        (s.cfg.fans.clone(), s.fan_profile.clone(), s.power.mode)
+    };
+    if !cfg.enabled {
+        return;
+    }
+    let Some(hw) = find_hwmon(&cfg.chip) else {
+        ctx.lock().fan_notice = Some(format!(
+            "No se encontró el chip de ventiladores «{}»",
+            cfg.chip
+        ));
+        return;
+    };
+    if !can_write(&hw, &cfg.channels) {
+        eprintln!("[ventiladores] sin permiso de escritura; ver extras/90-luminargb-fans.rules");
+        ctx.lock().fan_notice = Some(PERMISSION_HINT.into());
+        return;
+    }
+    let target = if saved.is_empty() {
+        profile_for_mode(&cfg, mode).to_string()
+    } else {
+        saved
+    };
+    if target.is_empty() {
+        return;
+    }
+    match apply(ctx, &target).await {
+        Ok(m) => eprintln!("[ventiladores] {m}"),
+        Err(e) => {
+            eprintln!("[ventiladores] {e:#}");
+            ctx.lock().fan_notice = Some(format!("{e:#}"));
+        }
+    }
+}
+
+/// Protección del modo manual: si la CPU se calienta demasiado, pasa a Máximo.
+pub async fn safety_check(ctx: &Arc<Ctx>, cpu_temp: f64) {
+    let manual = ctx.lock().fan_profile == MANUAL;
+    if manual && cpu_temp >= lumina_core::fans::MANUAL_SAFETY_TEMP {
+        let msg =
+            format!("CPU a {cpu_temp:.0} °C en modo manual: ventiladores al máximo por seguridad");
+        eprintln!("[ventiladores] {msg}");
+        if apply(ctx, lumina_core::fans::SAFETY_PROFILE).await.is_ok() {
+            super::spawn::notify("LuminaRGB · Ventiladores", &msg);
+        }
+    }
+}
+
+/// Al cerrar el daemon: si está en manual (velocidad fija, sin reacción a la
+/// temperatura), deja una curva en el chip. El estado guardado sigue en Manual.
+pub fn on_shutdown(ctx: &Ctx) {
+    let (cfg, profile) = {
+        let s = ctx.lock();
+        (s.cfg.fans.clone(), s.fan_profile.clone())
+    };
+    if cfg.enabled && profile == MANUAL {
+        let _ = write_profile(&cfg, &cfg.modes.desktop, &BTreeMap::new())
+            .or_else(|_| write_profile(&cfg, "Equilibrado", &BTreeMap::new()));
+    }
+}
+
+/// Estado para la bandeja, la ventana y la CLI (lecturas baratas de sysfs).
+pub fn snapshot(
+    cfg: &FanConfig,
+    profile: &str,
+    manual: &BTreeMap<String, u8>,
+    notice: Option<String>,
+) -> FansSnapshot {
+    if !cfg.enabled {
+        return FansSnapshot::default();
+    }
+    let hw = find_hwmon(&cfg.chip);
+    let fans = hw
+        .as_deref()
+        .map(|hw| {
+            cfg.channels
+                .iter()
+                .filter_map(|c| {
+                    let i = c.index()?;
+                    Some(FanStatus {
+                        id: c.id.clone(),
+                        label: c.label.clone(),
+                        rpm: read_num(hw, &format!("fan{i}_input")).unwrap_or(0),
+                        percent: pwm_to_pct(
+                            read_num(hw, &format!("pwm{i}")).unwrap_or(0).min(255) as u8
+                        ),
+                        min_percent: c.min_percent,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut manual_full = cfg.manual.clone();
+    manual_full.extend(manual.iter().map(|(k, v)| (k.clone(), *v)));
+    FansSnapshot {
+        available: hw.is_some(),
+        writable: hw
+            .as_deref()
+            .map(|h| can_write(h, &cfg.channels))
+            .unwrap_or(false),
+        profile: profile.to_string(),
+        profiles: cfg.profile_names(),
+        manual: manual_full,
+        fans,
+        notice,
+    }
+}

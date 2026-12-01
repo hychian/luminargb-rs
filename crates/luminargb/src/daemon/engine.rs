@@ -159,11 +159,7 @@ async fn send(dev: &mut Device, frame: Vec<Rgb>) -> Result<()> {
     Ok(())
 }
 
-async fn drive(
-    ctx: &Arc<Ctx>,
-    client: &OpenRgbClient,
-    controllers: Vec<Controller>,
-) -> Result<()> {
+async fn drive(ctx: &Arc<Ctx>, client: &OpenRgbClient, controllers: Vec<Controller>) -> Result<()> {
     let mut devices: Vec<Device> = Vec::with_capacity(controllers.len());
     for (i, c) in controllers.into_iter().enumerate() {
         if let Err(e) = c.set_controllable_mode().await {

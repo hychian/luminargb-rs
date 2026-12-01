@@ -6,6 +6,7 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
 use crate::effects::EffectConfig;
+use crate::fans::FanConfig;
 use crate::power::PowerMode;
 
 pub fn config_dir() -> PathBuf {
@@ -225,6 +226,7 @@ pub struct Config {
     pub lighting: Lighting,
     pub services: Services,
     pub remote: Remote,
+    pub fans: FanConfig,
 }
 
 impl Config {
@@ -264,6 +266,12 @@ impl Config {
 pub struct SavedState {
     pub profile_name: String,
     pub effect: EffectConfig,
+    /// Perfil de ventiladores activo (None = no se ha elegido ninguno todavía).
+    #[serde(default)]
+    pub fan_profile: Option<String>,
+    /// Últimos porcentajes del modo manual.
+    #[serde(default)]
+    pub fan_manual: std::collections::BTreeMap<String, u8>,
 }
 
 impl Default for SavedState {
@@ -275,11 +283,21 @@ impl Default for SavedState {
         Self {
             profile_name: magma.name,
             effect: magma.effect,
+            ..Self::empty()
         }
     }
 }
 
 impl SavedState {
+    fn empty() -> Self {
+        Self {
+            profile_name: String::new(),
+            effect: EffectConfig::default(),
+            fan_profile: None,
+            fan_manual: Default::default(),
+        }
+    }
+
     pub fn path() -> PathBuf {
         config_dir().join("state.toml")
     }
@@ -306,6 +324,7 @@ impl SavedState {
             return Some(Self {
                 profile_name: p.name,
                 effect: p.effect,
+                ..Self::empty()
             });
         }
         let ec = v.get("effect_config")?;
@@ -317,6 +336,7 @@ impl SavedState {
                     kind: crate::effects::EffectKind::Off,
                     ..Default::default()
                 },
+                ..Self::empty()
             });
         }
         if kind == "static" {
@@ -331,6 +351,7 @@ impl SavedState {
                     brightness,
                     ..Default::default()
                 },
+                ..Self::empty()
             });
         }
         None
