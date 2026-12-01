@@ -153,7 +153,7 @@ impl Default for Services {
         Self {
             exclude: [
                 "luminargb*",
-                "openrgb*",
+                "*openrgb*",
                 "plasma-*",
                 "xdg-*",
                 "dbus*",

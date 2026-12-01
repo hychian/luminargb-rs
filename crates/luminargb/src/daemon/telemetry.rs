@@ -135,7 +135,12 @@ pub async fn run(ctx: Arc<Ctx>) {
         } else {
             Duration::from_secs(10)
         };
-        tokio::time::sleep(period).await;
+        // Primera lectura inmediata (la carga necesita dos muestras: 200 ms).
+        if ticks == 0 {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        } else {
+            tokio::time::sleep(period).await;
+        }
         ticks += 1;
 
         let (load, cores) = cpu.sample();

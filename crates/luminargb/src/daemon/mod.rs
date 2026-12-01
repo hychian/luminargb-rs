@@ -252,6 +252,22 @@ async fn saver(ctx: Arc<Ctx>) {
     }
 }
 
+type TaskFuture = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
+
+/// Mantiene viva una tarea: si termina o entra en pánico, la relanza a los 3 s.
+fn supervise(name: &'static str, ctx: Arc<Ctx>, make: fn(Arc<Ctx>) -> TaskFuture) {
+    tokio::spawn(async move {
+        loop {
+            let res = tokio::spawn(make(ctx.clone())).await;
+            match res {
+                Err(e) if e.is_panic() => eprintln!("[{name}] la tarea falló (pánico); se relanza en 3 s"),
+                _ => eprintln!("[{name}] la tarea terminó; se relanza en 3 s"),
+            }
+            tokio::time::sleep(Duration::from_secs(3)).await;
+        }
+    });
+}
+
 pub async fn run() -> Result<()> {
     let dir = config_dir();
     let cfg = Config::load_or_create(&Config::path())
@@ -304,9 +320,9 @@ pub async fn run() -> Result<()> {
     );
 
     tokio::spawn(saver(ctx.clone()));
-    tokio::spawn(engine::run(ctx.clone()));
-    tokio::spawn(telemetry::run(ctx.clone()));
-    tokio::spawn(services::run(ctx.clone()));
+    supervise("motor RGB", ctx.clone(), |c| Box::pin(engine::run(c)));
+    supervise("telemetría", ctx.clone(), |c| Box::pin(telemetry::run(c)));
+    supervise("servicios", ctx.clone(), |c| Box::pin(services::run(c)));
     tokio::spawn(power::watch_tuned(ctx.clone()));
     tokio::spawn(ipc::serve(ctx.clone(), listener));
     tokio::spawn(tray::run(ctx.clone(), tray_tx));

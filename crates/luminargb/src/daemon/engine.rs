@@ -23,7 +23,7 @@ const OPENRGB_ADDR: (std::net::Ipv4Addr, u16) = (std::net::Ipv4Addr::LOCALHOST, 
 const STATIC_KEEPALIVE: Duration = Duration::from_secs(30);
 const SLOW_PERIOD: Duration = Duration::from_millis(500);
 const AUDIO_PERIOD: Duration = Duration::from_millis(33);
-const DEVICE_RECHECK: Duration = Duration::from_secs(30);
+const DEVICE_RECHECK: Duration = Duration::from_secs(60);
 
 fn device_kind(t: DeviceType) -> DeviceKind {
     match t {
@@ -100,7 +100,7 @@ pub async fn run(ctx: Arc<Ctx>) {
                     Ok(group) if !group.is_empty() => {
                         empty_since = None;
                         let controllers: Vec<Controller> = group.into_iter().collect();
-                        if let Err(e) = drive(&ctx, &mut client, controllers).await {
+                        if let Err(e) = drive(&ctx, &client, controllers).await {
                             eprintln!("[openrgb] conexión perdida: {e:#}");
                         }
                     }
@@ -161,7 +161,7 @@ async fn send(dev: &mut Device, frame: Vec<Rgb>) -> Result<()> {
 
 async fn drive(
     ctx: &Arc<Ctx>,
-    client: &mut OpenRgbClient,
+    client: &OpenRgbClient,
     controllers: Vec<Controller>,
 ) -> Result<()> {
     let mut devices: Vec<Device> = Vec::with_capacity(controllers.len());
@@ -233,10 +233,12 @@ async fn drive(
             // Comprueba de vez en cuando si cambió la lista de dispositivos.
             if last_check.elapsed() >= DEVICE_RECHECK {
                 last_check = Instant::now();
+                // `get_controller_count` hace assert! con el protocolo v6; get_all_controllers
+                // sirve para todas las versiones.
                 let count = client
-                    .get_controller_count()
+                    .get_all_controllers()
                     .await
-                    .map(|c| c as usize)
+                    .map(|g| g.len())
                     .unwrap_or(0);
                 if count != devices.len() {
                     return Err(anyhow!(

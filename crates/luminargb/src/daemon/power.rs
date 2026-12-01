@@ -16,9 +16,11 @@ use super::{Ctx, proc};
     default_path = "/Tuned"
 )]
 trait Tuned {
+    #[zbus(name = "active_profile")]
     fn active_profile(&self) -> zbus::Result<String>;
+    #[zbus(name = "switch_profile")]
     fn switch_profile(&self, profile: &str) -> zbus::Result<(bool, String)>;
-    #[zbus(signal)]
+    #[zbus(signal, name = "profile_changed")]
     fn profile_changed(&self, profile: String, result: bool, message: String) -> zbus::Result<()>;
 }
 
