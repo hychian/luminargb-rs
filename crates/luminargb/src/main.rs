@@ -202,7 +202,11 @@ fn print_fans(s: &Snapshot) {
     }
     println!(
         "Perfil: {}{}",
-        if f.profile.is_empty() { "ninguno aplicado todavía" } else { f.profile.as_str() },
+        if f.profile.is_empty() {
+            "ninguno aplicado todavía"
+        } else {
+            f.profile.as_str()
+        },
         if f.writable {
             ""
         } else {

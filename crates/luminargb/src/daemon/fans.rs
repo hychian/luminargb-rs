@@ -172,10 +172,20 @@ pub async fn init(ctx: &Arc<Ctx>) {
         ));
         return;
     };
-    if !can_write(&hw, &cfg.channels) {
-        eprintln!("[ventiladores] sin permiso de escritura; ver extras/90-luminargb-fans.rules");
-        ctx.lock().fan_notice = Some(PERMISSION_HINT.into());
-        return;
+    // udev aplica los permisos de forma asíncrona: espera hasta 2 minutos antes de rendirse.
+    let mut tries = 0;
+    while !can_write(&hw, &cfg.channels) {
+        if tries == 0 {
+            ctx.lock().fan_notice = Some(PERMISSION_HINT.into());
+        }
+        if tries >= 24 {
+            eprintln!(
+                "[ventiladores] sin permiso de escritura; ver extras/90-luminargb-fans.rules"
+            );
+            return;
+        }
+        tries += 1;
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
     }
     let target = if saved.is_empty() {
         profile_for_mode(&cfg, mode).to_string()

@@ -348,7 +348,10 @@ pub async fn run() -> Result<()> {
     });
 
     power::init(&ctx).await;
-    fans::init(&ctx).await;
+    {
+        let c = ctx.clone();
+        tokio::spawn(async move { fans::init(&c).await });
+    }
 
     let (tray_tx, mut tray_rx) = mpsc::unbounded_channel::<Request>();
 
