@@ -5,6 +5,7 @@ pub mod config;
 pub mod effects;
 pub mod fans;
 pub mod ipc;
+pub mod outgauge;
 pub mod power;
 pub mod profiles;
 
