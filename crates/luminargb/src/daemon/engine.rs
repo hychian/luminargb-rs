@@ -15,7 +15,6 @@ use lumina_core::effects::{
 };
 use openrgb2::{Color, Controller, DeviceType, OpenRgbClient};
 
-use super::audio::AudioCapture;
 use super::power::SystemdManagerProxy;
 use super::{Ctx, proc};
 
@@ -185,7 +184,6 @@ async fn drive(ctx: &Arc<Ctx>, client: &OpenRgbClient, controllers: Vec<Controll
     set_connected(ctx, true, layouts);
 
     let mut step: u64 = 0;
-    let mut audio: Option<AudioCapture> = None;
     let mut last_check = Instant::now();
     let mut last_effect: Option<EffectConfig> = None;
 
@@ -201,6 +199,18 @@ async fn drive(ctx: &Arc<Ctx>, client: &OpenRgbClient, controllers: Vec<Controll
                 )
             };
 
+            // Aviso temporal (Flash): color fijo encima del efecto, sin tocarlo.
+            let flash = ctx.active_flash();
+            let cfg = match flash {
+                Some((c, _)) => EffectConfig {
+                    kind: EffectKind::Static,
+                    primary: c,
+                    brightness: 100,
+                    ..Default::default()
+                },
+                None => cfg,
+            };
+
             // Si cambió el efecto, fuerza el reenvío y reinicia la animación.
             if last_effect != Some(cfg) {
                 if last_effect.map(|e| e.kind) != Some(cfg.kind) {
@@ -210,20 +220,6 @@ async fn drive(ctx: &Arc<Ctx>, client: &OpenRgbClient, controllers: Vec<Controll
                     d.last_frame.clear();
                 }
                 last_effect = Some(cfg);
-            }
-
-            // Captura de audio solo mientras haga falta.
-            match (cfg.kind.needs_audio(), audio.is_some()) {
-                (true, false) => match AudioCapture::start() {
-                    Ok(a) => audio = Some(a),
-                    Err(e) => eprintln!("[audio] no se pudo iniciar pw-record: {e}"),
-                },
-                (false, true) => {
-                    if let Some(a) = audio.take() {
-                        a.stop().await;
-                    }
-                }
-                _ => {}
             }
 
             // Comprueba de vez en cuando si cambió la lista de dispositivos.
@@ -246,7 +242,7 @@ async fn drive(ctx: &Arc<Ctx>, client: &OpenRgbClient, controllers: Vec<Controll
 
             let inputs = Inputs {
                 telemetry,
-                audio: audio.as_ref().map(|a| a.levels()).unwrap_or_default(),
+                audio: ctx.audio(),
                 minutes_of_day: proc::local_minutes_of_day(),
                 gpu_zone_patterns: gpu_zones.iter().map(|z| z.to_lowercase()).collect(),
             };
@@ -288,7 +284,11 @@ async fn drive(ctx: &Arc<Ctx>, client: &OpenRgbClient, controllers: Vec<Controll
             step = step.wrapping_add(1);
 
             // Espera al siguiente fotograma, o a que cambie el efecto.
-            let wait = period.saturating_sub(frame_start.elapsed());
+            let mut wait = period.saturating_sub(frame_start.elapsed());
+            if let Some((_, left)) = flash {
+                // Despierta justo al terminar el aviso para restaurar el efecto.
+                wait = wait.min(left + Duration::from_millis(10));
+            }
             tokio::select! {
                 _ = tokio::time::sleep(wait) => {},
                 _ = ctx.effect_changed.notified() => {},
@@ -297,8 +297,5 @@ async fn drive(ctx: &Arc<Ctx>, client: &OpenRgbClient, controllers: Vec<Controll
     }
     .await;
 
-    if let Some(a) = audio.take() {
-        a.stop().await;
-    }
     result
 }

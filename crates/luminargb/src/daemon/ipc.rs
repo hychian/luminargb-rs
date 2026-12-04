@@ -73,6 +73,9 @@ async fn connection(ctx: Arc<Ctx>, stream: UnixStream) -> std::io::Result<()> {
         if req == Request::Subscribe {
             return subscribe(ctx, w, lines).await;
         }
+        if req == Request::SubscribeAudio {
+            return subscribe_audio(ctx, w, lines).await;
+        }
         let resp = handle(&ctx, req).await;
         write_line(&mut w, &resp).await?;
     }
@@ -113,5 +116,30 @@ async fn subscribe(
     }
     .await;
     ctx.lock().subscribers -= 1;
+    result
+}
+
+/// Envía los niveles de audio ~30 veces por segundo mientras el cliente siga conectado.
+async fn subscribe_audio(
+    ctx: Arc<Ctx>,
+    mut w: tokio::net::unix::OwnedWriteHalf,
+    mut lines: tokio::io::Lines<BufReader<tokio::net::unix::OwnedReadHalf>>,
+) -> std::io::Result<()> {
+    ctx.lock().audio_subscribers += 1;
+    let mut tick = tokio::time::interval(Duration::from_millis(33));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let result = async {
+        loop {
+            tokio::select! {
+                _ = tick.tick() => {
+                    write_line(&mut w, &Response::Audio { levels: ctx.audio() }).await?;
+                }
+                l = lines.next_line() => if l?.is_none() { break },
+            }
+        }
+        Ok(())
+    }
+    .await;
+    ctx.lock().audio_subscribers -= 1;
     result
 }

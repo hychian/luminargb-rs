@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use std::collections::BTreeMap;
 
-use crate::effects::{DeviceLayout, EffectConfig, Telemetry};
+use crate::effects::{AudioLevels, DeviceLayout, EffectConfig, Telemetry};
 use crate::fans::FansSnapshot;
 use crate::power::{PowerMode, PowerStatus};
 use crate::profiles::{Profile, ProfileInfo};
@@ -95,6 +95,14 @@ pub enum Request {
     SetManualFans {
         values: BTreeMap<String, u8>,
     },
+    /// Conexión dedicada: el daemon envía [`Response::Audio`] ~30 veces por segundo
+    /// (captura el audio mientras haya alguien suscrito).
+    SubscribeAudio,
+    /// Color fijo temporal (avisos); no cambia ni guarda el efecto actual.
+    Flash {
+        color: String,
+        millis: u32,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -118,6 +126,10 @@ pub enum Response {
     /// Evento enviado a los suscriptores.
     Event {
         snapshot: Box<Snapshot>,
+    },
+    /// Niveles de audio, para los suscritos con `SubscribeAudio`.
+    Audio {
+        levels: AudioLevels,
     },
 }
 

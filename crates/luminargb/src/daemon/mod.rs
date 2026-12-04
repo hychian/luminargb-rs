@@ -13,12 +13,12 @@ mod tray;
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use lumina_core::Rgb;
 use lumina_core::config::{Config, SavedState, config_dir};
-use lumina_core::effects::{DeviceLayout, EffectConfig, EffectKind, Telemetry};
+use lumina_core::effects::{AudioLevels, DeviceLayout, EffectConfig, EffectKind, Telemetry};
 use lumina_core::ipc::{Request, Response, ServiceInfo, Snapshot};
 use lumina_core::power::PowerStatus;
 use lumina_core::profiles::ProfileStore;
@@ -39,6 +39,10 @@ pub struct Shared {
     pub fan_profile: String,
     pub fan_manual: BTreeMap<String, u8>,
     pub fan_notice: Option<String>,
+    /// Clientes suscritos al audio (el dashboard).
+    pub audio_subscribers: usize,
+    /// Color temporal hasta el instante indicado (no se guarda).
+    pub flash: Option<(Rgb, Instant)>,
 }
 
 pub struct Ctx {
@@ -54,11 +58,24 @@ pub struct Ctx {
     pub session: zbus::Connection,
     pub system: Option<zbus::Connection>,
     pub power_ctl: power::PowerCtl,
+    /// Últimos niveles de audio (los escribe la captura, los leen motor y suscriptores).
+    pub audio_levels: Arc<Mutex<AudioLevels>>,
 }
 
 impl Ctx {
     pub fn lock(&self) -> MutexGuard<'_, Shared> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn audio(&self) -> AudioLevels {
+        *self.audio_levels.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Color de aviso activo, si lo hay, y cuánto le queda.
+    pub fn active_flash(&self) -> Option<(Rgb, Duration)> {
+        let (c, until) = self.lock().flash?;
+        let left = until.checked_duration_since(Instant::now())?;
+        Some((c, left))
     }
 
     pub fn bump(&self) {
@@ -266,6 +283,16 @@ pub async fn handle(ctx: &Arc<Ctx>, req: Request) -> Response {
             Ok(m) => Response::msg(m),
             Err(e) => Response::err(format!("{e:#}")),
         },
+        Request::SubscribeAudio => Response::err("subscribe_audio solo por conexión dedicada"),
+        Request::Flash { color, millis } => match parse_color(&color) {
+            Some(c) => {
+                let ms = millis.clamp(100, 10_000) as u64;
+                ctx.lock().flash = Some((c, Instant::now() + Duration::from_millis(ms)));
+                ctx.effect_changed.notify_one();
+                Response::ok()
+            }
+            None => Response::err(format!("color no válido: {color}")),
+        },
     }
 }
 
@@ -337,6 +364,8 @@ pub async fn run() -> Result<()> {
             fan_profile: saved.fan_profile.clone().unwrap_or_default(),
             fan_manual: saved.fan_manual.clone(),
             fan_notice: None,
+            audio_subscribers: 0,
+            flash: None,
         }),
         changed,
         effect_changed: Notify::new(),
@@ -345,6 +374,7 @@ pub async fn run() -> Result<()> {
         session,
         system,
         power_ctl: power::PowerCtl::default(),
+        audio_levels: Arc::default(),
     });
 
     power::init(&ctx).await;
@@ -364,6 +394,7 @@ pub async fn run() -> Result<()> {
     tokio::spawn(saver(ctx.clone()));
     supervise("motor RGB", ctx.clone(), |c| Box::pin(engine::run(c)));
     supervise("telemetría", ctx.clone(), |c| Box::pin(telemetry::run(c)));
+    tokio::spawn(audio::manage(ctx.clone()));
     supervise("servicios", ctx.clone(), |c| Box::pin(services::run(c)));
     tokio::spawn(power::watch_tuned(ctx.clone()));
     tokio::spawn(ipc::serve(ctx.clone(), listener));
