@@ -249,7 +249,11 @@ impl App {
                         color_row(ui, &mut d.secondary);
                         ui.end_row();
                     }
-                    if !d.kind.is_static() && !d.kind.is_slow() && !d.kind.needs_audio() {
+                    if !d.kind.is_static()
+                        && !d.kind.is_slow()
+                        && !d.kind.needs_audio()
+                        && !d.kind.needs_car()
+                    {
                         ui.label("Velocidad");
                         ui.add(egui::Slider::new(&mut d.speed, 1..=100).suffix("%"));
                         ui.end_row();
@@ -302,6 +306,15 @@ impl App {
                 RichText::new("Los efectos de audio solo se ven en el hardware.")
                     .small()
                     .weak(),
+            );
+        }
+        if cfg.kind.needs_car() {
+            ui.label(
+                RichText::new(
+                    "En BeamNG: Opciones → Otros → OutGauge, IP 127.0.0.1, puerto 4444.",
+                )
+                .small()
+                .weak(),
             );
         }
         let interval = cfg.frame_interval();

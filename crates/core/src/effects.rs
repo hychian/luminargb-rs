@@ -5,6 +5,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::color::{Rgb, kelvin_to_rgb, thermal_color};
+use crate::outgauge::CarState;
 
 pub const DEFAULT_PRIMARY: Rgb = Rgb::new(0, 240, 255);
 pub const DEFAULT_SECONDARY: Rgb = Rgb::new(255, 0, 85);
@@ -27,10 +28,11 @@ pub enum EffectKind {
     CoreMap,
     DualThermo,
     SolarCycle,
+    BeamngTach,
 }
 
 impl EffectKind {
-    pub const ALL: [EffectKind; 15] = [
+    pub const ALL: [EffectKind; 16] = [
         EffectKind::Static,
         EffectKind::Off,
         EffectKind::Breathe,
@@ -46,6 +48,7 @@ impl EffectKind {
         EffectKind::CoreMap,
         EffectKind::DualThermo,
         EffectKind::SolarCycle,
+        EffectKind::BeamngTach,
     ];
 
     pub fn label(self) -> &'static str {
@@ -65,6 +68,7 @@ impl EffectKind {
             EffectKind::CoreMap => "Mapa de núcleos",
             EffectKind::DualThermo => "Termómetro doble",
             EffectKind::SolarCycle => "Ciclo solar",
+            EffectKind::BeamngTach => "BeamNG · tacómetro",
         }
     }
 
@@ -85,11 +89,17 @@ impl EffectKind {
             EffectKind::CoreMap => "🧮",
             EffectKind::DualThermo => "🌡️",
             EffectKind::SolarCycle => "🌅",
+            EffectKind::BeamngTach => "🏎️",
         }
     }
 
     pub fn needs_audio(self) -> bool {
         matches!(self, EffectKind::AudioSpectrum | EffectKind::AudioPulse)
+    }
+
+    /// Efectos que usan la telemetría OutGauge de un juego de coches.
+    pub fn needs_car(self) -> bool {
+        matches!(self, EffectKind::BeamngTach)
     }
 
     pub fn needs_telemetry(self) -> bool {
@@ -244,6 +254,8 @@ pub struct Inputs {
     pub minutes_of_day: f64,
     /// Patrones (minúsculas) de nombres de zona que siguen la temperatura de la GPU.
     pub gpu_zone_patterns: Vec<String>,
+    /// Estado del coche (BeamNG por OutGauge).
+    pub car: CarState,
 }
 
 fn custom_or_default(color: Rgb, sentinel: Rgb, fallback: Rgb) -> Rgb {
@@ -277,6 +289,7 @@ pub fn render_device(
         EffectKind::CoreMap => core_map(cfg, di, n, &inputs.telemetry.core_loads),
         EffectKind::DualThermo => dual_thermo(cfg, dev, inputs),
         EffectKind::SolarCycle => solar_cycle(cfg, n, inputs.minutes_of_day),
+        EffectKind::BeamngTach => beamng_tach(cfg, dev, step, &inputs.car),
     }
 }
 
@@ -466,6 +479,51 @@ fn audio_pulse(cfg: &EffectConfig, di: usize, n: usize, audio: &AudioLevels) -> 
     vec![c.with_brightness(cfg.brightness as i32); n]
 }
 
+/// Color de cuentarrevoluciones: verde → amarillo (60 %) → rojo (85 % en adelante).
+fn tach_color(frac: f64) -> Rgb {
+    let green = Rgb::new(0, 255, 102);
+    let yellow = Rgb::new(255, 208, 0);
+    let red = Rgb::new(255, 26, 0);
+    if frac < 0.6 {
+        green.lerp(yellow, frac / 0.6)
+    } else {
+        yellow.lerp(red, (frac - 0.6) / 0.25)
+    }
+}
+
+fn beamng_tach(cfg: &EffectConfig, dev: &DeviceLayout, step: u64, car: &CarState) -> Vec<Rgb> {
+    let n = dev.leds;
+    let b = cfg.brightness as i32;
+    if !car.live {
+        return vec![cfg.primary.scale(0.15).with_brightness(b); n];
+    }
+    if car.shift {
+        let c = if step % 6 < 3 { cfg.secondary } else { Rgb::BLACK };
+        return vec![c.with_brightness(b); n];
+    }
+    let frac = car.rpm_frac as f64;
+    match dev.kind {
+        DeviceKind::Dram | DeviceKind::Mousemat | DeviceKind::LedStrip => {
+            let lit = (frac * n as f64).round() as usize;
+            (0..n)
+                .map(|i| {
+                    let c = tach_color((i as f64 + 0.5) / n.max(1) as f64);
+                    if i < lit { c } else { c.scale(0.05) }.with_brightness(b)
+                })
+                .collect()
+        }
+        DeviceKind::Motherboard => {
+            let c = if (car.abs || car.tc) && step % 4 < 2 {
+                Rgb::new(255, 128, 0)
+            } else {
+                Rgb::new(255, 0, 0).scale(0.1 + 0.9 * car.brake as f64)
+            };
+            vec![c.with_brightness(b); n]
+        }
+        _ => vec![tach_color(frac).with_brightness(b); n],
+    }
+}
+
 /// Paleta de carga: reposo azul oscuro → cian → amarillo → rojo.
 fn load_heat(load: f64) -> Rgb {
     let idle = Rgb::new(0, 10, 40);
@@ -594,6 +652,101 @@ mod tests {
                 assert_eq!(f.len(), leds, "{kind:?} con {leds} LEDs");
             }
         }
+    }
+
+    fn beamng(kind: DeviceKind, leds: usize, car: CarState, step: u64) -> Vec<Rgb> {
+        let cfg = EffectConfig {
+            kind: EffectKind::BeamngTach,
+            primary: Rgb::new(0, 255, 102),
+            secondary: Rgb::WHITE,
+            ..Default::default()
+        };
+        let d = DeviceLayout {
+            kind,
+            ..dev(1, leds)
+        };
+        let inputs = Inputs {
+            car,
+            ..Default::default()
+        };
+        render_device(&cfg, &d, step, &inputs)
+    }
+
+    fn live(rpm_frac: f32) -> CarState {
+        CarState {
+            live: true,
+            rpm_frac,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn beamng_idle_dim() {
+        let f = beamng(DeviceKind::Dram, 10, CarState::default(), 0);
+        let want = Rgb::new(0, 255, 102).scale(0.15);
+        assert!(f.iter().all(|&c| c == want), "{f:?}");
+    }
+
+    #[test]
+    fn beamng_bar_fills() {
+        let f = beamng(DeviceKind::Dram, 10, live(0.5), 0);
+        let dim = |c: Rgb| c.r as u32 + c.g as u32 + c.b as u32;
+        assert!(f[..5].iter().all(|&c| dim(c) > 150), "{f:?}");
+        assert!(f[5..].iter().all(|&c| dim(c) < 40), "{f:?}");
+        // Abajo verde, arriba más rojo.
+        let full = beamng(DeviceKind::Dram, 10, live(1.0), 0);
+        assert!(full[0].g > full[0].r && full[9].r > full[9].g, "{full:?}");
+    }
+
+    #[test]
+    fn beamng_shift_flashes() {
+        let car = CarState {
+            shift: true,
+            ..live(0.95)
+        };
+        assert!(beamng(DeviceKind::Keyboard, 4, car, 0).iter().all(|&c| c == Rgb::WHITE));
+        assert!(beamng(DeviceKind::Keyboard, 4, car, 3).iter().all(|&c| c == Rgb::BLACK));
+    }
+
+    #[test]
+    fn beamng_brake_motherboard() {
+        let car = CarState {
+            brake: 1.0,
+            ..live(0.3)
+        };
+        let f = beamng(DeviceKind::Motherboard, 6, car, 0);
+        assert!(f.iter().all(|c| c.r > 200 && c.g < 30), "{f:?}");
+        let soft = beamng(DeviceKind::Motherboard, 6, live(0.3), 0);
+        assert!(soft[0].r < 60, "{soft:?}");
+    }
+
+    #[test]
+    fn beamng_abs_blinks_orange() {
+        let car = CarState {
+            abs: true,
+            brake: 1.0,
+            ..live(0.3)
+        };
+        let on = beamng(DeviceKind::Motherboard, 2, car, 0);
+        assert_eq!(on[0], Rgb::new(255, 128, 0));
+        let off = beamng(DeviceKind::Motherboard, 2, car, 2);
+        assert!(off[0].r > 200 && off[0].g < 30);
+    }
+
+    #[test]
+    fn beamng_keyboard_follows_rpm() {
+        let low = beamng(DeviceKind::Keyboard, 3, live(0.1), 0);
+        let high = beamng(DeviceKind::Keyboard, 3, live(1.0), 0);
+        assert!(low[0].g > low[0].r && high[0].r > high[0].g);
+        assert!(low.iter().all(|&c| c == low[0]));
+    }
+
+    #[test]
+    fn effect_kind_roundtrip() {
+        assert_eq!(
+            serde_json::to_string(&EffectKind::BeamngTach).unwrap(),
+            "\"beamng_tach\""
+        );
     }
 
     #[test]

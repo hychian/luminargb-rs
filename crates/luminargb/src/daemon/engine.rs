@@ -245,6 +245,7 @@ async fn drive(ctx: &Arc<Ctx>, client: &OpenRgbClient, controllers: Vec<Controll
                 audio: ctx.audio(),
                 minutes_of_day: proc::local_minutes_of_day(),
                 gpu_zone_patterns: gpu_zones.iter().map(|z| z.to_lowercase()).collect(),
+                car: Default::default(),
             };
 
             let (period, smbus_period) = if cfg.kind.is_static() {

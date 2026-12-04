@@ -117,6 +117,11 @@ pub fn builtin_profiles() -> Vec<Profile> {
             },
         ),
         p(
+            "BeamNG",
+            "RPM, cambio y frenada de BeamNG.drive (activa OutGauge en 127.0.0.1:4444).",
+            fx(BeamngTach, Some("#00ff66"), Some("#ffffff"), 50, 100),
+        ),
+        p(
             "Mapa de Núcleos",
             "Los 32 hilos del 5950X como mapa de calor; útil al compilar.",
             fx(CoreMap, None, None, 50, 90),

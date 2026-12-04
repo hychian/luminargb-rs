@@ -121,6 +121,7 @@ impl Default for Lighting {
                 "Clean Studio",
                 "Audio Espectro",
                 "Audio Pulso",
+                "BeamNG",
                 "Mapa de Núcleos",
                 "Doble Termómetro",
                 "Ciclo Solar",
