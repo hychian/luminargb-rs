@@ -245,12 +245,12 @@ async fn drive(ctx: &Arc<Ctx>, client: &OpenRgbClient, controllers: Vec<Controll
                 audio: ctx.audio(),
                 minutes_of_day: proc::local_minutes_of_day(),
                 gpu_zone_patterns: gpu_zones.iter().map(|z| z.to_lowercase()).collect(),
-                car: Default::default(),
+                car: ctx.car(),
             };
 
             let (period, smbus_period) = if cfg.kind.is_static() {
                 (STATIC_KEEPALIVE, Duration::ZERO)
-            } else if cfg.kind.needs_audio() {
+            } else if cfg.kind.needs_audio() || cfg.kind.needs_car() {
                 (
                     AUDIO_PERIOD,
                     Duration::from_secs_f64(1.0 / smbus_fps.max(1.0)),

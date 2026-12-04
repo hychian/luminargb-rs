@@ -1,6 +1,7 @@
 //! Daemon de LuminaRGB: motor RGB, modos de energía, servicios activos, bandeja e IPC.
 
 mod audio;
+mod beamng;
 mod engine;
 mod fans;
 mod ipc;
@@ -60,11 +61,17 @@ pub struct Ctx {
     pub power_ctl: power::PowerCtl,
     /// Últimos niveles de audio (los escribe la captura, los leen motor y suscriptores).
     pub audio_levels: Arc<Mutex<AudioLevels>>,
+    /// Último estado del coche de BeamNG (lo escribe el receptor OutGauge).
+    pub car_state: Arc<Mutex<lumina_core::outgauge::CarState>>,
 }
 
 impl Ctx {
     pub fn lock(&self) -> MutexGuard<'_, Shared> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn car(&self) -> lumina_core::outgauge::CarState {
+        *self.car_state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     pub fn audio(&self) -> AudioLevels {
@@ -375,6 +382,7 @@ pub async fn run() -> Result<()> {
         system,
         power_ctl: power::PowerCtl::default(),
         audio_levels: Arc::default(),
+        car_state: Arc::default(),
     });
 
     power::init(&ctx).await;
@@ -395,6 +403,7 @@ pub async fn run() -> Result<()> {
     supervise("motor RGB", ctx.clone(), |c| Box::pin(engine::run(c)));
     supervise("telemetría", ctx.clone(), |c| Box::pin(telemetry::run(c)));
     tokio::spawn(audio::manage(ctx.clone()));
+    tokio::spawn(beamng::manage(ctx.clone()));
     supervise("servicios", ctx.clone(), |c| Box::pin(services::run(c)));
     tokio::spawn(power::watch_tuned(ctx.clone()));
     tokio::spawn(ipc::serve(ctx.clone(), listener));
