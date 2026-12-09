@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, anyhow};
 use lumina_core::Rgb;
 use lumina_core::calibration::calibrate;
+use lumina_core::config::night_factor;
 use lumina_core::device::{assign_ids, layout_signature, set_kind_positions};
 use lumina_core::effects::{
     DeviceKind, DeviceLayout, EffectConfig, EffectKind, Inputs, ZoneLayout,
@@ -278,10 +279,21 @@ async fn drive(ctx: &Arc<Ctx>, client: &OpenRgbClient, controllers: Vec<Controll
     let mut fade_start: Option<Instant> = None;
     let mut flash_was_active = false;
     let mut last_events: Vec<Layer> = Vec::new();
+    let mut last_night = 1.0_f64;
 
     async {
         loop {
-            let (cfg, layers, transition_ms, smbus_fps, gpu_zones, telemetry, calibration, events) = {
+            let (
+                cfg,
+                layers,
+                transition_ms,
+                smbus_fps,
+                gpu_zones,
+                telemetry,
+                calibration,
+                events,
+                night_cap,
+            ) = {
                 let s = ctx.lock();
                 (
                     s.effect,
@@ -292,7 +304,9 @@ async fn drive(ctx: &Arc<Ctx>, client: &OpenRgbClient, controllers: Vec<Controll
                     s.telemetry.clone(),
                     s.cfg.calibration.clone(),
                     // De noche (todo apagado) solo se ven los eventos con `when_dark`.
-                    s.events.layers(s.effect.kind == EffectKind::Off && s.layers.is_empty()),
+                    s.events
+                        .layers(s.effect.kind == EffectKind::Off && s.layers.is_empty()),
+                    s.cfg.lighting.night_cap.clone(),
                 )
             };
             // Si cambian los eventos (empieza uno, avanza una build), reenvío sin fundido.
@@ -363,6 +377,14 @@ async fn drive(ctx: &Arc<Ctx>, client: &OpenRgbClient, controllers: Vec<Controll
                 car: ctx.car(),
             };
 
+            // Límite nocturno de brillo (1,0 fuera de la franja). Al entrar o salir, reenvío.
+            let night = night_factor(night_cap.as_ref(), inputs.minutes_of_day as u32);
+            if night != last_night {
+                last_night = night;
+                for d in &mut devices {
+                    d.last_frame.clear();
+                }
+            }
             let frame_start = Instant::now();
             let t = started.elapsed().as_secs_f64();
             // Cada dispositivo a su ritmo (la RAM por SMBus, más despacio). El bucle se
@@ -372,7 +394,8 @@ async fn drive(ctx: &Arc<Ctx>, client: &OpenRgbClient, controllers: Vec<Controll
                 // El ritmo lo marca lo más animado de la escena y de los eventos.
                 let mut secs = frame_period_for(&cfg, &layers, &d.layout, smbus_fps);
                 if !events.is_empty()
-                    && let Some(e) = frame_period_for(&EffectConfig::default(), &events, &d.layout, smbus_fps)
+                    && let Some(e) =
+                        frame_period_for(&EffectConfig::default(), &events, &d.layout, smbus_fps)
                 {
                     secs = Some(secs.map_or(e, |p| p.min(e)));
                 }
@@ -413,6 +436,11 @@ async fn drive(ctx: &Arc<Ctx>, client: &OpenRgbClient, controllers: Vec<Controll
                     &events,
                     flash_target.as_ref().map(|(c, tg)| (*c, tg)),
                 );
+                if night < 1.0 {
+                    for c in &mut frame {
+                        *c = c.scale(night);
+                    }
+                }
                 // Calibración del dispositivo (gamma, blanco, brillo máximo), lo último.
                 if let Some(cal) = calibration.get(d.layout.id.as_str()) {
                     calibrate(&mut frame, cal);
