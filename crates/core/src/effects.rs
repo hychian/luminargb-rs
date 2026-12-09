@@ -8,6 +8,8 @@ use serde::{Deserialize, Serialize};
 use crate::color::{Rgb, kelvin_to_rgb, thermal_color};
 use crate::outgauge::CarState;
 
+mod fx2;
+
 pub const DEFAULT_PRIMARY: Rgb = Rgb::new(0, 240, 255);
 pub const DEFAULT_SECONDARY: Rgb = Rgb::new(255, 0, 85);
 
@@ -31,10 +33,12 @@ pub enum EffectKind {
     SolarCycle,
     BeamngTach,
     AudioEqualizer,
+    Fire,
+    Rain,
 }
 
 impl EffectKind {
-    pub const ALL: [EffectKind; 17] = [
+    pub const ALL: [EffectKind; 19] = [
         EffectKind::Static,
         EffectKind::Off,
         EffectKind::Breathe,
@@ -52,6 +56,8 @@ impl EffectKind {
         EffectKind::SolarCycle,
         EffectKind::BeamngTach,
         EffectKind::AudioEqualizer,
+        EffectKind::Fire,
+        EffectKind::Rain,
     ];
 
     pub fn label(self) -> &'static str {
@@ -73,6 +79,8 @@ impl EffectKind {
             EffectKind::SolarCycle => "Ciclo solar",
             EffectKind::BeamngTach => "BeamNG · tacómetro",
             EffectKind::AudioEqualizer => "Audio · ecualizador",
+            EffectKind::Fire => "Fuego",
+            EffectKind::Rain => "Lluvia digital",
         }
     }
 
@@ -95,6 +103,8 @@ impl EffectKind {
             EffectKind::SolarCycle => "🌅",
             EffectKind::BeamngTach => "🏎️",
             EffectKind::AudioEqualizer => "📶",
+            EffectKind::Fire => "🔥",
+            EffectKind::Rain => "🌧️",
         }
     }
 
@@ -392,12 +402,14 @@ pub fn render_device(cfg: &EffectConfig, dev: &DeviceLayout, t: f64, inputs: &In
         }
         EffectKind::LoadReactive => load_reactive(cfg, n, inputs.telemetry.cpu_load),
         EffectKind::AudioSpectrum => audio_spectrum(cfg, n, &inputs.audio),
-        EffectKind::AudioPulse => audio_pulse(cfg, di, n, &inputs.audio),
+        EffectKind::AudioPulse => audio_pulse(cfg, di, n, t.max(0.0), &inputs.audio),
         EffectKind::CoreMap => core_map(cfg, di, n, &inputs.telemetry.core_loads),
         EffectKind::DualThermo => dual_thermo(cfg, dev, inputs),
         EffectKind::SolarCycle => solar_cycle(cfg, n, inputs.minutes_of_day),
         EffectKind::BeamngTach => beamng_tach(cfg, dev, t, &inputs.car),
         EffectKind::AudioEqualizer => audio_equalizer(cfg, dev, &inputs.audio),
+        EffectKind::Fire => fx2::fire(cfg, dev, t.max(0.0)),
+        EffectKind::Rain => fx2::rain(cfg, dev, t.max(0.0)),
     }
 }
 
@@ -698,21 +710,20 @@ fn audio_equalizer(cfg: &EffectConfig, dev: &DeviceLayout, audio: &AudioLevels) 
     vertical_bar(cfg, dev.leds, level)
 }
 
-fn audio_pulse(cfg: &EffectConfig, di: usize, n: usize, audio: &AudioLevels) -> Vec<Rgb> {
+fn audio_pulse(cfg: &EffectConfig, di: usize, n: usize, t: f64, audio: &AudioLevels) -> Vec<Rgb> {
     let gain = 0.5 + cfg.sensitivity as f64 / 100.0;
     let bass = (audio.bass as f64 * gain).clamp(0.0, 1.0);
-    // Los agudos dan un brillo extra a dispositivos alternos.
-    let highs = audio.bands[AUDIO_BANDS / 2..]
-        .iter()
-        .copied()
-        .fold(0.0_f32, f32::max) as f64;
-    let mut c = Rgb::BLACK.lerp(cfg.primary, 0.08 + 0.92 * bass);
-    if bass > 0.85 {
-        c = c.lerp(cfg.secondary, (bass - 0.85) / 0.15);
-    }
-    if di % 2 == 1 {
-        c = c.lerp(cfg.secondary, (highs * gain * 0.5).clamp(0.0, 0.5));
-    }
+    // Si hay BPM estimado, los dispositivos alternos laten a contratiempo (medio periodo después).
+    let flash = if audio.bpm > 0.0 && di % 2 == 1 {
+        let period = 60.0 / audio.bpm as f64;
+        let elapsed = (t / period + 0.5).rem_euclid(1.0) * period;
+        let decay = 0.15_f64.min(0.45 * period);
+        (1.0 - elapsed / decay).clamp(0.0, 1.0)
+    } else {
+        (audio.beat as f64).clamp(0.0, 1.0)
+    };
+    let base = cfg.primary.scale(0.08 + 0.6 * bass);
+    let c = base.lerp(cfg.secondary, flash);
     vec![c.with_brightness(cfg.brightness as i32); n]
 }
 
@@ -1302,5 +1313,174 @@ mod tests {
         let m = monstercat(&b, 1.0);
         assert!(m[1] > 0.5 && m[3] > 0.5 && m[0] > 0.5 * m[1] * 0.9);
         assert_eq!(monstercat(&b, 0.0), b.to_vec());
+    }
+
+    #[test]
+    fn pulse_flashes_on_beat() {
+        let primary = Rgb::new(0, 120, 255);
+        let secondary = Rgb::new(255, 255, 255);
+        let cfg = EffectConfig {
+            kind: EffectKind::AudioPulse,
+            primary,
+            secondary,
+            ..Default::default()
+        };
+        let d0 = dev(0, 4);
+        let d1 = dev(1, 4);
+
+        let on_beat = Inputs {
+            audio: AudioLevels {
+                bass: 0.4,
+                beat: 1.0,
+                bpm: 120.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let f_beat = render_device(&cfg, &d0, 0.0, &on_beat);
+        assert!(f_beat.iter().all(|&c| c == secondary), "{f_beat:?}");
+
+        let no_beat = Inputs {
+            audio: AudioLevels {
+                bass: 0.9,
+                beat: 0.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let f_idle = render_device(&cfg, &d0, 0.0, &no_beat);
+        assert!(f_idle[0].r == 0 && f_idle[0] != secondary, "{f_idle:?}");
+
+        // A 120 BPM (periodo 0,5 s), el dispositivo impar late a contratiempo (t = 0,25 s).
+        let between_beats = Inputs {
+            audio: AudioLevels {
+                bass: 0.4,
+                beat: 0.0,
+                bpm: 120.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let f_even = render_device(&cfg, &d0, 0.25, &between_beats);
+        let f_odd = render_device(&cfg, &d1, 0.25, &between_beats);
+        assert_ne!(f_even[0], secondary);
+        assert_eq!(f_odd[0], secondary);
+    }
+
+    #[test]
+    fn fire_rises_from_origin() {
+        let cfg = EffectConfig {
+            kind: EffectKind::Fire,
+            ..Default::default()
+        };
+        let d = ram(0, 4);
+        let mut low_sum = 0.0_f64;
+        let mut high_sum = 0.0_f64;
+        let lum = |c: Rgb| c.r as f64 + c.g as f64 + c.b as f64;
+        for step in 0..100 {
+            let t = step as f64 * 0.05;
+            let f = render_device(&cfg, &d, t, &Inputs::default());
+            low_sum += f[..5].iter().map(|&c| lum(c)).sum::<f64>() / 5.0;
+            high_sum += f[5..].iter().map(|&c| lum(c)).sum::<f64>() / 5.0;
+        }
+        assert!(
+            low_sum / 100.0 > high_sum / 100.0,
+            "mitad baja ({}) debe ser más caliente que mitad alta ({})",
+            low_sum / 100.0,
+            high_sum / 100.0
+        );
+    }
+
+    #[test]
+    fn rain_drops_fall() {
+        let cfg = EffectConfig {
+            kind: EffectKind::Rain,
+            speed: 50,
+            ..Default::default()
+        };
+        let d = ram(0, 4);
+        let lum = |c: Rgb| c.r as u32 + c.g as u32 + c.b as u32;
+        let head_idx = |t: f64| {
+            render_device(&cfg, &d, t, &Inputs::default())
+                .into_iter()
+                .enumerate()
+                .max_by_key(|&(_, c)| lum(c))
+                .map(|(i, _)| i)
+                .unwrap()
+        };
+        // Busca un instante donde la cabeza esté en la mitad superior (índices altos, led0 abajo).
+        let t = (0..200)
+            .map(|k| k as f64 * 0.02)
+            .find(|&t| {
+                let a = head_idx(t);
+                let b = head_idx(t + 0.05);
+                a >= 6 && b < a
+            })
+            .expect("debe haber un instante en que la gota caiga entre t y t + 0,05 s");
+        assert!(head_idx(t + 0.05) < head_idx(t));
+    }
+
+    #[test]
+    fn renders_on_every_device_kind() {
+        let kinds = [
+            DeviceKind::Motherboard,
+            DeviceKind::Dram,
+            DeviceKind::Gpu,
+            DeviceKind::Cooler,
+            DeviceKind::LedStrip,
+            DeviceKind::Keyboard,
+            DeviceKind::Mouse,
+            DeviceKind::Mousemat,
+            DeviceKind::Headset,
+            DeviceKind::Other,
+        ];
+        let effects = [
+            EffectKind::Fire,
+            EffectKind::Rain,
+            EffectKind::AudioEqualizer,
+            EffectKind::AudioSpectrum,
+            EffectKind::AudioPulse,
+        ];
+        let inputs = Inputs {
+            audio: AudioLevels {
+                bands: [0.6; AUDIO_BANDS],
+                bass: 0.7,
+                left: [0.6; AUDIO_BANDS],
+                right: [0.6; AUDIO_BANDS],
+                beat: 0.8,
+                bpm: 120.0,
+            },
+            ..Default::default()
+        };
+        for fx in effects {
+            let cfg = EffectConfig {
+                kind: fx,
+                ..Default::default()
+            };
+            for dk in kinds {
+                for count in [1, 4] {
+                    let d = DeviceLayout {
+                        index: 1,
+                        name: "d".into(),
+                        kind: dk,
+                        leds: 10,
+                        kind_index: 1 % count,
+                        kind_count: count,
+                        ..Default::default()
+                    };
+                    let mut any_lit = false;
+                    for step in 0..=50 {
+                        let f = render_device(&cfg, &d, step as f64 * 0.1, &inputs);
+                        assert_eq!(f.len(), 10, "{fx:?} en {dk:?} count={count}");
+                        if f.iter().any(|&c| c != Rgb::BLACK) {
+                            any_lit = true;
+                        }
+                    }
+                    if matches!(fx, EffectKind::Fire | EffectKind::Rain) {
+                        assert!(any_lit, "{fx:?} apagado en {dk:?} count={count}");
+                    }
+                }
+            }
+        }
     }
 }

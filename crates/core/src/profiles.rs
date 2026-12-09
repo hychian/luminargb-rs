@@ -185,6 +185,16 @@ pub fn builtin_profiles() -> Vec<Profile> {
             fx(SolarCycle, None, None, 50, 80),
         ),
         p(
+            "Fuego",
+            "Llamas ascendentes desde la base hacia amarillo y blanco.",
+            fx(Fire, Some("#ff2000"), Some("#ffb000"), 55, 95),
+        ),
+        p(
+            "Lluvia digital",
+            "Gotas digitales verdes cayendo con estela brillante.",
+            fx(Rain, Some("#00ff41"), Some("#ffffff"), 55, 95),
+        ),
+        p(
             "Stealth Night",
             "Todos los LEDs apagados.",
             EffectConfig {
