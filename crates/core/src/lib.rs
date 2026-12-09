@@ -9,6 +9,7 @@ pub mod ipc;
 pub mod outgauge;
 pub mod power;
 pub mod profiles;
+pub mod scene;
 
 pub use color::Rgb;
 

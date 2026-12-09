@@ -363,6 +363,8 @@ pub fn reload(prev: &Config, text: &str) -> (Config, Option<String>) {
 pub struct SavedState {
     pub profile_name: String,
     pub effect: EffectConfig,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub layers: Vec<crate::scene::Layer>,
     /// Perfil de ventiladores activo (None = no se ha elegido ninguno todavía).
     #[serde(default)]
     pub fan_profile: Option<String>,
@@ -390,6 +392,7 @@ impl SavedState {
         Self {
             profile_name: String::new(),
             effect: EffectConfig::default(),
+            layers: Vec::new(),
             fan_profile: None,
             fan_manual: Default::default(),
         }
@@ -583,5 +586,23 @@ mod tests {
         assert!(!text.contains("Se lee al arrancar"));
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn saved_state_without_layers_parses() {
+        let toml_v1 = r##"profile_name = "Magma Core"
+
+[effect]
+kind = "lava_flow"
+primary = "#00f0ff"
+secondary = "#ff0055"
+speed = 55
+brightness = 95
+sensitivity = 50
+"##;
+        let state: SavedState = toml::from_str(toml_v1).unwrap();
+        assert_eq!(state.profile_name, "Magma Core");
+        assert!(state.layers.is_empty());
+        assert_eq!(state.effect.kind, crate::effects::EffectKind::LavaFlow);
     }
 }
