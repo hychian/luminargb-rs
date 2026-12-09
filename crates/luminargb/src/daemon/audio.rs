@@ -100,7 +100,7 @@ pub async fn manage(ctx: std::sync::Arc<super::Ctx>) {
                         failed_at = None;
                     }
                     Err(e) => {
-                        eprintln!("[audio] no se pudo iniciar pw-record: {e}");
+                        tracing::warn!("[audio] no se pudo iniciar pw-record: {e}");
                         failed_at = Some(std::time::Instant::now());
                     }
                 }

@@ -135,7 +135,7 @@ pub async fn init(ctx: &Arc<Ctx>) {
     if wants_inhibit {
         match acquire_inhibit(ctx).await {
             Ok(fd) => ctx.power_ctl.set_inhibit(Some(fd)),
-            Err(e) => eprintln!("[energía] no se pudo inhibir la suspensión: {e:#}"),
+            Err(e) => tracing::warn!("[energía] no se pudo inhibir la suspensión: {e:#}"),
         }
     }
     let mut s = ctx.lock();
@@ -237,7 +237,7 @@ async fn reparse_powerdevil(ctx: &Ctx) {
         )
         .await;
     if let Err(e) = res {
-        eprintln!("[energía] PowerDevil no recargó la configuración: {e}");
+        tracing::warn!("[energía] PowerDevil no recargó la configuración: {e}");
     }
 }
 

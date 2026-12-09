@@ -179,7 +179,7 @@ pub async fn init(ctx: &Arc<Ctx>) {
             ctx.lock().fan_notice = Some(PERMISSION_HINT.into());
         }
         if tries >= 24 {
-            eprintln!(
+            tracing::error!(
                 "[ventiladores] sin permiso de escritura; ver extras/90-luminargb-fans.rules"
             );
             return;
@@ -196,9 +196,9 @@ pub async fn init(ctx: &Arc<Ctx>) {
         return;
     }
     match apply(ctx, &target).await {
-        Ok(m) => eprintln!("[ventiladores] {m}"),
+        Ok(m) => tracing::info!("[ventiladores] {m}"),
         Err(e) => {
-            eprintln!("[ventiladores] {e:#}");
+            tracing::error!("[ventiladores] {e:#}");
             ctx.lock().fan_notice = Some(format!("{e:#}"));
         }
     }
@@ -210,7 +210,7 @@ pub async fn safety_check(ctx: &Arc<Ctx>, cpu_temp: f64) {
     if manual && cpu_temp >= lumina_core::fans::MANUAL_SAFETY_TEMP {
         let msg =
             format!("CPU a {cpu_temp:.0} °C en modo manual: ventiladores al máximo por seguridad");
-        eprintln!("[ventiladores] {msg}");
+        tracing::warn!("[ventiladores] {msg}");
         if apply(ctx, lumina_core::fans::SAFETY_PROFILE).await.is_ok() {
             super::spawn::notify("LuminaRGB · Ventiladores", &msg);
         }

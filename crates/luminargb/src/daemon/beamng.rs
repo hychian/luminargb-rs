@@ -44,13 +44,13 @@ pub async fn manage(ctx: Arc<super::Ctx>) {
             (true, false) if failed_at.is_none_or(|t| t.elapsed() >= RETRY) => {
                 match UdpSocket::bind(ADDR).await {
                     Ok(sock) => {
-                        eprintln!("[beamng] escuchando OutGauge en {ADDR}");
+                        tracing::info!("[beamng] escuchando OutGauge en {ADDR}");
                         task = Some(tokio::spawn(receive(sock, ctx.car_state.clone())));
                         failed_at = None;
                     }
                     Err(e) => {
                         if failed_at.is_none() {
-                            eprintln!(
+                            tracing::warn!(
                                 "[beamng] no se pudo abrir {ADDR}: {e} (reintento cada 10 s)"
                             );
                         }

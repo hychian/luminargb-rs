@@ -43,7 +43,7 @@ pub async fn serve(ctx: Arc<Ctx>, listener: UnixListener) {
                 });
             }
             Err(e) => {
-                eprintln!("[ipc] error aceptando conexión: {e}");
+                tracing::warn!("[ipc] error aceptando conexión: {e}");
                 tokio::time::sleep(Duration::from_millis(200)).await;
             }
         }
