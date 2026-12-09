@@ -196,6 +196,7 @@ pub fn network_ips() -> (Option<String>, Option<String>) {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 

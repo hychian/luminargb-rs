@@ -155,6 +155,7 @@ pub fn kelvin_to_rgb(kelvin: f64) -> Rgb {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 

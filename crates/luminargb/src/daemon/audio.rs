@@ -85,10 +85,12 @@ pub async fn manage(ctx: std::sync::Arc<super::Ctx>) {
             s.effect.kind.needs_audio() || s.audio_subscribers > 0
         };
         // Si pw-record terminó (PipeWire reiniciado…), se vuelve a lanzar.
-        if let Some(c) = &mut capture
-            && c.child.try_wait().ok().flatten().is_some()
+        if capture
+            .as_mut()
+            .is_some_and(|c| c.child.try_wait().ok().flatten().is_some())
+            && let Some(c) = capture.take()
         {
-            capture.take().unwrap().stop().await;
+            c.stop().await;
         }
         match (want, capture.is_some()) {
             (true, false) if failed_at.is_none_or(|t| t.elapsed().as_secs() >= 10) => {
@@ -103,7 +105,11 @@ pub async fn manage(ctx: std::sync::Arc<super::Ctx>) {
                     }
                 }
             }
-            (false, true) => capture.take().unwrap().stop().await,
+            (false, true) => {
+                if let Some(c) = capture.take() {
+                    c.stop().await;
+                }
+            }
             _ => {}
         }
         tokio::time::sleep(std::time::Duration::from_millis(250)).await;
@@ -175,6 +181,7 @@ impl Analyzer {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 

@@ -59,7 +59,9 @@ pub async fn manage(ctx: Arc<super::Ctx>) {
                 }
             }
             (false, true) => {
-                task.take().unwrap().abort();
+                if let Some(t) = task.take() {
+                    t.abort();
+                }
                 *ctx.car_state.lock().unwrap_or_else(|e| e.into_inner()) = CarState::default();
             }
             (false, false) => failed_at = None,
@@ -70,6 +72,7 @@ pub async fn manage(ctx: Arc<super::Ctx>) {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 

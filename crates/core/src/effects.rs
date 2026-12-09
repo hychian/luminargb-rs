@@ -624,6 +624,7 @@ fn solar_cycle(cfg: &EffectConfig, n: usize, minutes: f64) -> Vec<Rgb> {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 

@@ -13,6 +13,9 @@ serde_json = "1"
 toml = "1"
 anyhow = "1"
 
+[workspace.lints.clippy]
+unwrap_used = "warn"
+
 [profile.release]
 lto = "thin"
 codegen-units = 4
