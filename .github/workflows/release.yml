@@ -1,0 +1,35 @@
+name: Release
+
+# Al publicar un tag v*, compila y adjunta los binarios a la release de ese tag
+# (la release se crea a mano con sus notas; si no existe, se crea vacía).
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Compilar
+        run: cargo build --release --workspace
+      - name: Empaquetar
+        run: |
+          name="luminargb-${GITHUB_REF_NAME}-linux-x86_64.tar.gz"
+          bins=(luminargb)
+          [ -f target/release/luminargb-gui ] && bins+=(luminargb-gui)
+          tar czf "$name" -C target/release "${bins[@]}"
+          sha256sum "$name" > SHA256SUMS
+          echo "ASSET=$name" >> "$GITHUB_ENV"
+      - name: Subir a la release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 \
+            || gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --notes ""
+          gh release upload "$GITHUB_REF_NAME" "$ASSET" SHA256SUMS --clobber
