@@ -17,6 +17,7 @@ pub mod power;
 pub mod profiles;
 pub mod rules;
 pub mod scene;
+pub mod sensors;
 pub mod services;
 
 pub use color::Rgb;
