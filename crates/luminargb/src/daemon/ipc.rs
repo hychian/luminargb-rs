@@ -94,6 +94,7 @@ async fn subscribe(
     ctx.lock().subscribers += 1;
     ctx.power_ctl.refresh_ips(&ctx);
     let mut changed = ctx.changed.subscribe();
+    let mut ui = ctx.ui.subscribe();
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     let result = async {
         loop {
@@ -101,6 +102,9 @@ async fn subscribe(
             write_line(&mut w, &Response::Event { snapshot }).await?;
             tokio::select! {
                 r = changed.changed() => if r.is_err() { break },
+                m = ui.recv() => if let Ok(mode) = m {
+                    write_line(&mut w, &Response::ShowUi { mode }).await?;
+                },
                 _ = tick.tick() => {},
                 // El cliente puede mandar peticiones también por esta conexión.
                 l = lines.next_line() => match l? {
@@ -164,6 +168,7 @@ async fn subscribe_topics(
         ctx.power_ctl.refresh_ips(&ctx);
     }
     let mut changed = ctx.changed.subscribe();
+    let mut ui = ctx.ui.subscribe();
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     let mut diff = TopicDiff::default();
     let result = async {
@@ -177,6 +182,9 @@ async fn subscribe_topics(
             }
             tokio::select! {
                 r = changed.changed() => if r.is_err() { break },
+                m = ui.recv() => if let Ok(mode) = m {
+                    write_line(&mut w, &Response::ShowUi { mode }).await?;
+                },
                 _ = tick.tick() => {},
                 l = lines.next_line() => match l? {
                     Some(line) => {

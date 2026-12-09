@@ -4,6 +4,7 @@
 use std::path::PathBuf;
 use std::process::Stdio;
 
+use lumina_core::ipc::GuiMode;
 use tokio::process::Command;
 
 /// Ejecuta `args` en un scope de systemd propio y recoge el proceso en segundo plano.
@@ -25,18 +26,24 @@ pub fn detached(args: &[&str]) {
     }
 }
 
-fn gui_binary() -> PathBuf {
-    // Junto al binario del daemon, o en el PATH.
-    std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.join("luminargb-gui")))
+/// Binario de Control Center: `~/.local/bin/control-center` o el del PATH (el entorno de
+/// systemd del usuario no siempre incluye `~/.local/bin`).
+fn control_center_binary() -> PathBuf {
+    std::env::var_os("HOME")
+        .map(|h| PathBuf::from(h).join(".local/bin/control-center"))
         .filter(|p| p.exists())
-        .unwrap_or_else(|| PathBuf::from("luminargb-gui"))
+        .unwrap_or_else(|| PathBuf::from("control-center"))
 }
 
-pub fn open_gui() {
-    let bin = gui_binary();
-    detached(&[&bin.to_string_lossy()]);
+/// Lanza Control Center en la vista pedida (si ya está abierto, el aviso le llega por la
+/// suscripción y no se llama a esto).
+pub fn open_control_center(mode: GuiMode) {
+    let bin = control_center_binary();
+    let bin = bin.to_string_lossy();
+    match mode {
+        GuiMode::Quick => detached(&[&bin, "--quick"]),
+        GuiMode::Dashboard => detached(&[&bin]),
+    }
 }
 
 pub fn copy_to_clipboard(text: &str) {

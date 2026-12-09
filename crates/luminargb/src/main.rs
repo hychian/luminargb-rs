@@ -8,7 +8,7 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use lumina_core::audio_source::AudioSource;
 use lumina_core::events::EventUpdate;
-use lumina_core::ipc::{Request, Response, ServiceKind, Snapshot, socket_path};
+use lumina_core::ipc::{GuiMode, Request, Response, ServiceKind, Snapshot, socket_path};
 use lumina_core::power::PowerMode;
 
 #[derive(Parser)]
@@ -97,8 +97,12 @@ enum Cmd {
     Services,
     /// Controla un servicio activo: `luminargb service <id> stop|open`
     Service { id: String, action: String },
-    /// Abre la ventana de LuminaRGB
-    Gui,
+    /// Abre Control Center: la ventana rápida, o el dashboard con `--dashboard` (funciona sin daemon)
+    Gui {
+        /// El dashboard en lugar de la ventana rápida
+        #[arg(long)]
+        dashboard: bool,
+    },
     /// Ventiladores: `fans` (estado), `fans <perfil>`, `fans manual fan2=40 fan5=70`
     Fans { args: Vec<String> },
 }
@@ -491,7 +495,17 @@ fn run_cli(cmd: Cmd) -> Result<()> {
             "open" => expect_ok(request(&Request::OpenService { id })?)?,
             other => bail!("acción desconocida «{other}» (stop, open)"),
         },
-        Cmd::Gui => expect_ok(request(&Request::OpenGui)?)?,
+        Cmd::Gui { dashboard } => {
+            let mode = if dashboard {
+                GuiMode::Dashboard
+            } else {
+                GuiMode::Quick
+            };
+            // Sin daemon (o con uno viejo), se abre Control Center directamente.
+            if !matches!(request(&Request::OpenGui { mode }), Ok(Response::Ok { .. })) {
+                open_control_center(mode)?;
+            }
+        }
         Cmd::Fans { args } => fans_cmd(args)?,
     }
     Ok(())
@@ -536,6 +550,24 @@ fn parse_target(s: &str) -> Result<lumina_core::scene::Target> {
         });
     }
     anyhow::bail!("destino no válido: {s} (usa all, kind:<tipo> o device:<id>)")
+}
+
+/// Lanza Control Center sin pasar por el daemon.
+fn open_control_center(mode: GuiMode) -> Result<()> {
+    let bin = std::env::var_os("HOME")
+        .map(|h| std::path::PathBuf::from(h).join(".local/bin/control-center"))
+        .filter(|p| p.exists())
+        .unwrap_or_else(|| "control-center".into());
+    let mut cmd = std::process::Command::new(bin);
+    if mode == GuiMode::Quick {
+        cmd.arg("--quick");
+    }
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .context("no se pudo abrir Control Center")?;
+    Ok(())
 }
 
 #[cfg(test)]

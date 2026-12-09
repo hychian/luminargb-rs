@@ -7,7 +7,7 @@ use ksni::menu::{CheckmarkItem, RadioGroup, RadioItem, StandardItem, SubMenu};
 use ksni::{Icon, MenuItem, ToolTip, Tray, TrayMethods};
 use lumina_core::Rgb;
 use lumina_core::effects::EffectKind;
-use lumina_core::ipc::{Request, Snapshot};
+use lumina_core::ipc::{GuiMode, Request, Snapshot};
 use lumina_core::power::PowerMode;
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -150,8 +150,11 @@ impl Tray for LuminaTray {
         }
     }
 
+    /// Clic en el icono: la ventana rápida de Control Center.
     fn activate(&mut self, _x: i32, _y: i32) {
-        self.send(Request::OpenGui);
+        self.send(Request::OpenGui {
+            mode: GuiMode::Quick,
+        });
     }
 
     fn menu_about_to_show(&mut self) {
@@ -258,7 +261,11 @@ impl Tray for LuminaTray {
                 .collect(),
         ));
         light.push(std_item("Apagar LEDs", |t| t.send(Request::Off)));
-        light.push(std_item("Más opciones…", |t| t.send(Request::OpenGui)));
+        light.push(std_item("Más opciones…", |t| {
+            t.send(Request::OpenGui {
+                mode: GuiMode::Quick,
+            })
+        }));
         menu.push(submenu("Iluminación", light));
 
         // Ventiladores
@@ -294,7 +301,11 @@ impl Tray for LuminaTray {
                     }
                     .into(),
                 );
-                items.push(std_item("Ajustar a mano…", |t| t.send(Request::OpenGui)));
+                items.push(std_item("Ajustar a mano…", |t| {
+                    t.send(Request::OpenGui {
+                        mode: GuiMode::Quick,
+                    })
+                }));
             } else {
                 items.push(disabled("Sin permiso de escritura"));
                 items.push(disabled("(ver ~/luminargb-rs/README.md)"));
@@ -358,7 +369,16 @@ impl Tray for LuminaTray {
             }
         }
         menu.push(MenuItem::Separator);
-        menu.push(std_item("Abrir LuminaRGB…", |t| t.send(Request::OpenGui)));
+        menu.push(std_item("Abrir Control Center", |t| {
+            t.send(Request::OpenGui {
+                mode: GuiMode::Dashboard,
+            })
+        }));
+        menu.push(std_item("Ventana rápida", |t| {
+            t.send(Request::OpenGui {
+                mode: GuiMode::Quick,
+            })
+        }));
         menu
     }
 }

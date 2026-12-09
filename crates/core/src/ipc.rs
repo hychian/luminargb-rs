@@ -106,7 +106,10 @@ pub enum Request {
     OpenService {
         id: String,
     },
-    OpenGui,
+    OpenGui {
+        #[serde(default)]
+        mode: GuiMode,
+    },
     /// Aplica un perfil de ventiladores (o "Manual").
     SetFanProfile {
         name: String,
@@ -290,6 +293,17 @@ pub fn check_protocol(client: u32) -> Result<(), String> {
     }
 }
 
+/// Qué vista de Control Center abrir.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GuiMode {
+    /// La ventana rápida (pequeña, encima de todo; se cierra con Esc).
+    #[default]
+    Quick,
+    /// El dashboard en el monitor 2.
+    Dashboard,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Response {
@@ -315,6 +329,11 @@ pub enum Response {
     /// Niveles de audio, para los suscritos con `SubscribeAudio`.
     Audio {
         levels: Box<AudioLevels>,
+    },
+    /// A los suscritos: Control Center debe mostrar esta vista (lo pidió la bandeja, la CLI
+    /// o el atajo de teclado).
+    ShowUi {
+        mode: GuiMode,
     },
     /// Respuesta a [`Request::RulesStatus`].
     Rules {
@@ -458,6 +477,24 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&u).unwrap(),
             r#"{"topic":"config","error":"x"}"#
+        );
+    }
+
+    #[test]
+    fn old_open_gui_still_parses() {
+        let r: Request = serde_json::from_str(r#"{"cmd":"open_gui"}"#).unwrap();
+        assert_eq!(
+            r,
+            Request::OpenGui {
+                mode: GuiMode::Quick
+            }
+        );
+        let r: Request = serde_json::from_str(r#"{"cmd":"open_gui","mode":"dashboard"}"#).unwrap();
+        assert_eq!(
+            r,
+            Request::OpenGui {
+                mode: GuiMode::Dashboard
+            }
         );
     }
 }

@@ -24,7 +24,7 @@ use lumina_core::audio_source::AudioSource;
 use lumina_core::config::{Config, SavedState, config_dir};
 use lumina_core::effects::{AudioLevels, DeviceLayout, EffectConfig, EffectKind, Telemetry};
 use lumina_core::events::{EventKind, EventManager, EventState, EventUpdate};
-use lumina_core::ipc::{Request, Response, ServiceInfo, Snapshot};
+use lumina_core::ipc::{GuiMode, Request, Response, ServiceInfo, Snapshot};
 use lumina_core::power::PowerStatus;
 use lumina_core::profiles::ProfileStore;
 use lumina_core::scene::{Layer, Target};
@@ -90,6 +90,8 @@ pub struct Ctx {
     pub car_state: Arc<Mutex<lumina_core::outgauge::CarState>>,
     /// Origen del reloj monótono de los eventos.
     started: Instant,
+    /// Peticiones de mostrar Control Center, para los suscritos.
+    pub ui: tokio::sync::broadcast::Sender<GuiMode>,
 }
 
 impl Shared {
@@ -407,8 +409,14 @@ pub async fn handle(ctx: &Arc<Ctx>, req: Request) -> Response {
                 None => Response::err(format!("«{id}» no tiene interfaz web")),
             }
         }
-        Request::OpenGui => {
-            spawn::open_gui();
+        Request::OpenGui { mode } => {
+            // Abierto y suscrito: se lo dice por la suscripción (un solo proceso). Si no, lo lanza.
+            let delivered = proc::process_running("control-center")
+                && ctx.ui.receiver_count() > 0
+                && ctx.ui.send(mode).is_ok();
+            if !delivered {
+                spawn::open_control_center(mode);
+            }
             Response::ok()
         }
         Request::SetFanProfile { name } => match fans::apply(ctx, &name).await {
@@ -664,6 +672,7 @@ pub async fn run() -> Result<()> {
         audio_levels: Arc::default(),
         car_state: Arc::default(),
         started: Instant::now(),
+        ui: tokio::sync::broadcast::channel(4).0,
     });
 
     power::init(&ctx).await;
