@@ -13,7 +13,6 @@ zbus = { version = "5", default-features = false, features = ["tokio"] }
 ksni = "0.3"
 openrgb2 = "0.4"
 clap = { version = "4", features = ["derive"] }
-rustfft = "6"
 futures-util = "0.3"
 libc = "0.2"
 tracing = "0.1"

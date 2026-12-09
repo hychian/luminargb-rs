@@ -1,5 +1,6 @@
 //! Núcleo compartido de LuminaRGB: colores, efectos, perfiles, configuración y protocolo IPC.
 
+pub mod audio;
 pub mod color;
 pub mod config;
 pub mod device;

@@ -1419,6 +1419,7 @@ name = "lumina-core"
 version = "2.0.0"
 dependencies = [
  "anyhow",
+ "rustfft",
  "serde",
  "serde_json",
  "toml",
@@ -1435,7 +1436,6 @@ dependencies = [
  "libc",
  "lumina-core",
  "openrgb2",
- "rustfft",
  "serde",
  "serde_json",
  "tokio",

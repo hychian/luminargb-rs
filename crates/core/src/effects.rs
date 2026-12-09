@@ -273,10 +273,15 @@ pub const AUDIO_BANDS: usize = 16;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct AudioLevels {
-    /// Energía normalizada (0–1) por banda, de graves a agudos.
+    /// Energía normalizada (0–1) por banda, de graves a agudos (máximo de los dos canales).
     pub bands: [f32; AUDIO_BANDS],
     /// Energía de graves (0–1).
     pub bass: f32,
+    /// Bandas del canal izquierdo y del derecho (misma escala que `bands`).
+    #[serde(default)]
+    pub left: [f32; AUDIO_BANDS],
+    #[serde(default)]
+    pub right: [f32; AUDIO_BANDS],
 }
 
 /// Entradas externas para un fotograma.
