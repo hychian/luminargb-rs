@@ -424,6 +424,17 @@ pub async fn handle(ctx: &Arc<Ctx>, req: Request) -> Response {
                 inputs: s.rule_inputs.clone(),
             }
         }
+        Request::ListEventConfigs => Response::EventConfigs {
+            events: ctx.lock().cfg.events.clone(),
+        },
+        Request::SetEvents { events } => match save_list(ctx, "events", events).await {
+            Ok(()) => Response::msg("Eventos guardados"),
+            Err(e) => Response::err(format!("{e:#}")),
+        },
+        Request::SetRules { rules } => match save_list(ctx, "rules", rules).await {
+            Ok(()) => Response::msg("Reglas guardadas"),
+            Err(e) => Response::err(format!("{e:#}")),
+        },
         Request::ListEvents => Response::Events {
             events: ctx.lock().events.active().to_vec(),
         },
@@ -480,6 +491,37 @@ pub async fn handle(ctx: &Arc<Ctx>, req: Request) -> Response {
             None => Response::err(format!("color no válido: {color}")),
         },
     }
+}
+
+/// Sustituye `events` o `rules` en `config.toml` (sin tocar lo demás, con copia `.bak`) y
+/// aplica la configuración nueva. Si el resultado no es válido, no se escribe nada.
+async fn save_list<T: serde::Serialize + Send + 'static>(
+    ctx: &Arc<Ctx>,
+    key: &'static str,
+    items: Vec<T>,
+) -> anyhow::Result<()> {
+    let path = Config::path();
+    let next = tokio::task::spawn_blocking(move || -> anyhow::Result<Config> {
+        let text = match std::fs::read_to_string(&path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => return Err(e.into()),
+        };
+        let (out, cfg) = lumina_core::config::replace_list(&text, key, &items)?;
+        lumina_core::write_atomic_with_backup(&path, &out)?;
+        Ok(cfg)
+    })
+    .await??;
+    {
+        let mut s = ctx.lock();
+        s.events.set_configs(next.events.clone());
+        s.cfg = next;
+        s.config_error = None;
+    }
+    tracing::info!("[config] {key} guardado desde la interfaz");
+    ctx.effect_changed.notify_one();
+    ctx.bump();
+    Ok(())
 }
 
 /// Guarda el estado en disco como mucho una vez por segundo.

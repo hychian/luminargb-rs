@@ -13,7 +13,7 @@ use crate::audio_source::{AudioApp, AudioSource};
 use crate::color::Rgb;
 use crate::device::DeviceId;
 use crate::effects::{AudioLevels, DeviceLayout, EffectConfig, Telemetry};
-use crate::events::{ActiveEvent, EventUpdate};
+use crate::events::{ActiveEvent, EventConfig, EventUpdate};
 use crate::fans::FansSnapshot;
 use crate::power::{PowerMode, PowerStatus};
 use crate::profiles::{Profile, ProfileInfo};
@@ -133,6 +133,16 @@ pub enum Request {
         update: EventUpdate,
     },
     /// Eventos en curso.
+    /// La configuración de los efectos de evento (interruptor, prioridad, destino, efecto).
+    ListEventConfigs,
+    /// Sustituye la configuración de los eventos y la guarda en `config.toml`.
+    SetEvents {
+        events: Vec<EventConfig>,
+    },
+    /// Sustituye las reglas y las guarda en `config.toml`.
+    SetRules {
+        rules: Vec<Rule>,
+    },
     ListEvents,
     /// Reglas, cuál se cumple y lo que miden los sensores.
     RulesStatus,
@@ -366,6 +376,10 @@ pub enum Response {
         rules: Vec<Rule>,
         active: Option<usize>,
         inputs: Option<RuleInputs>,
+    },
+    /// Respuesta a [`Request::ListEventConfigs`].
+    EventConfigs {
+        events: Vec<EventConfig>,
     },
     /// Respuesta a [`Request::ListEvents`].
     Events {

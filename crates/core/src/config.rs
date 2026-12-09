@@ -386,6 +386,32 @@ fn validate_fan_setting(path: &str, setting: &FanSetting) -> Result<()> {
     }
 }
 
+/// Sustituye en el texto de `config.toml` la lista `key` (`events` o `rules`) por `items`,
+/// conservando todo lo demás (comentarios y orden incluidos), y comprueba que el resultado es
+/// una configuración válida. Devuelve el texto nuevo y la configuración ya interpretada.
+pub fn replace_list<T: Serialize>(text: &str, key: &str, items: &[T]) -> Result<(String, Config)> {
+    let mut doc: toml_edit::DocumentMut = text.parse()?;
+    doc.remove(key);
+    let out = if items.is_empty() {
+        // `key = []` explícito en la raíz (si faltara, volverían los valores por defecto).
+        doc.insert(key, toml_edit::value(toml_edit::Array::new()));
+        doc.to_string()
+    } else {
+        // Las tablas nuevas, al final como texto: copiar tablas anidadas entre documentos
+        // de toml_edit mezcla sus posiciones.
+        let mut wrapper = std::collections::BTreeMap::new();
+        wrapper.insert(key, items);
+        let mut out = doc.to_string();
+        if !out.is_empty() && !out.ends_with("\n\n") {
+            out.push_str(if out.ends_with('\n') { "\n" } else { "\n\n" });
+        }
+        out.push_str(&toml::to_string(&wrapper)?);
+        out
+    };
+    let cfg = Config::from_toml_str(&out)?;
+    Ok((out, cfg))
+}
+
 /// Factor de brillo (0,0..=1,0) del límite nocturno para `minutes_of_day`.
 /// Devuelve `1.0` fuera de la franja o cuando no hay límite configurado.
 pub fn night_factor(cap: Option<&NightCap>, minutes_of_day: u32) -> f64 {
@@ -757,5 +783,35 @@ ssh_user = "hychian"
         let mut ok_cfg = Config::default();
         ok_cfg.lighting.night_cap = Some(night_cap);
         ok_cfg.validate().unwrap();
+    }
+
+    #[test]
+    fn replace_list_keeps_comments_and_other_sections() {
+        let text = "# Mi configuración\n[lighting]\n# brillo de la RAM\nsmbus_max_fps = 20\n\n[remote]\nssh_user = \"yo\"\n";
+        let rules = crate::rules::default_rules();
+        let (out, cfg) = replace_list(text, "rules", &rules).unwrap();
+        assert!(
+            out.starts_with(
+                "# Mi configuración\n[lighting]\n# brillo de la RAM\nsmbus_max_fps = 20"
+            )
+        );
+        assert!(out.contains("ssh_user = \"yo\""));
+        assert!(out.contains("[[rules]]"));
+        assert_eq!(cfg.rules, rules);
+        assert_eq!(cfg.lighting.smbus_max_fps, 20.0);
+        // Otra vez: el resultado no se duplica.
+        let (again, _) = replace_list(&out, "rules", &rules).unwrap();
+        assert_eq!(again.matches("[[rules]]").count(), rules.len());
+        // Lista vacía: `rules = []` explícito (si faltara, volverían las reglas por defecto).
+        let (empty, cfg) = replace_list(&out, "rules", &Vec::<crate::rules::Rule>::new()).unwrap();
+        assert!(!empty.contains("[[rules]]") && empty.contains("rules = []"));
+        assert!(cfg.rules.is_empty());
+    }
+
+    #[test]
+    fn replace_list_rejects_invalid_result() {
+        let mut rules = crate::rules::default_rules();
+        rules[0].scene = String::new();
+        assert!(replace_list("", "rules", &rules).is_err());
     }
 }
