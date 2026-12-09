@@ -245,7 +245,7 @@ impl ProfileStore {
         let file = ProfilesFile {
             profiles: self.custom.clone(),
         };
-        crate::write_atomic(&self.path, &toml::to_string_pretty(&file)?)
+        crate::write_atomic_with_backup(&self.path, &toml::to_string_pretty(&file)?)
             .with_context(|| format!("no se pudo guardar {}", self.path.display()))
     }
 }
