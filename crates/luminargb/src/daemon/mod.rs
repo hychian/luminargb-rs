@@ -44,6 +44,8 @@ pub struct Shared {
     pub audio_subscribers: usize,
     /// Color temporal hasta el instante indicado (no se guarda).
     pub flash: Option<(Rgb, Instant)>,
+    /// Fotogramas por segundo enviados a cada dispositivo (los mide el motor).
+    pub device_fps: Vec<(lumina_core::device::DeviceId, f32)>,
 }
 
 pub struct Ctx {
@@ -125,6 +127,8 @@ impl Ctx {
             telemetry: s.telemetry.clone(),
             services: s.services.clone(),
             ssh_user: s.cfg.ssh_user(),
+            config_error: None,
+            device_fps: s.device_fps.clone(),
         }
     }
 
@@ -178,6 +182,21 @@ pub async fn handle(ctx: &Arc<Ctx>, req: Request) -> Response {
             }
         }
         Request::Subscribe => Response::err("subscribe solo por conexión dedicada"),
+        Request::SubscribeTopics { .. } => {
+            Response::err("subscribe_topics solo por conexión dedicada")
+        }
+        Request::Hello { protocol, client } => match lumina_core::ipc::check_protocol(protocol) {
+            Ok(()) => {
+                if !client.is_empty() {
+                    tracing::debug!("[ipc] cliente {client} (protocolo v{protocol})");
+                }
+                Response::Hello {
+                    protocol: lumina_core::ipc::PROTOCOL,
+                    version: env!("CARGO_PKG_VERSION").to_string(),
+                }
+            }
+            Err(e) => Response::err(e),
+        },
         Request::ListProfiles => Response::Profiles {
             profiles: ctx.lock().profiles.list(),
         },
@@ -392,6 +411,7 @@ pub async fn run() -> Result<()> {
             fan_notice: None,
             audio_subscribers: 0,
             flash: None,
+            device_fps: Vec::new(),
         }),
         changed,
         effect_changed: Notify::new(),

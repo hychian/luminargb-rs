@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Result, bail};
-use lumina_core::ipc::{Request, Response, socket_path};
+use lumina_core::ipc::{Request, Response, Topic, TopicDiff, socket_path};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 
@@ -76,6 +76,9 @@ async fn connection(ctx: Arc<Ctx>, stream: UnixStream) -> std::io::Result<()> {
         if req == Request::SubscribeAudio {
             return subscribe_audio(ctx, w, lines).await;
         }
+        if let Request::SubscribeTopics { topics } = req {
+            return subscribe_topics(ctx, w, lines, topics).await;
+        }
         let resp = handle(&ctx, req).await;
         write_line(&mut w, &resp).await?;
     }
@@ -141,5 +144,53 @@ async fn subscribe_audio(
     }
     .await;
     ctx.lock().audio_subscribers -= 1;
+    result
+}
+
+/// Envía solo los temas pedidos, y solo cuando cambian. La telemetría cambia en cada lectura,
+/// así que como mucho llega una vez por segundo (el ritmo del sondeo).
+async fn subscribe_topics(
+    ctx: Arc<Ctx>,
+    mut w: tokio::net::unix::OwnedWriteHalf,
+    mut lines: tokio::io::Lines<BufReader<tokio::net::unix::OwnedReadHalf>>,
+    mut topics: Vec<Topic>,
+) -> std::io::Result<()> {
+    topics.sort();
+    topics.dedup();
+    ctx.lock().subscribers += 1;
+    if topics.contains(&Topic::Power) {
+        ctx.power_ctl.refresh_ips(&ctx);
+    }
+    let mut changed = ctx.changed.subscribe();
+    let mut tick = tokio::time::interval(Duration::from_secs(1));
+    let mut diff = TopicDiff::default();
+    let result = async {
+        loop {
+            let snap = ctx.snapshot();
+            for update in diff.changed(&snap, &topics) {
+                let resp = Response::Update {
+                    update: Box::new(update),
+                };
+                write_line(&mut w, &resp).await?;
+            }
+            tokio::select! {
+                r = changed.changed() => if r.is_err() { break },
+                _ = tick.tick() => {},
+                l = lines.next_line() => match l? {
+                    Some(line) => {
+                        if let Ok(req) = serde_json::from_str::<Request>(&line)
+                            && !matches!(req, Request::Subscribe | Request::SubscribeTopics { .. }) {
+                                let resp = handle(&ctx, req).await;
+                                write_line(&mut w, &resp).await?;
+                            }
+                    }
+                    None => break,
+                },
+            }
+        }
+        Ok(())
+    }
+    .await;
+    ctx.lock().subscribers -= 1;
     result
 }

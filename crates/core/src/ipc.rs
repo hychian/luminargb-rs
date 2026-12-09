@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use std::collections::BTreeMap;
 
+use crate::device::DeviceId;
 use crate::effects::{AudioLevels, DeviceLayout, EffectConfig, Telemetry};
 use crate::fans::FansSnapshot;
 use crate::power::{PowerMode, PowerStatus};
@@ -46,6 +47,12 @@ pub struct Snapshot {
     pub ssh_user: String,
     #[serde(default)]
     pub fans: FansSnapshot,
+    /// Error de la última recarga de `config.toml` (se sigue usando la anterior).
+    #[serde(default)]
+    pub config_error: Option<String>,
+    /// Fotogramas por segundo enviados a cada dispositivo (medidos en el último segundo).
+    #[serde(default)]
+    pub device_fps: Vec<(DeviceId, f32)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -103,6 +110,142 @@ pub enum Request {
         color: String,
         millis: u32,
     },
+    /// Primer mensaje de un cliente nuevo: versión del protocolo que habla.
+    /// Los clientes antiguos no lo envían y siguen funcionando.
+    Hello {
+        protocol: u32,
+        #[serde(default)]
+        client: String,
+    },
+    /// Conexión dedicada: el daemon envía [`Response::Update`] de los temas pedidos, al
+    /// conectarse y después solo cuando cambian (la telemetría, como mucho una vez por segundo).
+    SubscribeTopics {
+        topics: Vec<Topic>,
+    },
+}
+
+/// Versión del protocolo. Sube cuando un cambio no es compatible con los clientes anteriores.
+pub const PROTOCOL: u32 = 2;
+
+/// Partes del estado a las que se puede suscribir un cliente.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Topic {
+    Lighting,
+    Power,
+    Fans,
+    Telemetry,
+    Services,
+    Config,
+}
+
+/// Una parte del estado, enviada a quien esté suscrito a su tema.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "topic", rename_all = "snake_case")]
+pub enum Update {
+    Lighting {
+        profile_name: String,
+        effect: EffectConfig,
+        openrgb_connected: bool,
+        devices: Vec<DeviceLayout>,
+        device_fps: Vec<(DeviceId, f32)>,
+    },
+    Power {
+        power: PowerStatus,
+        ssh_user: String,
+    },
+    Fans {
+        fans: FansSnapshot,
+    },
+    Telemetry {
+        telemetry: Telemetry,
+    },
+    Services {
+        services: Vec<ServiceInfo>,
+    },
+    Config {
+        error: Option<String>,
+    },
+}
+
+impl Update {
+    pub fn topic(&self) -> Topic {
+        match self {
+            Update::Lighting { .. } => Topic::Lighting,
+            Update::Power { .. } => Topic::Power,
+            Update::Fans { .. } => Topic::Fans,
+            Update::Telemetry { .. } => Topic::Telemetry,
+            Update::Services { .. } => Topic::Services,
+            Update::Config { .. } => Topic::Config,
+        }
+    }
+}
+
+/// Parte un [`Snapshot`] en las actualizaciones de los temas pedidos (en el orden pedido).
+pub fn updates_for(snap: &Snapshot, topics: &[Topic]) -> Vec<Update> {
+    topics
+        .iter()
+        .map(|t| match t {
+            Topic::Lighting => Update::Lighting {
+                profile_name: snap.profile_name.clone(),
+                effect: snap.effect,
+                openrgb_connected: snap.openrgb_connected,
+                devices: snap.devices.clone(),
+                device_fps: snap.device_fps.clone(),
+            },
+            Topic::Power => Update::Power {
+                power: snap.power.clone(),
+                ssh_user: snap.ssh_user.clone(),
+            },
+            Topic::Fans => Update::Fans {
+                fans: snap.fans.clone(),
+            },
+            Topic::Telemetry => Update::Telemetry {
+                telemetry: snap.telemetry.clone(),
+            },
+            Topic::Services => Update::Services {
+                services: snap.services.clone(),
+            },
+            Topic::Config => Update::Config {
+                error: snap.config_error.clone(),
+            },
+        })
+        .collect()
+}
+
+/// Recuerda lo último enviado por tema y devuelve solo lo que cambió.
+#[derive(Default)]
+pub struct TopicDiff {
+    last: BTreeMap<Topic, Update>,
+}
+
+impl TopicDiff {
+    pub fn changed(&mut self, snap: &Snapshot, topics: &[Topic]) -> Vec<Update> {
+        updates_for(snap, topics)
+            .into_iter()
+            .filter(|u| {
+                let t = u.topic();
+                if self.last.get(&t) == Some(u) {
+                    false
+                } else {
+                    self.last.insert(t, u.clone());
+                    true
+                }
+            })
+            .collect()
+    }
+}
+
+/// Compara la versión de protocolo de un cliente con la del daemon.
+pub fn check_protocol(client: u32) -> Result<(), String> {
+    if client == PROTOCOL {
+        Ok(())
+    } else {
+        Err(format!(
+            "protocolo incompatible: el cliente habla v{client} y el daemon v{PROTOCOL}; \
+             actualiza el que esté desfasado"
+        ))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -130,6 +273,15 @@ pub enum Response {
     /// Niveles de audio, para los suscritos con `SubscribeAudio`.
     Audio {
         levels: AudioLevels,
+    },
+    /// Respuesta a [`Request::Hello`].
+    Hello {
+        protocol: u32,
+        version: String,
+    },
+    /// Actualización de un tema, para los suscritos con `SubscribeTopics`.
+    Update {
+        update: Box<Update>,
     },
 }
 
@@ -183,6 +335,73 @@ mod tests {
             Request::LoadProfile {
                 name: "Magma Core".into()
             }
+        );
+    }
+
+    #[test]
+    fn old_snapshot_without_new_fields_still_parses() {
+        // Un Snapshot serializado por un daemon v1 (sin config_error ni device_fps).
+        let mut v = serde_json::to_value(Snapshot::default()).unwrap();
+        let o = v.as_object_mut().unwrap();
+        o.remove("config_error");
+        o.remove("device_fps");
+        let back: Snapshot = serde_json::from_value(v).unwrap();
+        assert_eq!(back, Snapshot::default());
+    }
+
+    #[test]
+    fn topics_only_send_changes() {
+        let mut diff = TopicDiff::default();
+        let topics = [Topic::Lighting, Topic::Telemetry];
+        let mut snap = Snapshot::default();
+        assert_eq!(
+            diff.changed(&snap, &topics).len(),
+            2,
+            "al conectarse se envía todo"
+        );
+        assert!(
+            diff.changed(&snap, &topics).is_empty(),
+            "sin cambios no se envía nada"
+        );
+        snap.telemetry.cpu_temp = 55.0;
+        let u = diff.changed(&snap, &topics);
+        assert_eq!(u.len(), 1);
+        assert_eq!(u[0].topic(), Topic::Telemetry);
+        // Un tema no pedido no se envía aunque cambie.
+        snap.services.push(ServiceInfo {
+            id: "x".into(),
+            kind: ServiceKind::Unit,
+            name: "x".into(),
+            ports: vec![],
+            url: None,
+            memory_mb: None,
+        });
+        assert!(diff.changed(&snap, &topics).is_empty());
+    }
+
+    #[test]
+    fn hello_and_protocol_check() {
+        let r: Request = serde_json::from_str(r#"{"cmd":"hello","protocol":2}"#).unwrap();
+        assert_eq!(
+            r,
+            Request::Hello {
+                protocol: 2,
+                client: String::new()
+            }
+        );
+        assert!(check_protocol(PROTOCOL).is_ok());
+        let e = check_protocol(1).unwrap_err();
+        assert!(e.contains("v1") && e.contains("v2"), "{e}");
+    }
+
+    #[test]
+    fn update_json_shape() {
+        let u = Update::Config {
+            error: Some("x".into()),
+        };
+        assert_eq!(
+            serde_json::to_string(&u).unwrap(),
+            r#"{"topic":"config","error":"x"}"#
         );
     }
 }

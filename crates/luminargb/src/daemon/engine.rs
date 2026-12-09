@@ -131,6 +131,9 @@ fn set_connected(ctx: &Ctx, connected: bool, devices: Vec<DeviceLayout>) {
         let changed = s.openrgb_connected != connected || s.devices != devices;
         s.openrgb_connected = connected;
         s.devices = devices;
+        if !connected {
+            s.device_fps.clear();
+        }
         changed
     };
     if changed {
@@ -193,6 +196,8 @@ struct Device {
     layout: DeviceLayout,
     last_sent: Option<Instant>,
     last_frame: Vec<Rgb>,
+    /// Fotogramas enviados de verdad (con cambios) desde la última medición.
+    sent: u32,
 }
 
 async fn send(dev: &mut Device, frame: Vec<Rgb>) -> Result<()> {
@@ -206,6 +211,7 @@ async fn send(dev: &mut Device, frame: Vec<Rgb>) -> Result<()> {
             .await
             .map_err(|e| anyhow!("{}: {e}", dev.layout.name))?;
         dev.last_frame = frame;
+        dev.sent += 1;
     }
     dev.last_sent = Some(Instant::now());
     Ok(())
@@ -238,6 +244,7 @@ async fn drive(ctx: &Arc<Ctx>, client: &OpenRgbClient, controllers: Vec<Controll
             layout,
             last_sent: None,
             last_frame: vec![],
+            sent: 0,
         });
     }
     let layouts: Vec<DeviceLayout> = devices.iter().map(|d| d.layout.clone()).collect();
@@ -251,6 +258,7 @@ async fn drive(ctx: &Arc<Ctx>, client: &OpenRgbClient, controllers: Vec<Controll
     // Inicio del efecto actual: la animación se calcula por tiempo, no por fotogramas.
     let mut started = Instant::now();
     let mut last_check = Instant::now();
+    let mut fps_window = Instant::now();
     let mut last_effect: Option<EffectConfig> = None;
 
     async {
@@ -346,6 +354,23 @@ async fn drive(ctx: &Arc<Ctx>, client: &OpenRgbClient, controllers: Vec<Controll
                 }
                 let frame = render_device(&cfg, &d.layout, t, &inputs);
                 send(d, frame).await?;
+            }
+
+            // fps reales por dispositivo, medidos cada segundo (para `status`).
+            let window = fps_window.elapsed();
+            if window >= Duration::from_secs(1) {
+                fps_window = Instant::now();
+                let secs = window.as_secs_f32();
+                let fps: Vec<_> = devices
+                    .iter_mut()
+                    .map(|d| {
+                        (
+                            d.layout.id.clone(),
+                            std::mem::take(&mut d.sent) as f32 / secs,
+                        )
+                    })
+                    .collect();
+                ctx.lock().device_fps = fps;
             }
 
             // Espera al siguiente fotograma, o a que cambie el efecto.

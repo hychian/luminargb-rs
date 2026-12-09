@@ -151,9 +151,18 @@ fn print_status(s: &Snapshot) {
         println!(" OpenRGB: desconectado");
     } else {
         let total: usize = s.devices.iter().map(|d| d.leds).sum();
+        if let Some(e) = &s.config_error {
+            println!(" ⚠ config.toml inválida (se usa la anterior): {e}");
+        }
         println!(" Dispositivos: {} ({total} LEDs)", s.devices.len());
         for d in &s.devices {
-            println!("  [{}] {:<42} {:>4} LEDs", d.index, d.name, d.leds);
+            let fps = s
+                .device_fps
+                .iter()
+                .find(|(id, _)| *id == d.id)
+                .map(|(_, f)| format!("{f:>5.1} fps"))
+                .unwrap_or_default();
+            println!("  [{}] {:<42} {:>4} LEDs {fps}", d.index, d.name, d.leds);
         }
     }
     println!("{line}\n");
