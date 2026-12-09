@@ -195,6 +195,33 @@ pub fn network_ips() -> (Option<String>, Option<String>) {
     (lan, ts)
 }
 
+/// Dispositivos hidraw presentes: nombre (`hidraw3`) → ruta real del dispositivo en sysfs.
+/// La ruta incluye el id de HID (`0003:03F0:038F.0001`), que cambia cada vez que un USB se
+/// reconecta, aunque vuelva con el mismo `hidrawN`.
+pub fn hidraw_snapshot(class_dir: &std::path::Path) -> std::collections::BTreeMap<String, String> {
+    let mut out = std::collections::BTreeMap::new();
+    if let Ok(entries) = std::fs::read_dir(class_dir) {
+        for e in entries.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let real = std::fs::canonicalize(e.path().join("device"))
+                .map(|p| p.display().to_string())
+                .unwrap_or_default();
+            out.insert(name, real);
+        }
+    }
+    out
+}
+
+/// Nombres hidraw (`hidraw3`) de las ubicaciones de OpenRGB del tipo `HID: /dev/hidraw3`.
+pub fn hidraw_names<'a>(locations: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    locations
+        .into_iter()
+        .filter_map(|l| l.trim().strip_prefix("HID: /dev/"))
+        .filter(|n| n.starts_with("hidraw"))
+        .map(str::to_string)
+        .collect()
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -235,5 +262,35 @@ mod tests {
             .as_deref(),
             Some("/user.slice/user-1000.slice/user@1000.service/app.slice/x.service")
         );
+    }
+    #[test]
+    fn hidraw_snapshot_changes_on_reconnect() {
+        let root = std::env::temp_dir().join(format!("lumina-hidraw-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let class = root.join("class");
+        let dev1 = root.join("devices/1-3/0003:03F0:038F.0001");
+        let dev2 = root.join("devices/1-3/0003:03F0:038F.0007");
+        std::fs::create_dir_all(class.join("hidraw0")).unwrap();
+        std::fs::create_dir_all(&dev1).unwrap();
+        std::fs::create_dir_all(&dev2).unwrap();
+        std::os::unix::fs::symlink(&dev1, class.join("hidraw0/device")).unwrap();
+        let before = hidraw_snapshot(&class);
+        assert_eq!(before.len(), 1);
+        assert!(before["hidraw0"].ends_with("038F.0001"));
+        // El teclado se desconecta y vuelve como hidraw0, pero con otro id de HID.
+        std::fs::remove_file(class.join("hidraw0/device")).unwrap();
+        std::os::unix::fs::symlink(&dev2, class.join("hidraw0/device")).unwrap();
+        assert_ne!(before, hidraw_snapshot(&class));
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(hidraw_snapshot(&class).is_empty());
+    }
+    #[test]
+    fn hidraw_names_only_from_hid_locations() {
+        let names = hidraw_names([
+            "HID: /dev/hidraw0",
+            "I2C: SMBus PIIX4 adapter port 0 at 0b00 (/dev/i2c-9), address 0x58",
+            " HID: /dev/hidraw8 ",
+        ]);
+        assert_eq!(names, vec!["hidraw0".to_string(), "hidraw8".to_string()]);
     }
 }

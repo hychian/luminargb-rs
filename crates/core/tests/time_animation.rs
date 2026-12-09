@@ -34,7 +34,7 @@ fn dev(index: usize, leds: usize) -> DeviceLayout {
         name: "d".into(),
         kind: DeviceKind::Other,
         leds,
-        zones: vec![],
+        ..Default::default()
     }
 }
 

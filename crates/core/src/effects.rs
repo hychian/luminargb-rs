@@ -2,6 +2,7 @@
 //! `luminargb/effects.py`; los nuevos (audio, núcleos, termómetro doble y ciclo
 //! solar) usan las entradas extra de [`Inputs`].
 
+use crate::device::DeviceId;
 use serde::{Deserialize, Serialize};
 
 use crate::color::{Rgb, kelvin_to_rgb, thermal_color};
@@ -181,7 +182,7 @@ impl EffectConfig {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DeviceKind {
     Motherboard,
@@ -193,6 +194,7 @@ pub enum DeviceKind {
     Mouse,
     Mousemat,
     Headset,
+    #[default]
     Other,
 }
 
@@ -212,14 +214,20 @@ pub struct ZoneLayout {
     pub leds: usize,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct DeviceLayout {
-    /// Índice estable del dispositivo (orden de OpenRGB).
+    /// Posición en la lista de OpenRGB en esta conexión (puede cambiar entre conexiones).
     pub index: usize,
+    /// Identidad estable entre reinicios (ver [`crate::device`]).
+    #[serde(default)]
+    pub id: DeviceId,
     pub name: String,
     pub kind: DeviceKind,
     pub leds: usize,
     pub zones: Vec<ZoneLayout>,
+    /// Ubicación según OpenRGB (`HID: /dev/hidraw0`, `I2C: …, address 0x58`).
+    #[serde(default)]
+    pub location: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -641,7 +649,7 @@ mod tests {
             name: "t".into(),
             kind: DeviceKind::LedStrip,
             leds,
-            zones: vec![],
+            ..Default::default()
         }
     }
 
@@ -786,6 +794,7 @@ mod tests {
                     leds: 3,
                 },
             ],
+            ..Default::default()
         };
         let inputs = Inputs {
             telemetry: Telemetry {

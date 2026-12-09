@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
 use lumina_core::Rgb;
+use lumina_core::device::{assign_ids, layout_signature};
 use lumina_core::effects::{
     DeviceKind, DeviceLayout, EffectConfig, EffectKind, Inputs, ZoneLayout, render_device,
 };
@@ -22,7 +23,9 @@ const OPENRGB_ADDR: (std::net::Ipv4Addr, u16) = (std::net::Ipv4Addr::LOCALHOST, 
 const STATIC_KEEPALIVE: Duration = Duration::from_secs(30);
 const SLOW_PERIOD: Duration = Duration::from_millis(500);
 const AUDIO_PERIOD: Duration = Duration::from_millis(33);
-const DEVICE_RECHECK: Duration = Duration::from_secs(60);
+const DEVICE_RECHECK: Duration = Duration::from_secs(10);
+/// Tiempo máximo que se espera a OpenRGB tras pedirle un rescan (los USB van después de la RAM).
+const USB_RESCAN_WAIT: Duration = Duration::from_secs(40);
 
 fn device_kind(t: DeviceType) -> DeviceKind {
     match t {
@@ -39,20 +42,70 @@ fn device_kind(t: DeviceType) -> DeviceKind {
     }
 }
 
-fn layout(index: usize, c: &Controller) -> DeviceLayout {
-    DeviceLayout {
-        index,
-        name: c.name().to_string(),
-        kind: device_kind(c.device_type()),
-        leds: c.num_leds(),
-        zones: c
-            .get_all_zones()
-            .map(|z| ZoneLayout {
-                name: z.name().to_string(),
-                leds: z.num_leds(),
-            })
-            .collect(),
+/// Dispositivos con su id estable (ver `lumina_core::device`).
+fn layouts(controllers: &[Controller]) -> Vec<DeviceLayout> {
+    let ids = assign_ids(controllers.iter().map(|c| {
+        (
+            device_kind(c.device_type()),
+            c.name(),
+            c.serial(),
+            c.location(),
+        )
+    }));
+    controllers
+        .iter()
+        .zip(ids)
+        .enumerate()
+        .map(|(index, (c, id))| DeviceLayout {
+            index,
+            id,
+            name: c.name().to_string(),
+            kind: device_kind(c.device_type()),
+            leds: c.num_leds(),
+            zones: c
+                .get_all_zones()
+                .map(|z| ZoneLayout {
+                    name: z.name().to_string(),
+                    leds: z.num_leds(),
+                })
+                .collect(),
+            location: c.location().trim().to_string(),
+        })
+        .collect()
+}
+
+/// Firma de la lista actual de OpenRGB (0 si no se puede leer).
+async fn current_signature(client: &OpenRgbClient) -> u64 {
+    match client.get_all_controllers().await {
+        Ok(g) => {
+            let list: Vec<Controller> = g.into_iter().collect();
+            layout_signature(&layouts(&list))
+        }
+        Err(_) => 0,
     }
+}
+
+/// Un USB se conectó, desconectó o reconectó: OpenRGB sigue escribiendo a la conexión vieja
+/// hasta que vuelve a buscar dispositivos. Se le pide un rescan y se espera a que la lista
+/// cambie y se estabilice; si no cambia en `USB_RESCAN_WAIT`, se reinicia el servidor.
+async fn recover_usb(ctx: &Ctx, client: &OpenRgbClient, old_sig: u64) {
+    tracing::info!("[openrgb] cambio en los USB (hidraw); pidiendo a OpenRGB que vuelva a buscar");
+    if let Err(e) = client.rescan_devices().await {
+        tracing::warn!("[openrgb] rescan falló: {e}");
+    }
+    let deadline = Instant::now() + USB_RESCAN_WAIT;
+    let mut last = 0u64;
+    while Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let sig = current_signature(client).await;
+        if sig != 0 && sig != old_sig && sig == last {
+            tracing::info!("[openrgb] lista actualizada tras el rescan");
+            return;
+        }
+        last = sig;
+    }
+    tracing::warn!("[openrgb] la lista no cambió tras el rescan; se reinicia el servidor");
+    restart_openrgb(ctx, true).await;
 }
 
 async fn restart_openrgb(ctx: &Ctx, restart: bool) {
@@ -159,15 +212,27 @@ async fn send(dev: &mut Device, frame: Vec<Rgb>) -> Result<()> {
 }
 
 async fn drive(ctx: &Arc<Ctx>, client: &OpenRgbClient, controllers: Vec<Controller>) -> Result<()> {
+    let initial = layouts(&controllers);
+    let signature = layout_signature(&initial);
+    let hidraw_dir = std::path::Path::new("/sys/class/hidraw");
+    // Solo se vigilan los hidraw de los dispositivos RGB: conectar otro USB (un mando, un
+    // pendrive) no debe provocar un rescan.
+    let watched = proc::hidraw_names(initial.iter().map(|d| d.location.as_str()));
+    let rgb_hidraw = |all: std::collections::BTreeMap<String, String>| {
+        watched
+            .iter()
+            .map(|n| (n.clone(), all.get(n).cloned()))
+            .collect::<Vec<_>>()
+    };
+    let hidraw = rgb_hidraw(proc::hidraw_snapshot(hidraw_dir));
     let mut devices: Vec<Device> = Vec::with_capacity(controllers.len());
-    for (i, c) in controllers.into_iter().enumerate() {
+    for (c, layout) in controllers.into_iter().zip(initial) {
         if let Err(e) = c.set_controllable_mode().await {
             tracing::debug!(
                 "[openrgb] {}: sin modo Direct ({e}); se usará igualmente",
                 c.name()
             );
         }
-        let layout = layout(i, &c);
         devices.push(Device {
             controller: c,
             layout,
@@ -223,21 +288,19 @@ async fn drive(ctx: &Arc<Ctx>, client: &OpenRgbClient, controllers: Vec<Controll
                 last_effect = Some(cfg);
             }
 
-            // Comprueba de vez en cuando si cambió la lista de dispositivos.
+            // Comprueba de vez en cuando si cambió la lista de dispositivos: un USB que
+            // vuelve con el mismo número de dispositivos solo se nota en hidraw.
             if last_check.elapsed() >= DEVICE_RECHECK {
                 last_check = Instant::now();
+                if rgb_hidraw(proc::hidraw_snapshot(hidraw_dir)) != hidraw {
+                    recover_usb(ctx, client, signature).await;
+                    return Err(anyhow!("reconexión de USB"));
+                }
                 // `get_controller_count` hace assert! con el protocolo v6; get_all_controllers
                 // sirve para todas las versiones.
-                let count = client
-                    .get_all_controllers()
-                    .await
-                    .map(|g| g.len())
-                    .unwrap_or(0);
-                if count != devices.len() {
-                    return Err(anyhow!(
-                        "cambió la lista de dispositivos ({} → {count})",
-                        devices.len()
-                    ));
+                let sig = current_signature(client).await;
+                if sig != 0 && sig != signature {
+                    return Err(anyhow!("cambió la lista de dispositivos"));
                 }
             }
 
