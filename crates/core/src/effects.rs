@@ -175,7 +175,7 @@ impl EffectConfig {
         self
     }
 
-    /// Intervalo entre fotogramas (segundos), igual que la versión Python.
+    /// Intervalo entre fotogramas (segundos).
     pub fn frame_interval(&self) -> f64 {
         (0.065 - self.speed as f64 / 2800.0).max(0.030)
     }
@@ -294,7 +294,7 @@ pub fn render_device(
 }
 
 // ---------------------------------------------------------------------------
-// Efectos portados de Python
+// Efectos animados
 
 fn breathe(cfg: &EffectConfig, n: usize, step: u64) -> Vec<Rgb> {
     let speed = cfg.speed as f64 / 100.0;
@@ -498,7 +498,11 @@ fn beamng_tach(cfg: &EffectConfig, dev: &DeviceLayout, step: u64, car: &CarState
         return vec![cfg.primary.scale(0.15).with_brightness(b); n];
     }
     if car.shift {
-        let c = if step % 6 < 3 { cfg.secondary } else { Rgb::BLACK };
+        let c = if step % 6 < 3 {
+            cfg.secondary
+        } else {
+            Rgb::BLACK
+        };
         return vec![c.with_brightness(b); n];
     }
     let frac = car.rpm_frac as f64;
@@ -704,8 +708,16 @@ mod tests {
             shift: true,
             ..live(0.95)
         };
-        assert!(beamng(DeviceKind::Keyboard, 4, car, 0).iter().all(|&c| c == Rgb::WHITE));
-        assert!(beamng(DeviceKind::Keyboard, 4, car, 3).iter().all(|&c| c == Rgb::BLACK));
+        assert!(
+            beamng(DeviceKind::Keyboard, 4, car, 0)
+                .iter()
+                .all(|&c| c == Rgb::WHITE)
+        );
+        assert!(
+            beamng(DeviceKind::Keyboard, 4, car, 3)
+                .iter()
+                .all(|&c| c == Rgb::BLACK)
+        );
     }
 
     #[test]

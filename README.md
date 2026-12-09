@@ -1,8 +1,7 @@
 # LuminaRGB 2 (Rust)
 
 Iluminación RGB (OpenRGB), modos de energía de la PC y lista de servicios activos,
-con una bandeja nativa de KDE y una ventana pequeña. Sustituye a la versión Python
-(`~/luminargb`), que se conserva para poder volver atrás.
+con una bandeja nativa de KDE y una ventana pequeña.
 
 ## Piezas
 
@@ -58,13 +57,14 @@ systemctl --user restart luminargb
 
 Rust está instalado en `~/.cargo` (rustup, a nivel de usuario).
 
-## Volver a la versión Python
+## Volver a la versión anterior
+
+Cada versión publicada lleva sus binarios en
+[Releases](https://github.com/hychian/luminargb-rs/releases). Para volver a `v1`:
 
 ```bash
-systemctl --user stop luminargb
-cp ~/luminargb/_legacy/systemd/luminargb-py.service ~/.config/systemd/user/luminargb.service
-cp ~/.local/bin/luminargb-py ~/.local/bin/luminargb
-systemctl --user daemon-reload && systemctl --user start luminargb
+tar xzf luminargb-v1-linux-x86_64.tar.gz -C ~/.local/bin
+systemctl --user restart luminargb
 ```
 
 ## Ventiladores

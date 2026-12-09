@@ -310,11 +310,9 @@ impl App {
         }
         if cfg.kind.needs_car() {
             ui.label(
-                RichText::new(
-                    "En BeamNG: Opciones → Otros → OutGauge, IP 127.0.0.1, puerto 4444.",
-                )
-                .small()
-                .weak(),
+                RichText::new("En BeamNG: Opciones → Otros → OutGauge, IP 127.0.0.1, puerto 4444.")
+                    .small()
+                    .weak(),
             );
         }
         let interval = cfg.frame_interval();

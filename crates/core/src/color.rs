@@ -1,5 +1,4 @@
-//! Color RGB de 8 bits, con la misma aritmética que la versión Python
-//! (truncado hacia cero, `colorsys.hsv_to_rgb`).
+//! Color RGB de 8 bits (conversiones truncadas hacia cero, como `colorsys.hsv_to_rgb`).
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 

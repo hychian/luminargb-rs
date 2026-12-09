@@ -50,7 +50,9 @@ pub async fn manage(ctx: Arc<super::Ctx>) {
                     }
                     Err(e) => {
                         if failed_at.is_none() {
-                            eprintln!("[beamng] no se pudo abrir {ADDR}: {e} (reintento cada 10 s)");
+                            eprintln!(
+                                "[beamng] no se pudo abrir {ADDR}: {e} (reintento cada 10 s)"
+                            );
                         }
                         failed_at = Some(Instant::now());
                     }

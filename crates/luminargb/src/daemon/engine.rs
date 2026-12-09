@@ -2,7 +2,7 @@
 //!
 //! - Apagado/estático: se envía una vez y el bucle duerme hasta que cambie el efecto.
 //! - Efectos lentos (temperatura, carga, ciclo solar): ~2 fotogramas por segundo.
-//! - Animados: ritmo de la versión Python; los dispositivos SMBus se limitan a
+//! - Animados: ritmo según la velocidad del efecto; los dispositivos SMBus se limitan a
 //!   `smbus_max_fps`.
 
 use std::sync::Arc;
@@ -187,7 +187,7 @@ async fn drive(ctx: &Arc<Ctx>, client: &OpenRgbClient, controllers: Vec<Controll
     let mut last_check = Instant::now();
     let mut last_effect: Option<EffectConfig> = None;
 
-    let result = async {
+    async {
         loop {
             let (cfg, smbus_fps, gpu_zones, telemetry) = {
                 let s = ctx.lock();
@@ -296,7 +296,5 @@ async fn drive(ctx: &Arc<Ctx>, client: &OpenRgbClient, controllers: Vec<Controll
             }
         }
     }
-    .await;
-
-    result
+    .await
 }

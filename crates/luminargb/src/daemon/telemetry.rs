@@ -26,7 +26,7 @@ fn find_hwmon(name: &str) -> Vec<PathBuf> {
             .map(|n| n.trim() == name)
             .unwrap_or(false)
         {
-            // temp1_input es Tctl en k10temp y "edge" en amdgpu, como en la versión Python.
+            // temp1_input es Tctl en k10temp y "edge" en amdgpu.
             let t = p.join("temp1_input");
             if t.exists() {
                 out.push(t);
