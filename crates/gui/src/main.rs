@@ -291,6 +291,10 @@ impl App {
                         name: self.new_profile_name.trim().to_string(),
                         description: format!("{} personalizado", d.kind.label()),
                         effect: d,
+                        // Esta ventana solo edita el efecto base; las capas se editan en
+                        // Control Center.
+                        layers: vec![],
+                        transition_ms: 300,
                     },
                 });
                 self.new_profile_name.clear();

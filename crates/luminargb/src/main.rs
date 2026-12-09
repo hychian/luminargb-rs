@@ -44,6 +44,16 @@ enum Cmd {
     Off,
     /// Cambia el brillo del efecto actual (0–100)
     Brightness { value: u8 },
+    /// Aviso de color temporal: `flash red`, `flash #00ff66 --ms 800 --target kind:keyboard`
+    Flash {
+        color: String,
+        /// Duración en milisegundos (100–10000)
+        #[arg(long, default_value_t = 600)]
+        ms: u32,
+        /// Dónde: `all`, `kind:<tipo>` (dram, keyboard, mousemat, motherboard…) o `device:<id>`
+        #[arg(long)]
+        target: Option<String>,
+    },
     /// Aplica un perfil por nombre
     Profile { name: Vec<String> },
     /// Lista los perfiles
@@ -286,6 +296,14 @@ fn run_cli(cmd: Cmd) -> Result<()> {
         Cmd::Brightness { value } => {
             expect_ok(request(&Request::SetBrightness { brightness: value })?)?
         }
+        Cmd::Flash { color, ms, target } => {
+            let target = target.as_deref().map(parse_target).transpose()?;
+            expect_ok(request(&Request::Flash {
+                color,
+                millis: ms,
+                target,
+            })?)?
+        }
         Cmd::Profile { name } => expect_ok(request(&Request::LoadProfile {
             name: name.join(" "),
         })?)?,
@@ -339,5 +357,50 @@ fn main() -> ExitCode {
             eprintln!("[-] {e:#}");
             ExitCode::FAILURE
         }
+    }
+}
+
+/// `all`, `kind:dram` o `device:<id>` → destino de una capa o un aviso.
+fn parse_target(s: &str) -> Result<lumina_core::scene::Target> {
+    use lumina_core::scene::Target;
+    let s = s.trim();
+    if s.eq_ignore_ascii_case("all") || s.eq_ignore_ascii_case("todo") {
+        return Ok(Target::All);
+    }
+    if let Some(kind) = s.strip_prefix("kind:") {
+        let kind = serde_json::from_value(serde_json::Value::String(kind.to_lowercase()))
+            .map_err(|_| anyhow::anyhow!("tipo desconocido: {kind}"))?;
+        return Ok(Target::Kind { kind });
+    }
+    if let Some(id) = s.strip_prefix("device:") {
+        return Ok(Target::Device {
+            id: lumina_core::device::DeviceId(id.to_string()),
+        });
+    }
+    anyhow::bail!("destino no válido: {s} (usa all, kind:<tipo> o device:<id>)")
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::parse_target;
+    use lumina_core::effects::DeviceKind;
+    use lumina_core::scene::Target;
+
+    #[test]
+    fn parses_targets() {
+        assert_eq!(parse_target("all").unwrap(), Target::All);
+        assert_eq!(
+            parse_target("kind:Keyboard").unwrap(),
+            Target::Kind {
+                kind: DeviceKind::Keyboard
+            }
+        );
+        assert!(matches!(
+            parse_target("device:dram:x:i2c-0x58").unwrap(),
+            Target::Device { id } if id.as_str() == "dram:x:i2c-0x58"
+        ));
+        assert!(parse_target("kind:tostadora").is_err());
+        assert!(parse_target("algo").is_err());
     }
 }

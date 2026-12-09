@@ -13,9 +13,9 @@ use anyhow::{Result, anyhow};
 use lumina_core::Rgb;
 use lumina_core::device::{assign_ids, layout_signature};
 use lumina_core::effects::{
-    DeviceKind, DeviceLayout, EffectConfig, EffectKind, Inputs, ZoneLayout, frame_period,
-    render_device,
+    DeviceKind, DeviceLayout, EffectConfig, EffectKind, Inputs, ZoneLayout,
 };
+use lumina_core::scene::{Layer, Target, compose_frame, frame_period_for};
 use openrgb2::{Color, Controller, DeviceType, OpenRgbClient};
 
 use super::power::SystemdManagerProxy;
@@ -40,6 +40,13 @@ fn device_kind(t: DeviceType) -> DeviceKind {
         DeviceType::Headset => DeviceKind::Headset,
         _ => DeviceKind::Other,
     }
+}
+
+/// Tipos de efecto de una escena: si cambian, la animación vuelve a empezar.
+fn scene_kinds(scene: &(EffectConfig, Vec<Layer>)) -> Vec<EffectKind> {
+    std::iter::once(scene.0.kind)
+        .chain(scene.1.iter().map(|l| l.effect.kind))
+        .collect()
 }
 
 /// Dispositivos con su id estable (ver `lumina_core::device`).
@@ -198,6 +205,8 @@ struct Device {
     last_frame: Vec<Rgb>,
     /// Fotogramas enviados de verdad (con cambios) desde la última medición.
     sent: u32,
+    /// Lo que se veía al cambiar de escena (origen del fundido).
+    fade_from: Option<Vec<Rgb>>,
 }
 
 async fn send(dev: &mut Device, frame: Vec<Rgb>) -> Result<()> {
@@ -245,6 +254,7 @@ async fn drive(ctx: &Arc<Ctx>, client: &OpenRgbClient, controllers: Vec<Controll
             last_sent: None,
             last_frame: vec![],
             sent: 0,
+            fade_from: None,
         });
     }
     let layouts: Vec<DeviceLayout> = devices.iter().map(|d| d.layout.clone()).collect();
@@ -259,41 +269,58 @@ async fn drive(ctx: &Arc<Ctx>, client: &OpenRgbClient, controllers: Vec<Controll
     let mut started = Instant::now();
     let mut last_check = Instant::now();
     let mut fps_window = Instant::now();
-    let mut last_effect: Option<EffectConfig> = None;
+    let mut last_scene: Option<(EffectConfig, Vec<Layer>)> = None;
+    let mut fade_start: Option<Instant> = None;
+    let mut flash_was_active = false;
 
     async {
         loop {
-            let (cfg, smbus_fps, gpu_zones, telemetry) = {
+            let (cfg, layers, transition_ms, smbus_fps, gpu_zones, telemetry) = {
                 let s = ctx.lock();
                 (
                     s.effect,
+                    s.layers.clone(),
+                    s.transition_ms,
                     s.cfg.lighting.smbus_max_fps,
                     s.cfg.lighting.gpu_zones.clone(),
                     s.telemetry.clone(),
                 )
             };
-
-            // Aviso temporal (Flash): color fijo encima del efecto, sin tocarlo.
+            // Aviso temporal (Flash): color fijo encima de la escena, sin tocarla.
             let flash = ctx.active_flash();
-            let cfg = match flash {
-                Some((c, _)) => EffectConfig {
-                    kind: EffectKind::Static,
-                    primary: c,
-                    brightness: 100,
-                    ..Default::default()
-                },
-                None => cfg,
-            };
 
-            // Si cambió el efecto, fuerza el reenvío y reinicia la animación.
-            if last_effect != Some(cfg) {
-                if last_effect.map(|e| e.kind) != Some(cfg.kind) {
+            // Si cambió la escena: fundido desde lo que se ve ahora, reenvío forzado y, si
+            // cambió algún tipo de efecto, la animación vuelve a empezar.
+            let scene = (cfg, layers);
+            if last_scene.as_ref() != Some(&scene) {
+                if last_scene.as_ref().map(scene_kinds) != Some(scene_kinds(&scene)) {
                     started = Instant::now();
                 }
+                let fade = last_scene.is_some() && transition_ms > 0;
+                fade_start = fade.then(Instant::now);
+                for d in &mut devices {
+                    d.fade_from = (fade && !d.last_frame.is_empty())
+                        .then(|| std::mem::take(&mut d.last_frame));
+                    d.last_frame.clear();
+                }
+                last_scene = Some(scene.clone());
+            }
+            let (cfg, layers) = scene;
+            // Al empezar o acabar un aviso, reenvío inmediato.
+            if flash.is_some() != flash_was_active {
+                flash_was_active = flash.is_some();
                 for d in &mut devices {
                     d.last_frame.clear();
                 }
-                last_effect = Some(cfg);
+            }
+            let fade_k = fade_start
+                .map(|s| s.elapsed().as_secs_f64() / (f64::from(transition_ms.max(1)) / 1000.0));
+            let fading = fade_k.is_some_and(|k| k < 1.0);
+            if !fading && fade_start.is_some() {
+                fade_start = None;
+                for d in &mut devices {
+                    d.fade_from = None;
+                }
             }
 
             // Comprueba de vez en cuando si cambió la lista de dispositivos: un USB que
@@ -326,7 +353,16 @@ async fn drive(ctx: &Arc<Ctx>, client: &OpenRgbClient, controllers: Vec<Controll
             // despierta al ritmo del más rápido.
             let mut period = STATIC_KEEPALIVE;
             for d in &mut devices {
-                let dev_period = frame_period(&cfg, d.layout.kind, smbus_fps)
+                let mut secs = frame_period_for(&cfg, &layers, &d.layout, smbus_fps);
+                if fading {
+                    // Durante el fundido, a 30 fps (o al límite SMBus).
+                    secs = Some(if d.layout.kind.is_smbus() {
+                        1.0 / smbus_fps.clamp(1.0, 60.0)
+                    } else {
+                        1.0 / 30.0
+                    });
+                }
+                let dev_period = secs
                     .map(Duration::from_secs_f64)
                     .unwrap_or(STATIC_KEEPALIVE);
                 period = period.min(dev_period);
@@ -338,7 +374,22 @@ async fn drive(ctx: &Arc<Ctx>, client: &OpenRgbClient, controllers: Vec<Controll
                 if !due {
                     continue;
                 }
-                let frame = render_device(&cfg, &d.layout, t, &inputs);
+                let fade = match (&d.fade_from, fade_k) {
+                    (Some(from), Some(k)) if fading => Some((from.as_slice(), k)),
+                    _ => None,
+                };
+                let flash_target = flash
+                    .as_ref()
+                    .map(|(c, _, target)| (*c, target.clone().unwrap_or(Target::All)));
+                let frame = compose_frame(
+                    &cfg,
+                    &layers,
+                    &d.layout,
+                    t,
+                    &inputs,
+                    fade,
+                    flash_target.as_ref().map(|(c, tg)| (*c, tg)),
+                );
                 send(d, frame).await?;
             }
 
@@ -361,9 +412,9 @@ async fn drive(ctx: &Arc<Ctx>, client: &OpenRgbClient, controllers: Vec<Controll
 
             // Espera al siguiente fotograma, o a que cambie el efecto.
             let mut wait = period.saturating_sub(frame_start.elapsed());
-            if let Some((_, left)) = flash {
+            if let Some((_, left, _)) = &flash {
                 // Despierta justo al terminar el aviso para restaurar el efecto.
-                wait = wait.min(left + Duration::from_millis(10));
+                wait = wait.min(*left + Duration::from_millis(10));
             }
             tokio::select! {
                 _ = tokio::time::sleep(wait) => {},

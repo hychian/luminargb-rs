@@ -23,6 +23,7 @@ use lumina_core::effects::{AudioLevels, DeviceLayout, EffectConfig, EffectKind, 
 use lumina_core::ipc::{Request, Response, ServiceInfo, Snapshot};
 use lumina_core::power::PowerStatus;
 use lumina_core::profiles::ProfileStore;
+use lumina_core::scene::{Layer, Target};
 use tokio::sync::{Notify, mpsc, watch};
 
 pub struct Shared {
@@ -45,7 +46,10 @@ pub struct Shared {
     /// Clientes suscritos al audio (el dashboard).
     pub audio_subscribers: usize,
     /// Color temporal hasta el instante indicado (no se guarda).
-    pub flash: Option<(Rgb, Instant)>,
+    pub flash: Option<(Rgb, Instant, Option<Target>)>,
+    /// Capas de la escena actual (encima de `effect`) y duración del fundido al cambiarla.
+    pub layers: Vec<Layer>,
+    pub transition_ms: u32,
     /// Fotogramas por segundo enviados a cada dispositivo (los mide el motor).
     pub device_fps: Vec<(lumina_core::device::DeviceId, f32)>,
 }
@@ -83,10 +87,10 @@ impl Ctx {
     }
 
     /// Color de aviso activo, si lo hay, y cuánto le queda.
-    pub fn active_flash(&self) -> Option<(Rgb, Duration)> {
-        let (c, until) = self.lock().flash?;
+    pub fn active_flash(&self) -> Option<(Rgb, Duration, Option<Target>)> {
+        let (c, until, target) = self.lock().flash.clone()?;
         let left = until.checked_duration_since(Instant::now())?;
-        Some((c, left))
+        Some((c, left, target))
     }
 
     pub fn bump(&self) {
@@ -102,6 +106,7 @@ impl Ctx {
         SavedState {
             profile_name: s.profile_name.clone(),
             effect: s.effect,
+            layers: s.layers.clone(),
             fan_profile: (!s.fan_profile.is_empty()).then(|| s.fan_profile.clone()),
             fan_manual: s.fan_manual.clone(),
         }
@@ -131,14 +136,38 @@ impl Ctx {
             ssh_user: s.cfg.ssh_user(),
             config_error: s.config_error.clone(),
             device_fps: s.device_fps.clone(),
+            layers: s.layers.clone(),
         }
     }
 
-    /// Aplica un efecto, lo guarda y despierta al motor.
+    /// Cambia el efecto base y conserva las capas (editar la escena actual).
     pub fn apply_effect(&self, effect: EffectConfig, name: impl Into<String>) {
+        let (layers, transition) = {
+            let s = self.lock();
+            (s.layers.clone(), s.transition_ms)
+        };
+        self.apply_scene(effect, layers, transition, name);
+    }
+
+    /// Aplica una escena completa (efecto base + capas), la guarda y despierta al motor.
+    pub fn apply_scene(
+        &self,
+        effect: EffectConfig,
+        layers: Vec<Layer>,
+        transition_ms: u32,
+        name: impl Into<String>,
+    ) {
         {
             let mut s = self.lock();
             s.effect = effect.normalized();
+            s.layers = layers
+                .into_iter()
+                .map(|l| Layer {
+                    effect: l.effect.normalized(),
+                    ..l
+                })
+                .collect();
+            s.transition_ms = transition_ms.min(5_000);
             s.profile_name = name.into();
         }
         self.effect_changed.notify_one();
@@ -150,7 +179,7 @@ impl Ctx {
         let profile = self.lock().profiles.get(name).cloned();
         match profile {
             Some(p) => {
-                self.apply_effect(p.effect, p.name.clone());
+                self.apply_scene(p.effect, p.layers, p.transition_ms, p.name.clone());
                 Ok(p.name)
             }
             None => Err(format!("no existe el perfil «{name}»")),
@@ -240,7 +269,9 @@ pub async fn handle(ctx: &Arc<Ctx>, req: Request) -> Response {
                     brightness: brightness.unwrap_or(100).min(100),
                     ..Default::default()
                 };
-                ctx.apply_effect(effect, format!("Color {}", c.to_hex()));
+                // Un color rápido es para todo el PC: quita las capas.
+                let transition = ctx.lock().transition_ms;
+                ctx.apply_scene(effect, vec![], transition, format!("Color {}", c.to_hex()));
                 Response::msg(format!("Color aplicado: {}", c.to_hex()))
             }
             None => Response::err(format!("color inválido: {color}")),
@@ -251,7 +282,18 @@ pub async fn handle(ctx: &Arc<Ctx>, req: Request) -> Response {
                 (s.effect, s.profile_name.clone())
             };
             effect.brightness = brightness.min(100);
-            ctx.apply_effect(effect, name);
+            let (layers, transition) = {
+                let s = ctx.lock();
+                (s.layers.clone(), s.transition_ms)
+            };
+            let layers = layers
+                .into_iter()
+                .map(|mut l| {
+                    l.effect.brightness = effect.brightness;
+                    l
+                })
+                .collect();
+            ctx.apply_scene(effect, layers, transition, name);
             Response::msg(format!("Brillo: {}%", effect.brightness))
         }
         Request::Off => match ctx.apply_profile("Stealth Night") {
@@ -312,10 +354,22 @@ pub async fn handle(ctx: &Arc<Ctx>, req: Request) -> Response {
             Err(e) => Response::err(format!("{e:#}")),
         },
         Request::SubscribeAudio => Response::err("subscribe_audio solo por conexión dedicada"),
-        Request::Flash { color, millis } => match parse_color(&color) {
+        Request::SetLayers { layers } => {
+            let (effect, transition) = {
+                let s = ctx.lock();
+                (s.effect, s.transition_ms)
+            };
+            ctx.apply_scene(effect, layers, transition, "Personalizado");
+            Response::ok()
+        }
+        Request::Flash {
+            color,
+            millis,
+            target,
+        } => match parse_color(&color) {
             Some(c) => {
                 let ms = millis.clamp(100, 10_000) as u64;
-                ctx.lock().flash = Some((c, Instant::now() + Duration::from_millis(ms)));
+                ctx.lock().flash = Some((c, Instant::now() + Duration::from_millis(ms), target));
                 ctx.effect_changed.notify_one();
                 Response::ok()
             }
@@ -453,6 +507,8 @@ pub async fn run() -> Result<()> {
             config_error: None,
             profiles,
             effect: saved.effect.normalized(),
+            layers: saved.layers,
+            transition_ms: 300,
             profile_name: saved.profile_name,
             devices: vec![],
             openrgb_connected: false,

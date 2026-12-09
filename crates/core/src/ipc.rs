@@ -14,6 +14,7 @@ use crate::effects::{AudioLevels, DeviceLayout, EffectConfig, Telemetry};
 use crate::fans::FansSnapshot;
 use crate::power::{PowerMode, PowerStatus};
 use crate::profiles::{Profile, ProfileInfo};
+use crate::scene::{Layer, Target};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -53,6 +54,9 @@ pub struct Snapshot {
     /// Fotogramas por segundo enviados a cada dispositivo (medidos en el último segundo).
     #[serde(default)]
     pub device_fps: Vec<(DeviceId, f32)>,
+    /// Capas de la escena actual, encima de `effect` (vacío = el efecto en todo).
+    #[serde(default)]
+    pub layers: Vec<Layer>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -109,6 +113,13 @@ pub enum Request {
     Flash {
         color: String,
         millis: u32,
+        /// Dónde se muestra (por defecto, en todo).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<Target>,
+    },
+    /// Sustituye las capas de la escena actual (la capa base es el efecto actual).
+    SetLayers {
+        layers: Vec<Layer>,
     },
     /// Primer mensaje de un cliente nuevo: versión del protocolo que habla.
     /// Los clientes antiguos no lo envían y siguen funcionando.
@@ -146,6 +157,7 @@ pub enum Update {
     Lighting {
         profile_name: String,
         effect: EffectConfig,
+        layers: Vec<Layer>,
         openrgb_connected: bool,
         devices: Vec<DeviceLayout>,
         device_fps: Vec<(DeviceId, f32)>,
@@ -189,6 +201,7 @@ pub fn updates_for(snap: &Snapshot, topics: &[Topic]) -> Vec<Update> {
             Topic::Lighting => Update::Lighting {
                 profile_name: snap.profile_name.clone(),
                 effect: snap.effect,
+                layers: snap.layers.clone(),
                 openrgb_connected: snap.openrgb_connected,
                 devices: snap.devices.clone(),
                 device_fps: snap.device_fps.clone(),

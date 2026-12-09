@@ -58,7 +58,8 @@ fn zone_range(dev: &DeviceLayout, zone_name: &str) -> Option<(Range<usize>, Stri
     None
 }
 
-fn layer_range(target: &Target, dev: &DeviceLayout) -> Option<(Range<usize>, Option<String>)> {
+/// LEDs de `dev` que cubre un destino (y la zona, si es una zona). `None` si no lo cubre.
+pub fn target_range(target: &Target, dev: &DeviceLayout) -> Option<(Range<usize>, Option<String>)> {
     match target {
         Target::All => Some((0..dev.leds, None)),
         Target::Kind { kind } => (*kind == dev.kind).then_some((0..dev.leds, None)),
@@ -88,7 +89,7 @@ pub fn resolve(base: &EffectConfig, layers: &[Layer], dev: &DeviceLayout) -> Vec
 
     let mut leds = vec![(*base, None::<String>); dev.leds];
     for (_, _, layer) in ordered {
-        if let Some((range, zone)) = layer_range(&layer.target, dev) {
+        if let Some((range, zone)) = target_range(&layer.target, dev) {
             for slot in &mut leds[range] {
                 *slot = (layer.effect, zone.clone());
             }
@@ -180,6 +181,29 @@ pub fn render_scene(
 
 /// Mezcla lineal por canal entre dos fotogramas (`k` acotado a `0.0..=1.0`).
 /// Si las longitudes difieren, devuelve `to` sin modificar.
+/// Fotograma final de un dispositivo: la escena, mezclada con `fade = (lo que se veía, k)`
+/// durante un fundido, y con el aviso `flash = (color, destino)` encima de todo.
+pub fn compose_frame(
+    base: &EffectConfig,
+    layers: &[Layer],
+    dev: &DeviceLayout,
+    t: f64,
+    inputs: &Inputs,
+    fade: Option<(&[Rgb], f64)>,
+    flash: Option<(Rgb, &Target)>,
+) -> Vec<Rgb> {
+    let mut frame = render_scene(base, layers, dev, t, inputs);
+    if let Some((from, k)) = fade {
+        frame = crossfade(from, &frame, k);
+    }
+    if let Some((color, target)) = flash
+        && let Some((range, _)) = target_range(target, dev)
+    {
+        frame[range].fill(color);
+    }
+    frame
+}
+
 pub fn crossfade(from: &[Rgb], to: &[Rgb], k: f64) -> Vec<Rgb> {
     if from.len() != to.len() {
         return to.to_vec();
@@ -539,5 +563,57 @@ mod tests {
             frame_period_for(&fx_static(RED), &layers, &empty, 10.0),
             None
         );
+    }
+
+    fn plain(kind: DeviceKind, id: &str, leds: usize) -> DeviceLayout {
+        DeviceLayout {
+            id: DeviceId(id.into()),
+            kind,
+            leds,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn compose_flash_only_on_target() {
+        let base = fx_static(Rgb::new(255, 0, 0));
+        let kb = plain(DeviceKind::Keyboard, "keyboard:k:0", 4);
+        let ram = plain(DeviceKind::Dram, "dram:r:i2c-0x58", 3);
+        let target = Target::Kind {
+            kind: DeviceKind::Keyboard,
+        };
+        let white = Rgb::new(255, 255, 255);
+        let inputs = Inputs::default();
+        let k = compose_frame(&base, &[], &kb, 0.0, &inputs, None, Some((white, &target)));
+        let r = compose_frame(&base, &[], &ram, 0.0, &inputs, None, Some((white, &target)));
+        assert!(k.iter().all(|&c| c == white), "{k:?}");
+        assert_eq!(r, render_scene(&base, &[], &ram, 0.0, &inputs));
+    }
+
+    #[test]
+    fn compose_fade_midpoint_and_flash_wins() {
+        let base = fx_static(Rgb::new(200, 0, 0));
+        let dev = plain(DeviceKind::Mousemat, "mousemat:m:sn-1", 2);
+        let inputs = Inputs::default();
+        let to = render_scene(&base, &[], &dev, 0.0, &inputs);
+        let from = vec![Rgb::BLACK; 2];
+        let mid = compose_frame(&base, &[], &dev, 0.0, &inputs, Some((&from, 0.5)), None);
+        for (m, t) in mid.iter().zip(&to) {
+            assert!(
+                (i32::from(m.r) - i32::from(t.r) / 2).abs() <= 1,
+                "{mid:?} vs {to:?}"
+            );
+        }
+        let blue = Rgb::new(0, 0, 255);
+        let f = compose_frame(
+            &base,
+            &[],
+            &dev,
+            0.0,
+            &inputs,
+            Some((&from, 0.5)),
+            Some((blue, &Target::All)),
+        );
+        assert!(f.iter().all(|&c| c == blue));
     }
 }
