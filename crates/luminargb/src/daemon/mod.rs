@@ -27,8 +27,7 @@ use tokio::sync::{Notify, mpsc, watch};
 
 pub struct Shared {
     pub cfg: Config,
-    /// Último error al recargar `config.toml` en caliente (expuesto por IPC en 1.6).
-    #[allow(dead_code)]
+    /// Último error al recargar `config.toml` en caliente (se expone en `Snapshot`).
     pub config_error: Option<String>,
     pub profiles: ProfileStore,
     pub effect: EffectConfig,
@@ -130,7 +129,7 @@ impl Ctx {
             telemetry: s.telemetry.clone(),
             services: s.services.clone(),
             ssh_user: s.cfg.ssh_user(),
-            config_error: None,
+            config_error: s.config_error.clone(),
             device_fps: s.device_fps.clone(),
         }
     }
