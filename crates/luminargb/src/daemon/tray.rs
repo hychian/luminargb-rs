@@ -140,9 +140,6 @@ impl Tray for LuminaTray {
         if !s.openrgb_connected {
             lines.push("OpenRGB desconectado".into());
         }
-        if !s.services.is_empty() {
-            lines.push(format!("{} servicios activos", s.services.len()));
-        }
         ToolTip {
             title: "LuminaRGB".into(),
             description: lines.join("\n"),
@@ -155,11 +152,6 @@ impl Tray for LuminaTray {
         self.send(Request::OpenGui {
             mode: GuiMode::Quick,
         });
-    }
-
-    fn menu_about_to_show(&mut self) {
-        // Refresco barato al abrir el menú (sin sondeo continuo).
-        self.send(Request::Services);
     }
 
     fn menu(&self) -> Vec<MenuItem<Self>> {
@@ -318,42 +310,12 @@ impl Tray for LuminaTray {
             menu.push(submenu(format!("Ventiladores: {title}"), items));
         }
 
-        // Servicios activos
-        let services: Vec<MenuItem<Self>> = if s.services.is_empty() {
-            vec![disabled("Ningún servicio con puerto activo")]
-        } else {
-            s.services
-                .iter()
-                .map(|svc| {
-                    let ports = svc
-                        .ports
-                        .iter()
-                        .map(|p| format!(":{p}"))
-                        .collect::<Vec<_>>()
-                        .join(" ");
-                    let mem = svc
-                        .memory_mb
-                        .map(|m| format!(" · {m} MB"))
-                        .unwrap_or_default();
-                    let mut items = Vec::new();
-                    if let Some(url) = &svc.url {
-                        let id = svc.id.clone();
-                        items.push(std_item(format!("Abrir {url}"), move |t| {
-                            t.send(Request::OpenService { id: id.clone() })
-                        }));
-                    }
-                    let id = svc.id.clone();
-                    items.push(std_item("Detener", move |t| {
-                        t.send(Request::StopService { id: id.clone() })
-                    }));
-                    submenu(format!("{} ({ports}){mem}", svc.name), items)
-                })
-                .collect()
-        };
-        menu.push(submenu(
-            format!("Servicios activos ({})", s.services.len()),
-            services,
-        ));
+        // Los servicios activos están en el panel «Servicios» de Control Center.
+        menu.push(std_item("Servicios…", |t| {
+            t.send(Request::OpenGui {
+                mode: GuiMode::Dashboard,
+            })
+        }));
         menu.push(MenuItem::Separator);
 
         // Acceso remoto

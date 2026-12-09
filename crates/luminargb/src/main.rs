@@ -8,7 +8,7 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use lumina_core::audio_source::AudioSource;
 use lumina_core::events::EventUpdate;
-use lumina_core::ipc::{GuiMode, Request, Response, ServiceKind, Snapshot, socket_path};
+use lumina_core::ipc::{GuiMode, Request, Response, Snapshot, socket_path};
 use lumina_core::power::PowerMode;
 
 #[derive(Parser)]
@@ -93,10 +93,6 @@ enum Cmd {
     Timer { args: Vec<String> },
     /// Lista los dispositivos con su id estable (para `--target device:<id>` y `[calibration]`)
     Devices,
-    /// Lista los servicios activos con puerto
-    Services,
-    /// Controla un servicio activo: `luminargb service <id> stop|open`
-    Service { id: String, action: String },
     /// Abre Control Center: la ventana rápida, o el dashboard con `--dashboard` (funciona sin daemon)
     Gui {
         /// El dashboard en lugar de la ventana rápida
@@ -212,41 +208,6 @@ fn print_status(s: &Snapshot) {
         }
     }
     println!("{line}\n");
-}
-
-fn print_services(s: &Snapshot) {
-    if s.services.is_empty() {
-        println!("Ningún servicio de usuario o contenedor con puertos en escucha.");
-        return;
-    }
-    println!(
-        "{:<34} {:<11} {:<18} {:>8}  WEB",
-        "ID", "TIPO", "PUERTOS", "RAM"
-    );
-    for svc in &s.services {
-        let kind = match svc.kind {
-            ServiceKind::Unit => "unidad",
-            ServiceKind::Container => "contenedor",
-        };
-        let ports = svc
-            .ports
-            .iter()
-            .map(u16::to_string)
-            .collect::<Vec<_>>()
-            .join(",");
-        let mem = svc
-            .memory_mb
-            .map(|m| format!("{m} MB"))
-            .unwrap_or_else(|| "—".into());
-        println!(
-            "{:<34} {:<11} {:<18} {:>8}  {}",
-            svc.id,
-            kind,
-            ports,
-            mem,
-            svc.url.as_deref().unwrap_or("—")
-        );
-    }
 }
 
 fn print_fans(s: &Snapshot) {
@@ -483,18 +444,6 @@ fn run_cli(cmd: Cmd) -> Result<()> {
                 }
             }
             other => bail!("respuesta inesperada: {other:?}"),
-        },
-        Cmd::Services => match request(&Request::Services)? {
-            Response::Services { services } => print_services(&Snapshot {
-                services,
-                ..Default::default()
-            }),
-            other => bail!("respuesta inesperada: {other:?}"),
-        },
-        Cmd::Service { id, action } => match action.as_str() {
-            "stop" => expect_ok(request(&Request::StopService { id })?)?,
-            "open" => expect_ok(request(&Request::OpenService { id })?)?,
-            other => bail!("acción desconocida «{other}» (stop, open)"),
         },
         Cmd::Gui { dashboard } => {
             let mode = if dashboard {

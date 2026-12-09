@@ -327,7 +327,6 @@ pub async fn set_mode(ctx: &Arc<Ctx>, mode: PowerMode) -> Result<String> {
         s.power.tuned_profile = mc.tuned_profile.clone();
         s.power.sleep_inhibited = ctx.power_ctl.is_inhibited();
     }
-    ctx.services_refresh.notify_one();
     ctx.bump();
 
     if warnings.is_empty() {

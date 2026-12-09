@@ -9,7 +9,6 @@ mod ipc;
 mod power;
 mod proc;
 mod rules;
-mod services;
 mod spawn;
 mod telemetry;
 mod tray;
@@ -24,7 +23,7 @@ use lumina_core::audio_source::AudioSource;
 use lumina_core::config::{Config, SavedState, config_dir};
 use lumina_core::effects::{AudioLevels, DeviceLayout, EffectConfig, EffectKind, Telemetry};
 use lumina_core::events::{EventKind, EventManager, EventState, EventUpdate};
-use lumina_core::ipc::{DeviceFrame, GuiMode, Request, Response, ServiceInfo, Snapshot};
+use lumina_core::ipc::{DeviceFrame, GuiMode, Request, Response, Snapshot};
 use lumina_core::power::PowerStatus;
 use lumina_core::profiles::ProfileStore;
 use lumina_core::scene::{Layer, Target};
@@ -41,7 +40,6 @@ pub struct Shared {
     pub openrgb_connected: bool,
     pub power: PowerStatus,
     pub telemetry: Telemetry,
-    pub services: Vec<ServiceInfo>,
     pub subscribers: usize,
     /// Perfil de ventiladores activo ("" = ninguno aplicado todavía).
     pub fan_profile: String,
@@ -77,8 +75,6 @@ pub struct Ctx {
     pub changed: watch::Sender<u64>,
     /// Despierta al motor cuando cambia el efecto.
     pub effect_changed: Notify,
-    /// Pide un reescaneo de servicios.
-    pub services_refresh: Notify,
     /// Pide guardar el estado en disco.
     save_requested: Notify,
     pub session: zbus::Connection,
@@ -191,7 +187,6 @@ impl Ctx {
             devices: s.devices.clone(),
             power: s.power.clone(),
             telemetry: s.telemetry.clone(),
-            services: s.services.clone(),
             ssh_user: s.cfg.ssh_user(),
             config_error: s.config_error.clone(),
             device_fps: s.device_fps.clone(),
@@ -388,31 +383,6 @@ pub async fn handle(ctx: &Arc<Ctx>, req: Request) -> Response {
             }),
             Err(e) => Response::err(format!("{e:#}")),
         },
-        Request::Services => {
-            services::rescan(ctx).await;
-            Response::Services {
-                services: ctx.lock().services.clone(),
-            }
-        }
-        Request::StopService { id } => match services::stop(ctx, &id).await {
-            Ok(()) => Response::msg(format!("Detenido: {id}")),
-            Err(e) => Response::err(format!("{e:#}")),
-        },
-        Request::OpenService { id } => {
-            let url = ctx
-                .lock()
-                .services
-                .iter()
-                .find(|s| s.id == id)
-                .and_then(|s| s.url.clone());
-            match url {
-                Some(u) => {
-                    spawn::detached(&["xdg-open", &u]);
-                    Response::msg(format!("Abriendo {u}"))
-                }
-                None => Response::err(format!("«{id}» no tiene interfaz web")),
-            }
-        }
         Request::OpenGui { mode } => {
             // Abierto y suscrito: se lo dice por la suscripción (un solo proceso). Si no, lo lanza.
             let delivered = proc::process_running("control-center")
@@ -657,7 +627,6 @@ pub async fn run() -> Result<()> {
             openrgb_connected: false,
             power: PowerStatus::default(),
             telemetry: Telemetry::default(),
-            services: vec![],
             subscribers: 0,
             fan_profile: saved.fan_profile.clone().unwrap_or_default(),
             fan_manual: saved.fan_manual.clone(),
@@ -668,7 +637,6 @@ pub async fn run() -> Result<()> {
         }),
         changed,
         effect_changed: Notify::new(),
-        services_refresh: Notify::new(),
         save_requested: Notify::new(),
         session,
         system,
@@ -702,7 +670,6 @@ pub async fn run() -> Result<()> {
     tokio::spawn(beamng::manage(ctx.clone()));
     tokio::spawn(events::run(ctx.clone()));
     tokio::spawn(rules::run(ctx.clone()));
-    supervise("servicios", ctx.clone(), |c| Box::pin(services::run(c)));
     supervise("config", ctx.clone(), |c| Box::pin(config_watcher(c)));
     tokio::spawn(power::watch_tuned(ctx.clone()));
     tokio::spawn(ipc::serve(ctx.clone(), listener));

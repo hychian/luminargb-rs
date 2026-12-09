@@ -48,7 +48,6 @@ pub struct Snapshot {
     pub devices: Vec<DeviceLayout>,
     pub power: PowerStatus,
     pub telemetry: Telemetry,
-    pub services: Vec<ServiceInfo>,
     pub ssh_user: String,
     #[serde(default)]
     pub fans: FansSnapshot,
@@ -100,13 +99,6 @@ pub enum Request {
     },
     ScreenOff,
     ToggleScreen,
-    Services,
-    StopService {
-        id: String,
-    },
-    OpenService {
-        id: String,
-    },
     OpenGui {
         #[serde(default)]
         mode: GuiMode,
@@ -179,7 +171,6 @@ pub enum Topic {
     Power,
     Fans,
     Telemetry,
-    Services,
     Config,
     /// Los colores que el motor manda a cada dispositivo (≤ 15 fps; vista previa).
     Frames,
@@ -241,9 +232,6 @@ pub enum Update {
     Telemetry {
         telemetry: Telemetry,
     },
-    Services {
-        services: Vec<ServiceInfo>,
-    },
     Config {
         error: Option<String>,
     },
@@ -259,7 +247,6 @@ impl Update {
             Update::Power { .. } => Topic::Power,
             Update::Fans { .. } => Topic::Fans,
             Update::Telemetry { .. } => Topic::Telemetry,
-            Update::Services { .. } => Topic::Services,
             Update::Config { .. } => Topic::Config,
             Update::Frames { .. } => Topic::Frames,
         }
@@ -290,9 +277,6 @@ pub fn updates_for(snap: &Snapshot, topics: &[Topic]) -> Vec<Update> {
                 },
                 Topic::Telemetry => Update::Telemetry {
                     telemetry: snap.telemetry.clone(),
-                },
-                Topic::Services => Update::Services {
-                    services: snap.services.clone(),
                 },
                 Topic::Config => Update::Config {
                     error: snap.config_error.clone(),
@@ -363,9 +347,6 @@ pub enum Response {
     },
     Profiles {
         profiles: Vec<ProfileInfo>,
-    },
-    Services {
-        services: Vec<ServiceInfo>,
     },
     /// Evento enviado a los suscriptores.
     Event {
@@ -488,14 +469,7 @@ mod tests {
         assert_eq!(u.len(), 1);
         assert_eq!(u[0].topic(), Topic::Telemetry);
         // Un tema no pedido no se envía aunque cambie.
-        snap.services.push(ServiceInfo {
-            id: "x".into(),
-            kind: ServiceKind::Unit,
-            name: "x".into(),
-            ports: vec![],
-            url: None,
-            memory_mb: None,
-        });
+        snap.config_error = Some("x".into());
         assert!(diff.changed(&snap, &topics).is_empty());
     }
 
