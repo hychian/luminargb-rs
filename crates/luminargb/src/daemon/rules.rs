@@ -86,6 +86,13 @@ async fn screensaver_secs(session: &zbus::Connection) -> u32 {
 }
 
 /// ¿Alguna regla habilitada necesita escuchar OutGauge?
+/// ¿Alguna regla activa necesita la lista de procesos o el juego de Steam?
+pub fn needs_process_scan(rules: &[lumina_core::rules::Rule]) -> bool {
+    rules
+        .iter()
+        .any(|r| r.enabled && matches!(r.when, Trigger::ProcessRunning(_) | Trigger::SteamGame(_)))
+}
+
 pub fn rules_want_outgauge(ctx: &Ctx) -> bool {
     ctx.lock()
         .cfg
@@ -106,9 +113,15 @@ pub async fn run(ctx: Arc<Ctx>) {
             continue;
         }
 
-        let ((processes, steam_app), outputs) = tokio::task::spawn_blocking(|| {
+        // Recorrer /proc (cientos de lecturas) solo si alguna regla mira procesos o Steam.
+        let want_procs = needs_process_scan(&rules);
+        let ((processes, steam_app), outputs) = tokio::task::spawn_blocking(move || {
             (
-                scan_processes(Path::new("/proc")),
+                if want_procs {
+                    scan_processes(Path::new("/proc"))
+                } else {
+                    Default::default()
+                },
                 drm_outputs(Path::new("/sys/class/drm")),
             )
         })

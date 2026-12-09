@@ -12,25 +12,37 @@ use tokio::net::UdpSocket;
 const ADDR: &str = "127.0.0.1:4444";
 const PUBLISH: Duration = Duration::from_millis(33);
 const RETRY: Duration = Duration::from_secs(10);
+/// Sin paquetes durante este tiempo se deja de publicar (más que el reposo de `CarTracker`).
+const IDLE_AFTER: Duration = Duration::from_secs(6);
 
-/// Recibe paquetes y publica el estado del coche cada ~33 ms en `out`
-/// (también sin paquetes, para que el paso a reposo ocurra solo).
-async fn receive(sock: UdpSocket, out: Arc<Mutex<CarState>>) {
+/// Recibe paquetes y publica el estado del coche cada ~33 ms en `out` mientras hay
+/// conducción (y un poco después, para que el paso a reposo ocurra solo). Sin paquetes
+/// el hilo duerme en `recv`: no se despierta 30 veces por segundo para nada.
+async fn receive(sock: UdpSocket, out: Arc<Mutex<CarState>>, idle_after: Duration) {
     let mut tracker = CarTracker::new();
     let mut buf = [0u8; 256];
     let mut tick = tokio::time::interval(PUBLISH);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut last_packet: Option<Instant> = None;
     loop {
+        let active = last_packet.is_some_and(|t| t.elapsed() < idle_after);
         tokio::select! {
             r = sock.recv(&mut buf) => {
                 if let Ok(n) = r
                     && let Some(p) = parse(&buf[..n])
                 {
                     tracker.feed(&p, Instant::now());
+                    last_packet = Some(Instant::now());
                 }
             }
-            _ = tick.tick() => {
+            _ = tick.tick(), if active => {
                 *out.lock().unwrap_or_else(|e| e.into_inner()) = tracker.state(Instant::now());
             }
+        }
+        if last_packet.is_some_and(|t| t.elapsed() >= idle_after) {
+            // Último estado (reposo) y a dormir hasta el próximo paquete.
+            *out.lock().unwrap_or_else(|e| e.into_inner()) = tracker.state(Instant::now());
+            last_packet = None;
         }
     }
 }
@@ -48,7 +60,11 @@ pub async fn manage(ctx: Arc<super::Ctx>) {
                 match UdpSocket::bind(ADDR).await {
                     Ok(sock) => {
                         tracing::info!("[beamng] escuchando OutGauge en {ADDR}");
-                        task = Some(tokio::spawn(receive(sock, ctx.car_state.clone())));
+                        task = Some(tokio::spawn(receive(
+                            sock,
+                            ctx.car_state.clone(),
+                            IDLE_AFTER,
+                        )));
                         failed_at = None;
                     }
                     Err(e) => {
@@ -70,7 +86,7 @@ pub async fn manage(ctx: Arc<super::Ctx>) {
             (false, false) => failed_at = None,
             _ => {}
         }
-        tokio::time::sleep(Duration::from_millis(250)).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
     }
 }
 
@@ -90,7 +106,7 @@ mod tests {
         let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let addr = sock.local_addr().unwrap();
         let out = Arc::new(Mutex::new(CarState::default()));
-        let task = tokio::spawn(receive(sock, out.clone()));
+        let task = tokio::spawn(receive(sock, out.clone(), IDLE_AFTER));
         let tx = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         tx.send_to(&[1u8; 10], addr).await.unwrap(); // basura: se ignora
         tx.send_to(&packet(1500.0), addr).await.unwrap();
@@ -99,5 +115,21 @@ mod tests {
         task.abort();
         assert!(s.live, "{s:?}");
         assert_eq!(s.rpm_frac, 0.5);
+    }
+
+    #[tokio::test]
+    async fn goes_idle_and_stops_publishing() {
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = sock.local_addr().unwrap();
+        let out = Arc::new(Mutex::new(CarState::default()));
+        let task = tokio::spawn(receive(sock, out.clone(), Duration::from_millis(1200)));
+        let tx = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        tx.send_to(&packet(1500.0), addr).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(out.lock().unwrap().live);
+        // Sin más paquetes: pasa a reposo y lo publica.
+        tokio::time::sleep(Duration::from_millis(1600)).await;
+        assert!(!out.lock().unwrap().live);
+        task.abort();
     }
 }
