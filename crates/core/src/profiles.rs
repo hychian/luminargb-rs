@@ -7,6 +7,17 @@ use serde::{Deserialize, Serialize};
 
 use crate::color::Rgb;
 use crate::effects::{EffectConfig, EffectKind};
+use crate::scene::Layer;
+
+pub const DEFAULT_TRANSITION_MS: u32 = 300;
+
+fn default_transition() -> u32 {
+    DEFAULT_TRANSITION_MS
+}
+
+fn is_default_transition(ms: &u32) -> bool {
+    *ms == DEFAULT_TRANSITION_MS
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Profile {
@@ -14,6 +25,13 @@ pub struct Profile {
     #[serde(default)]
     pub description: String,
     pub effect: EffectConfig,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub layers: Vec<Layer>,
+    #[serde(
+        default = "default_transition",
+        skip_serializing_if = "is_default_transition"
+    )]
+    pub transition_ms: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -31,6 +49,8 @@ fn p(name: &str, description: &str, effect: EffectConfig) -> Profile {
         name: name.into(),
         description: description.into(),
         effect,
+        layers: Vec::new(),
+        transition_ms: DEFAULT_TRANSITION_MS,
     }
 }
 
@@ -217,6 +237,9 @@ impl ProfileStore {
             );
         }
         profile.effect = profile.effect.normalized();
+        for layer in &mut profile.layers {
+            layer.effect = layer.effect.normalized();
+        }
         match self
             .custom
             .iter_mut()
@@ -289,5 +312,73 @@ mod tests {
                     .any(|b| b.name.eq_ignore_ascii_case(&a.name))
             );
         }
+    }
+
+    #[test]
+    fn migrate_v1_profiles_roundtrip() {
+        let v1_toml = r##"[[profile]]
+name = "Mi perfil v1"
+description = "Guardado en v1"
+
+[profile.effect]
+kind = "static"
+primary = "#00f0ff"
+secondary = "#ff0055"
+speed = 50
+brightness = 100
+sensitivity = 50
+"##;
+        let file: ProfilesFile = toml::from_str(v1_toml).unwrap();
+        assert_eq!(file.profiles.len(), 1);
+        let prof = &file.profiles[0];
+        assert!(prof.layers.is_empty());
+        assert_eq!(prof.transition_ms, DEFAULT_TRANSITION_MS);
+
+        let reserialized = toml::to_string_pretty(&file).unwrap();
+        assert!(
+            !reserialized.contains("layers"),
+            "no debe aparecer layers:\n{reserialized}"
+        );
+        assert!(
+            !reserialized.contains("transition_ms"),
+            "no debe aparecer transition_ms con valor por defecto:\n{reserialized}"
+        );
+
+        // Con capas y transition_ms distinto de 300 sí se serializan y hacen roundtrip.
+        let mut scene = prof.clone();
+        scene.transition_ms = 500;
+        scene.layers = vec![
+            Layer {
+                target: crate::scene::Target::All,
+                effect: EffectConfig::default(),
+            },
+            Layer {
+                target: crate::scene::Target::Kind {
+                    kind: crate::effects::DeviceKind::Dram,
+                },
+                effect: EffectConfig::default(),
+            },
+            Layer {
+                target: crate::scene::Target::Device {
+                    id: crate::device::DeviceId("keyboard:hyperx:0".into()),
+                },
+                effect: EffectConfig::default(),
+            },
+            Layer {
+                target: crate::scene::Target::Zone {
+                    id: crate::device::DeviceId("motherboard:asus:0".into()),
+                    zone: "Header 2".into(),
+                },
+                effect: EffectConfig::default(),
+            },
+        ];
+        let scene_toml = toml::to_string_pretty(&ProfilesFile {
+            profiles: vec![scene.clone()],
+        })
+        .unwrap();
+        assert!(scene_toml.contains("layers"));
+        assert!(scene_toml.contains("transition_ms = 500"));
+        let back: ProfilesFile = toml::from_str(&scene_toml).unwrap();
+        assert_eq!(back.profiles[0], scene);
     }
 }

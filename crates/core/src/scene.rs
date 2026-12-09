@@ -1,0 +1,543 @@
+//! Modelo de escenas: capas por ámbito/dispositivo/zona, resolución y fundido.
+
+use std::ops::Range;
+
+use serde::{Deserialize, Serialize};
+
+use crate::color::Rgb;
+use crate::device::DeviceId;
+use crate::effects::{self, DeviceKind, DeviceLayout, EffectConfig, Inputs, render_device};
+
+/// Ámbito al que apunta una capa de una escena.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Target {
+    All,
+    Kind { kind: DeviceKind },
+    Device { id: DeviceId },
+    Zone { id: DeviceId, zone: String },
+}
+
+impl Target {
+    fn specificity(&self) -> u8 {
+        match self {
+            Target::All => 0,
+            Target::Kind { .. } => 1,
+            Target::Device { .. } => 2,
+            Target::Zone { .. } => 3,
+        }
+    }
+}
+
+/// Capa que sobrescribe el efecto base para un [`Target`] concreto.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Layer {
+    pub target: Target,
+    pub effect: EffectConfig,
+}
+
+/// Tramo de LEDs de un dispositivo y el efecto que lo pinta.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Segment {
+    pub range: Range<usize>,
+    pub effect: EffectConfig,
+    pub zone: Option<String>,
+}
+
+fn zone_range(dev: &DeviceLayout, zone_name: &str) -> Option<(Range<usize>, String)> {
+    let target = zone_name.to_lowercase();
+    let mut offset = 0usize;
+    for z in &dev.zones {
+        let start = offset.min(dev.leds);
+        let end = offset.saturating_add(z.leds).min(dev.leds);
+        offset = offset.saturating_add(z.leds);
+        if z.name.to_lowercase() == target {
+            return Some((start..end, z.name.clone()));
+        }
+    }
+    None
+}
+
+fn layer_range(target: &Target, dev: &DeviceLayout) -> Option<(Range<usize>, Option<String>)> {
+    match target {
+        Target::All => Some((0..dev.leds, None)),
+        Target::Kind { kind } => (*kind == dev.kind).then_some((0..dev.leds, None)),
+        Target::Device { id } => (*id == dev.id).then_some((0..dev.leds, None)),
+        Target::Zone { id, zone } if *id == dev.id => {
+            zone_range(dev, zone).map(|(range, name)| (range, Some(name)))
+        }
+        Target::Zone { .. } => None,
+    }
+}
+
+/// Resuelve qué efecto pinta cada tramo contiguo de LEDs de `dev`.
+///
+/// Cada LED empieza con `base` y se sobrescribe por especificidad
+/// (`All < Kind < Device < Zone`); a igual especificidad gana la última capa.
+/// Los tramos devueltos cubren `0..dev.leds` exactamente.
+pub fn resolve(base: &EffectConfig, layers: &[Layer], dev: &DeviceLayout) -> Vec<Segment> {
+    if dev.leds == 0 {
+        return Vec::new();
+    }
+    let mut ordered: Vec<(u8, usize, &Layer)> = layers
+        .iter()
+        .enumerate()
+        .map(|(i, layer)| (layer.target.specificity(), i, layer))
+        .collect();
+    ordered.sort_by_key(|&(spec, idx, _)| (spec, idx));
+
+    let mut leds = vec![(*base, None::<String>); dev.leds];
+    for (_, _, layer) in ordered {
+        if let Some((range, zone)) = layer_range(&layer.target, dev) {
+            for slot in &mut leds[range] {
+                *slot = (layer.effect, zone.clone());
+            }
+        }
+    }
+
+    merge_segments(leds)
+}
+
+fn merge_segments(leds: Vec<(EffectConfig, Option<String>)>) -> Vec<Segment> {
+    let mut segments = Vec::new();
+    let mut iter = leds.into_iter().enumerate();
+    let Some((_, (mut cur_effect, mut cur_zone))) = iter.next() else {
+        return segments;
+    };
+    let mut start = 0usize;
+    let mut last_idx = 0usize;
+
+    for (i, (effect, zone)) in iter {
+        last_idx = i;
+        if effect != cur_effect || zone != cur_zone {
+            segments.push(Segment {
+                range: start..i,
+                effect: cur_effect,
+                zone: cur_zone,
+            });
+            start = i;
+            cur_effect = effect;
+            cur_zone = zone;
+        }
+    }
+    segments.push(Segment {
+        range: start..last_idx + 1,
+        effect: cur_effect,
+        zone: cur_zone,
+    });
+    segments
+}
+
+fn render_segment(seg: &Segment, dev: &DeviceLayout, t: f64, inputs: &Inputs) -> Vec<Rgb> {
+    if seg.range.start == 0 && seg.range.end == dev.leds {
+        return render_device(&seg.effect, dev, t, inputs);
+    }
+    let len = seg.range.len();
+    let zones = seg
+        .zone
+        .as_deref()
+        .and_then(|name| {
+            let target = name.to_lowercase();
+            dev.zones.iter().find(|z| z.name.to_lowercase() == target)
+        })
+        .cloned()
+        .map(|mut z| {
+            z.leds = len;
+            vec![z]
+        })
+        .unwrap_or_default();
+    let virtual_dev = DeviceLayout {
+        index: dev.index,
+        id: dev.id.clone(),
+        name: dev.name.clone(),
+        kind: dev.kind,
+        leds: len,
+        zones,
+        location: dev.location.clone(),
+    };
+    render_device(&seg.effect, &virtual_dev, t, inputs)
+}
+
+/// Calcula el fotograma completo de `dev` combinando la base y las capas de la escena.
+pub fn render_scene(
+    base: &EffectConfig,
+    layers: &[Layer],
+    dev: &DeviceLayout,
+    t: f64,
+    inputs: &Inputs,
+) -> Vec<Rgb> {
+    let mut out = vec![Rgb::BLACK; dev.leds];
+    for seg in resolve(base, layers, dev) {
+        if seg.range.is_empty() {
+            continue;
+        }
+        let colors = render_segment(&seg, dev, t, inputs);
+        let copy_len = seg.range.len().min(colors.len());
+        out[seg.range.start..seg.range.start + copy_len].copy_from_slice(&colors[..copy_len]);
+    }
+    out
+}
+
+/// Mezcla lineal por canal entre dos fotogramas (`k` acotado a `0.0..=1.0`).
+/// Si las longitudes difieren, devuelve `to` sin modificar.
+pub fn crossfade(from: &[Rgb], to: &[Rgb], k: f64) -> Vec<Rgb> {
+    if from.len() != to.len() {
+        return to.to_vec();
+    }
+    let k = if k.is_nan() { 1.0 } else { k.clamp(0.0, 1.0) };
+    from.iter()
+        .zip(to.iter())
+        .map(|(&a, &b)| a.lerp(b, k))
+        .collect()
+}
+
+/// Periodo mínimo de refresco entre todos los tramos de `dev` (`None` si todos son estáticos).
+pub fn frame_period_for(
+    base: &EffectConfig,
+    layers: &[Layer],
+    dev: &DeviceLayout,
+    smbus_max_fps: f64,
+) -> Option<f64> {
+    resolve(base, layers, dev)
+        .iter()
+        .filter_map(|seg| effects::frame_period(&seg.effect, dev.kind, smbus_max_fps))
+        .reduce(f64::min)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use crate::effects::{EffectKind, ZoneLayout};
+
+    fn fx_static(c: Rgb) -> EffectConfig {
+        EffectConfig {
+            kind: EffectKind::Static,
+            primary: c,
+            ..Default::default()
+        }
+    }
+
+    fn fx_kind(kind: EffectKind) -> EffectConfig {
+        EffectConfig {
+            kind,
+            ..Default::default()
+        }
+    }
+
+    fn dev(id: &str, kind: DeviceKind, leds: usize, zones: Vec<(&str, usize)>) -> DeviceLayout {
+        DeviceLayout {
+            index: 0,
+            id: DeviceId(id.into()),
+            name: id.into(),
+            kind,
+            leds,
+            zones: zones
+                .into_iter()
+                .map(|(name, n)| ZoneLayout {
+                    name: name.into(),
+                    leds: n,
+                })
+                .collect(),
+            location: String::new(),
+        }
+    }
+
+    const RED: Rgb = Rgb::new(255, 0, 0);
+    const GREEN: Rgb = Rgb::new(0, 255, 0);
+    const BLUE: Rgb = Rgb::new(0, 0, 255);
+    const WHITE: Rgb = Rgb::new(255, 255, 255);
+
+    #[test]
+    fn all_base_single_segment() {
+        let kb = dev("keyboard:hyperx:0", DeviceKind::Keyboard, 10, vec![]);
+        let base = fx_static(RED);
+        assert_eq!(
+            resolve(&base, &[], &kb),
+            vec![Segment {
+                range: 0..10,
+                effect: base,
+                zone: None,
+            }]
+        );
+    }
+
+    #[test]
+    fn kind_layer_applies() {
+        let dram = dev("dram:corsair:i2c-0x58", DeviceKind::Dram, 10, vec![]);
+        let kb = dev("keyboard:hyperx:0", DeviceKind::Keyboard, 20, vec![]);
+        let base = fx_static(RED);
+        let dram_fx = fx_static(GREEN);
+        let layers = [Layer {
+            target: Target::Kind {
+                kind: DeviceKind::Dram,
+            },
+            effect: dram_fx,
+        }];
+
+        assert_eq!(
+            resolve(&base, &layers, &dram),
+            vec![Segment {
+                range: 0..10,
+                effect: dram_fx,
+                zone: None,
+            }]
+        );
+        assert_eq!(
+            resolve(&base, &layers, &kb),
+            vec![Segment {
+                range: 0..20,
+                effect: base,
+                zone: None,
+            }]
+        );
+    }
+
+    #[test]
+    fn device_layer_overrides_kind() {
+        let id = DeviceId("dram:corsair:i2c-0x58".into());
+        let dram = dev(id.as_str(), DeviceKind::Dram, 10, vec![]);
+        let base = fx_static(RED);
+        let kind_fx = fx_static(GREEN);
+        let dev_fx = fx_static(BLUE);
+        // Device aparece antes que Kind, pero tiene mayor especificidad y debe ganar.
+        let layers = [
+            Layer {
+                target: Target::Device { id },
+                effect: dev_fx,
+            },
+            Layer {
+                target: Target::Kind {
+                    kind: DeviceKind::Dram,
+                },
+                effect: kind_fx,
+            },
+        ];
+
+        assert_eq!(
+            resolve(&base, &layers, &dram),
+            vec![Segment {
+                range: 0..10,
+                effect: dev_fx,
+                zone: None,
+            }]
+        );
+    }
+
+    #[test]
+    fn zone_layer_overrides_device() {
+        let id = DeviceId("motherboard:asus:0".into());
+        let mobo = dev(
+            id.as_str(),
+            DeviceKind::Motherboard,
+            5,
+            vec![("Header 1", 2), ("Header 2", 3)],
+        );
+        let base = fx_static(RED);
+        let dev_fx = fx_static(GREEN);
+        let zone_fx = fx_static(BLUE);
+        // Zone antes que Device para comprobar que gana la especificidad Zone > Device.
+        let layers = [
+            Layer {
+                target: Target::Zone {
+                    id: id.clone(),
+                    zone: "header 2".into(),
+                },
+                effect: zone_fx,
+            },
+            Layer {
+                target: Target::Device { id },
+                effect: dev_fx,
+            },
+        ];
+
+        assert_eq!(
+            resolve(&base, &layers, &mobo),
+            vec![
+                Segment {
+                    range: 0..2,
+                    effect: dev_fx,
+                    zone: None,
+                },
+                Segment {
+                    range: 2..5,
+                    effect: zone_fx,
+                    zone: Some("Header 2".into()),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn same_specificity_last_wins() {
+        let id = DeviceId("keyboard:hyperx:0".into());
+        let kb = dev(id.as_str(), DeviceKind::Keyboard, 8, vec![]);
+        let base = fx_static(RED);
+        let first = fx_static(GREEN);
+        let second = fx_static(BLUE);
+        let layers = [
+            Layer {
+                target: Target::Device { id: id.clone() },
+                effect: first,
+            },
+            Layer {
+                target: Target::Device { id },
+                effect: second,
+            },
+        ];
+
+        assert_eq!(
+            resolve(&base, &layers, &kb),
+            vec![Segment {
+                range: 0..8,
+                effect: second,
+                zone: None,
+            }]
+        );
+    }
+
+    #[test]
+    fn scene_with_missing_device_falls_back() {
+        let kb = dev("keyboard:hyperx:0", DeviceKind::Keyboard, 12, vec![]);
+        let base = fx_static(RED);
+        let layers = [
+            Layer {
+                target: Target::Device {
+                    id: DeviceId("mouse:inexistente:0".into()),
+                },
+                effect: fx_static(GREEN),
+            },
+            Layer {
+                target: Target::Zone {
+                    id: DeviceId("keyboard:hyperx:0".into()),
+                    zone: "zona-que-no-existe".into(),
+                },
+                effect: fx_static(BLUE),
+            },
+        ];
+
+        assert_eq!(
+            resolve(&base, &layers, &kb),
+            vec![Segment {
+                range: 0..12,
+                effect: base,
+                zone: None,
+            }]
+        );
+    }
+
+    #[test]
+    fn render_scene_len_and_zone_colors() {
+        let id = DeviceId("motherboard:asus:0".into());
+        let mobo = dev(
+            id.as_str(),
+            DeviceKind::Motherboard,
+            5,
+            vec![("Z1", 2), ("Z2", 3)],
+        );
+        let base = fx_static(RED);
+        let layers = [Layer {
+            target: Target::Zone {
+                id,
+                zone: "Z2".into(),
+            },
+            effect: fx_static(BLUE),
+        }];
+
+        let frame = render_scene(&base, &layers, &mobo, 0.0, &Inputs::default());
+        assert_eq!(frame, vec![RED, RED, BLUE, BLUE, BLUE]);
+    }
+
+    #[test]
+    fn crossfade_endpoints() {
+        let from = vec![Rgb::new(0, 100, 200), Rgb::new(255, 0, 50)];
+        let to = vec![Rgb::new(200, 0, 100), Rgb::new(55, 200, 250)];
+
+        assert_eq!(crossfade(&from, &to, 0.0), from);
+        assert_eq!(crossfade(&from, &to, -0.5), from);
+        assert_eq!(crossfade(&from, &to, 1.0), to);
+        assert_eq!(crossfade(&from, &to, 2.0), to);
+
+        let mid = crossfade(&from, &to, 0.5);
+        assert_eq!(mid.len(), 2);
+        let near = |a: u8, b: u8| a.abs_diff(b) <= 1;
+        assert!(near(mid[0].r, 100) && near(mid[0].g, 50) && near(mid[0].b, 150));
+        assert!(near(mid[1].r, 155) && near(mid[1].g, 100) && near(mid[1].b, 150));
+
+        // Longitudes distintas devuelven `to` sin tocar.
+        let other = vec![WHITE];
+        assert_eq!(crossfade(&from, &other, 0.5), other);
+    }
+
+    #[test]
+    fn frame_period_for_takes_fastest() {
+        let id = DeviceId("keyboard:hyperx:0".into());
+        let kb = dev(
+            id.as_str(),
+            DeviceKind::Keyboard,
+            6,
+            vec![("Left", 3), ("Right", 3)],
+        );
+        // Solo estáticos -> None.
+        assert_eq!(frame_period_for(&fx_static(RED), &[], &kb, 10.0), None);
+
+        // Estático en base + lento (DualThermo = 0.5 s) + rápido (AudioSpectrum = 1/30 s).
+        let layers = [
+            Layer {
+                target: Target::Zone {
+                    id: id.clone(),
+                    zone: "Left".into(),
+                },
+                effect: fx_kind(EffectKind::DualThermo),
+            },
+            Layer {
+                target: Target::Zone {
+                    id,
+                    zone: "Right".into(),
+                },
+                effect: fx_kind(EffectKind::AudioSpectrum),
+            },
+        ];
+        let period = frame_period_for(&fx_static(RED), &layers, &kb, 10.0).unwrap();
+        assert!((period - 1.0 / 30.0).abs() < 1e-9, "period={period}");
+    }
+
+    #[test]
+    fn render_scene_virtual_zone_preserves_zone_for_dual_thermo() {
+        let id = DeviceId("motherboard:asus:0".into());
+        let mobo = dev(
+            id.as_str(),
+            DeviceKind::Motherboard,
+            5,
+            vec![("Header 1", 2), ("Header 2", 3)],
+        );
+        let layers = [Layer {
+            target: Target::Zone {
+                id,
+                zone: "header 2".into(),
+            },
+            effect: fx_kind(EffectKind::DualThermo),
+        }];
+        let mut inputs = Inputs {
+            gpu_zone_patterns: vec!["header 2".into()],
+            ..Default::default()
+        };
+        inputs.telemetry.cpu_temp = 35.0; // verde
+        inputs.telemetry.gpu_temp = 90.0; // carmesí
+
+        let frame = render_scene(&fx_static(BLUE), &layers, &mobo, 0.0, &inputs);
+        assert_eq!(frame.len(), 5);
+        assert_eq!(&frame[..2], &[BLUE, BLUE]);
+        let expected_gpu = crate::color::thermal_color(90.0).with_brightness(100);
+        assert_eq!(&frame[2..], &[expected_gpu, expected_gpu, expected_gpu]);
+
+        // Dispositivo con 0 LEDs.
+        let empty = dev("other:empty:0", DeviceKind::Other, 0, vec![]);
+        assert!(resolve(&fx_static(RED), &layers, &empty).is_empty());
+        assert!(render_scene(&fx_static(RED), &layers, &empty, 0.0, &inputs).is_empty());
+        assert_eq!(
+            frame_period_for(&fx_static(RED), &layers, &empty, 10.0),
+            None
+        );
+    }
+}
