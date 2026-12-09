@@ -2,11 +2,11 @@
 
 use std::path::{Path, PathBuf};
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::effects::EffectConfig;
-use crate::fans::FanConfig;
+use crate::fans::{FanConfig, FanSetting, validate_curve};
 use crate::power::PowerMode;
 
 pub fn config_dir() -> PathBuf {
@@ -235,21 +235,91 @@ impl Config {
         config_dir().join("config.toml")
     }
 
+    /// Comprueba los rangos y formatos de la configuración.
+    pub fn validate(&self) -> Result<()> {
+        if !self.lighting.smbus_max_fps.is_finite()
+            || !(1.0..=60.0).contains(&self.lighting.smbus_max_fps)
+        {
+            bail!(
+                "lighting.smbus_max_fps: debe estar entre 1 y 60 (actual: {})",
+                self.lighting.smbus_max_fps
+            );
+        }
+        for (i, (_, hex)) in self.lighting.quick_colors.iter().enumerate() {
+            if !is_hex_rrggbb(hex) {
+                bail!("lighting.quick_colors[{i}]: «{hex}» no es un color #rrggbb");
+            }
+        }
+        for (name, m) in [
+            ("server", &self.modes.server),
+            ("desktop", &self.modes.desktop),
+            ("performance", &self.modes.performance),
+        ] {
+            if m.screen_off_after < -1 {
+                bail!(
+                    "modes.{name}.screen_off_after: debe ser -1 o mayor o igual que 0 (actual: {})",
+                    m.screen_off_after
+                );
+            }
+            if m.dim_after < -1 {
+                bail!(
+                    "modes.{name}.dim_after: debe ser -1 o mayor o igual que 0 (actual: {})",
+                    m.dim_after
+                );
+            }
+        }
+        for (i, ch) in self.fans.channels.iter().enumerate() {
+            if ch.min_percent > 100 {
+                bail!(
+                    "fans.channels[{i}].min_percent: {} debe estar entre 0 y 100",
+                    ch.min_percent
+                );
+            }
+        }
+        for (fan_id, &pct) in &self.fans.manual {
+            if pct > 100 {
+                bail!("fans.manual.{fan_id}: {pct} debe estar entre 0 y 100");
+            }
+        }
+        for (i, prof) in self.fans.profiles.iter().enumerate() {
+            validate_fan_setting(&format!("fans.profiles[{i}].default"), &prof.default)?;
+            for (fan_id, setting) in &prof.per_fan {
+                validate_fan_setting(&format!("fans.profiles[{i}].per_fan.{fan_id}"), setting)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn from_toml_str(s: &str) -> Result<Self> {
+        let cfg: Self = toml::from_str(s)?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    /// Lee, interpreta y valida el archivo de configuración.
+    pub fn load(path: &Path) -> Result<Self> {
+        let s = std::fs::read_to_string(path)?;
+        Self::from_toml_str(&s)
+    }
+
     /// Carga la configuración; si no existe, escribe una con los valores por defecto.
     pub fn load_or_create(path: &Path) -> Result<Self> {
-        match std::fs::read_to_string(path) {
-            Ok(s) => Ok(toml::from_str(&s)?),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+        match Self::load(path) {
+            Ok(cfg) => Ok(cfg),
+            Err(e)
+                if e.downcast_ref::<std::io::Error>()
+                    .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound) =>
+            {
                 let cfg = Config::default();
-                if let Some(dir) = path.parent() {
-                    std::fs::create_dir_all(dir)?;
-                }
-                let header = "# Configuración de LuminaRGB. Se lee al arrancar el daemon.\n\
+                let header = "# Configuración de LuminaRGB. Se recarga sola al guardar.\n\
                               # Reinicia con: systemctl --user restart luminargb\n\n";
-                crate::write_atomic(path, &format!("{header}{}", toml::to_string_pretty(&cfg)?))?;
+                crate::write_atomic_with_backup(
+                    path,
+                    &format!("{header}{}", toml::to_string_pretty(&cfg)?),
+                )?;
                 Ok(cfg)
             }
-            Err(e) => Err(e.into()),
+            Err(e) => Err(e),
         }
     }
 
@@ -259,6 +329,32 @@ impl Config {
         } else {
             self.remote.ssh_user.clone()
         }
+    }
+}
+
+fn is_hex_rrggbb(s: &str) -> bool {
+    s.len() == 7 && s.starts_with('#') && s[1..].bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn validate_fan_setting(path: &str, setting: &FanSetting) -> Result<()> {
+    match setting {
+        FanSetting::Curve { points } => {
+            validate_curve(points).map_err(|e| anyhow::anyhow!("{path}: {e}"))
+        }
+        FanSetting::Fixed { percent } => {
+            if *percent > 100 {
+                bail!("{path}: el porcentaje ({percent}) debe estar entre 0 y 100");
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Intenta interpretar y validar un TOML; si falla, conserva `prev` y devuelve el error.
+pub fn reload(prev: &Config, text: &str) -> (Config, Option<String>) {
+    match Config::from_toml_str(text) {
+        Ok(cfg) => (cfg, None),
+        Err(e) => (prev.clone(), Some(format!("{e:#}"))),
     }
 }
 
@@ -401,6 +497,91 @@ mod tests {
         let s = SavedState::load(&dir);
         assert_eq!(s.profile_name, "Stealth Night");
         assert_eq!(s.effect.kind, crate::effects::EffectKind::Off);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn default_config_is_valid() {
+        Config::default().validate().unwrap();
+    }
+
+    #[test]
+    fn validate_rejects_bad_fps() {
+        for bad in [0.0, 0.5, 60.1, -5.0, f64::NAN, f64::INFINITY] {
+            let mut cfg = Config::default();
+            cfg.lighting.smbus_max_fps = bad;
+            let err = cfg.validate().unwrap_err().to_string();
+            assert!(err.contains("lighting.smbus_max_fps"), "error: {err}");
+        }
+        for ok in [1.0, 10.0, 60.0] {
+            let mut cfg = Config::default();
+            cfg.lighting.smbus_max_fps = ok;
+            cfg.validate().unwrap();
+        }
+    }
+
+    #[test]
+    fn validate_rejects_bad_color() {
+        let mut cfg = Config::default();
+        cfg.lighting.quick_colors[2].1 = "#12".into();
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("lighting.quick_colors[2]"), "error: {err}");
+        assert!(err.contains("#12"), "error: {err}");
+
+        let mut cfg_no_hash = Config::default();
+        cfg_no_hash.lighting.quick_colors[0].1 = "00f0ff".into();
+        assert!(cfg_no_hash.validate().is_err());
+
+        let mut cfg_bad_hex = Config::default();
+        cfg_bad_hex.lighting.quick_colors[1].1 = "#zzzzzz".into();
+        assert!(cfg_bad_hex.validate().is_err());
+    }
+
+    #[test]
+    fn validate_rejects_bad_fan_curve() {
+        let mut cfg = Config::default();
+        cfg.fans.profiles.push(crate::fans::FanProfile {
+            name: "Mala".into(),
+            description: String::new(),
+            default: FanSetting::Curve {
+                points: vec![(30, 30), (40, 40), (50, 50), (60, 60), (70, 70)],
+            },
+            per_fan: Default::default(),
+        });
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("fans.profiles[0].default"), "error: {err}");
+    }
+
+    #[test]
+    fn invalid_config_keeps_previous() {
+        let mut prev = Config::default();
+        prev.lighting.smbus_max_fps = 15.0;
+
+        let (kept, err) = reload(&prev, "[lighting]\nsmbus_max_fps = 120.0\n");
+        assert_eq!(kept, prev);
+        assert!(err.unwrap().contains("lighting.smbus_max_fps"));
+
+        let (kept_syntax, err_syntax) = reload(&prev, "esto no es = [toml válido");
+        assert_eq!(kept_syntax, prev);
+        assert!(err_syntax.is_some());
+
+        let (updated, err_ok) = reload(&prev, "[lighting]\nsmbus_max_fps = 25.0\n");
+        assert!(err_ok.is_none());
+        assert_eq!(updated.lighting.smbus_max_fps, 25.0);
+    }
+
+    #[test]
+    fn load_or_create_writes_hot_reload_header() {
+        let dir = std::env::temp_dir().join(format!("lumina-cfg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("config.toml");
+
+        let cfg = Config::load_or_create(&path).unwrap();
+        assert_eq!(cfg, Config::default());
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("Se recarga sola al guardar"));
+        assert!(!text.contains("Se lee al arrancar"));
+
         std::fs::remove_dir_all(&dir).ok();
     }
 }

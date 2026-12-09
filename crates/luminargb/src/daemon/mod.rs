@@ -27,6 +27,9 @@ use tokio::sync::{Notify, mpsc, watch};
 
 pub struct Shared {
     pub cfg: Config,
+    /// Último error al recargar `config.toml` en caliente (expuesto por IPC en 1.6).
+    #[allow(dead_code)]
+    pub config_error: Option<String>,
     pub profiles: ProfileStore,
     pub effect: EffectConfig,
     pub profile_name: String,
@@ -319,6 +322,57 @@ async fn saver(ctx: Arc<Ctx>) {
     }
 }
 
+/// Vigila `config.toml` cada 2 s y recarga la configuración en caliente si cambia.
+async fn config_watcher(ctx: Arc<Ctx>) {
+    let path = Config::path();
+    let mut last_mtime = tokio::fs::metadata(&path)
+        .await
+        .and_then(|m| m.modified())
+        .ok();
+    loop {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let Ok(meta) = tokio::fs::metadata(&path).await else {
+            continue;
+        };
+        let Ok(mtime) = meta.modified() else {
+            continue;
+        };
+        if last_mtime == Some(mtime) {
+            continue;
+        }
+        last_mtime = Some(mtime);
+        let text = match tokio::fs::read_to_string(&path).await {
+            Ok(s) => s,
+            Err(e) => {
+                let msg = format!("no se pudo leer {}: {e}", path.display());
+                tracing::warn!("[config] {msg}");
+                ctx.lock().config_error = Some(msg);
+                ctx.bump();
+                continue;
+            }
+        };
+        let prev = ctx.lock().cfg.clone();
+        let (next, err) = lumina_core::config::reload(&prev, &text);
+        match err {
+            None => {
+                {
+                    let mut s = ctx.lock();
+                    s.cfg = next;
+                    s.config_error = None;
+                }
+                tracing::info!("[config] configuración recargada");
+                ctx.effect_changed.notify_one();
+                ctx.bump();
+            }
+            Some(msg) => {
+                tracing::warn!("[config] {msg}");
+                ctx.lock().config_error = Some(msg);
+                ctx.bump();
+            }
+        }
+    }
+}
+
 type TaskFuture = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
 
 /// Mantiene viva una tarea: si termina o entra en pánico, la relanza a los 3 s.
@@ -378,6 +432,7 @@ pub async fn run() -> Result<()> {
     let ctx = Arc::new(Ctx {
         state: Mutex::new(Shared {
             cfg,
+            config_error: None,
             profiles,
             effect: saved.effect.normalized(),
             profile_name: saved.profile_name,
@@ -424,6 +479,7 @@ pub async fn run() -> Result<()> {
     tokio::spawn(audio::manage(ctx.clone()));
     tokio::spawn(beamng::manage(ctx.clone()));
     supervise("servicios", ctx.clone(), |c| Box::pin(services::run(c)));
+    supervise("config", ctx.clone(), |c| Box::pin(config_watcher(c)));
     tokio::spawn(power::watch_tuned(ctx.clone()));
     tokio::spawn(ipc::serve(ctx.clone(), listener));
     tokio::spawn(tray::run(ctx.clone(), tray_tx));
