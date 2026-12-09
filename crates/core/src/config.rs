@@ -1,10 +1,13 @@
 //! Configuración de usuario (`~/.config/luminargb/config.toml`) y estado persistente.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 
+use crate::calibration::Calibration;
+use crate::color::is_hex_rrggbb;
 use crate::effects::EffectConfig;
 use crate::fans::{FanConfig, FanSetting, validate_curve};
 use crate::power::PowerMode;
@@ -228,6 +231,8 @@ pub struct Config {
     pub services: Services,
     pub remote: Remote,
     pub fans: FanConfig,
+    #[serde(default)]
+    pub calibration: BTreeMap<String, Calibration>,
 }
 
 impl Config {
@@ -287,6 +292,9 @@ impl Config {
                 validate_fan_setting(&format!("fans.profiles[{i}].per_fan.{fan_id}"), setting)?;
             }
         }
+        for (id, cal) in &self.calibration {
+            cal.validate(&format!("calibration.\"{id}\""))?;
+        }
         Ok(())
     }
 
@@ -330,10 +338,6 @@ impl Config {
             self.remote.ssh_user.clone()
         }
     }
-}
-
-fn is_hex_rrggbb(s: &str) -> bool {
-    s.len() == 7 && s.starts_with('#') && s[1..].bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 fn validate_fan_setting(path: &str, setting: &FanSetting) -> Result<()> {
@@ -604,5 +608,49 @@ sensitivity = 50
         assert_eq!(state.profile_name, "Magma Core");
         assert!(state.layers.is_empty());
         assert_eq!(state.effect.kind, crate::effects::EffectKind::LavaFlow);
+    }
+
+    #[test]
+    fn config_rejects_bad_gamma() {
+        let mut cfg = Config::default();
+        cfg.calibration.insert(
+            "dram:corsair-vengeance-rgb-pro-ddr4:i2c-0x58".into(),
+            Calibration {
+                gamma: 3.5,
+                ..Default::default()
+            },
+        );
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("calibration.\"dram:corsair-vengeance-rgb-pro-ddr4:i2c-0x58\".gamma"),
+            "error: {err}"
+        );
+
+        for bad in [0.4, 3.1, f64::NAN, f64::INFINITY] {
+            let mut c = Config::default();
+            c.calibration.insert(
+                "dev".into(),
+                Calibration {
+                    gamma: bad,
+                    ..Default::default()
+                },
+            );
+            assert!(c.validate().is_err());
+        }
+    }
+
+    #[test]
+    fn config_without_calibration_parses() {
+        let toml_no_cal = r##"
+[lighting]
+smbus_max_fps = 12.0
+
+[remote]
+ssh_user = "hychian"
+"##;
+        let cfg = Config::from_toml_str(toml_no_cal).unwrap();
+        assert!(cfg.calibration.is_empty());
+        assert_eq!(cfg.lighting.smbus_max_fps, 12.0);
+        assert_eq!(cfg.remote.ssh_user, "hychian");
     }
 }
