@@ -2,7 +2,8 @@
 //!
 //! - Apagado/estático: se envía una vez y el bucle duerme hasta que cambie el efecto.
 //! - Efectos lentos (temperatura, carga, ciclo solar): ~2 fotogramas por segundo.
-//! - Animados: ritmo según la velocidad del efecto; los dispositivos SMBus se limitan a
+//! - Animados: ritmo según la velocidad del efecto; audio y coche a 30 fps.
+//! - Cada dispositivo va a su ritmo (`effects::frame_period`): los SMBus se limitan a
 //!   `smbus_max_fps`.
 
 use std::sync::Arc;
@@ -12,7 +13,8 @@ use anyhow::{Result, anyhow};
 use lumina_core::Rgb;
 use lumina_core::device::{assign_ids, layout_signature};
 use lumina_core::effects::{
-    DeviceKind, DeviceLayout, EffectConfig, EffectKind, Inputs, ZoneLayout, render_device,
+    DeviceKind, DeviceLayout, EffectConfig, EffectKind, Inputs, ZoneLayout, frame_period,
+    render_device,
 };
 use openrgb2::{Color, Controller, DeviceType, OpenRgbClient};
 
@@ -21,8 +23,6 @@ use super::{Ctx, proc};
 
 const OPENRGB_ADDR: (std::net::Ipv4Addr, u16) = (std::net::Ipv4Addr::LOCALHOST, 6742);
 const STATIC_KEEPALIVE: Duration = Duration::from_secs(30);
-const SLOW_PERIOD: Duration = Duration::from_millis(500);
-const AUDIO_PERIOD: Duration = Duration::from_millis(33);
 const DEVICE_RECHECK: Duration = Duration::from_secs(10);
 /// Tiempo máximo que se espera a OpenRGB tras pedirle un rescan (los USB van después de la RAM).
 const USB_RESCAN_WAIT: Duration = Duration::from_secs(40);
@@ -320,35 +320,21 @@ async fn drive(ctx: &Arc<Ctx>, client: &OpenRgbClient, controllers: Vec<Controll
                 car: ctx.car(),
             };
 
-            let (period, smbus_period) = if cfg.kind.is_static() {
-                (STATIC_KEEPALIVE, Duration::ZERO)
-            } else if cfg.kind.needs_audio() || cfg.kind.needs_car() {
-                (
-                    AUDIO_PERIOD,
-                    Duration::from_secs_f64(1.0 / smbus_fps.max(1.0)),
-                )
-            } else if matches!(
-                cfg.kind,
-                EffectKind::ThermalReactive
-                    | EffectKind::LoadReactive
-                    | EffectKind::CoreMap
-                    | EffectKind::DualThermo
-                    | EffectKind::SolarCycle
-            ) {
-                (SLOW_PERIOD, Duration::ZERO)
-            } else {
-                (
-                    Duration::from_secs_f64(cfg.frame_interval()),
-                    Duration::from_secs_f64(1.0 / smbus_fps.max(1.0)),
-                )
-            };
-
             let frame_start = Instant::now();
             let t = started.elapsed().as_secs_f64();
+            // Cada dispositivo a su ritmo (la RAM por SMBus, más despacio). El bucle se
+            // despierta al ritmo del más rápido.
+            let mut period = STATIC_KEEPALIVE;
             for d in &mut devices {
+                let dev_period = frame_period(&cfg, d.layout.kind, smbus_fps)
+                    .map(Duration::from_secs_f64)
+                    .unwrap_or(STATIC_KEEPALIVE);
+                period = period.min(dev_period);
+                // Margen del 10 %: el envío anterior acabó un poco después de empezar su
+                // fotograma, y sin margen se saltaría uno de cada dos.
                 let due = d.last_frame.is_empty()
-                    || !d.layout.kind.is_smbus()
-                    || d.last_sent.is_none_or(|t| t.elapsed() >= smbus_period);
+                    || d.last_sent
+                        .is_none_or(|s| s.elapsed() >= dev_period.mul_f64(0.9));
                 if !due {
                     continue;
                 }

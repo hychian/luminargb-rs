@@ -168,6 +168,32 @@ impl Default for EffectConfig {
     }
 }
 
+/// Fotogramas por segundo de los efectos de audio y de coche.
+pub const REACTIVE_FPS: f64 = 30.0;
+/// Periodo de los efectos que siguen sensores (temperatura, carga, hora).
+pub const SLOW_PERIOD_SECS: f64 = 0.5;
+
+/// Segundos entre fotogramas de un efecto en un tipo de dispositivo. `None`: el efecto es
+/// estático (se envía al cambiar y, de vez en cuando, como recordatorio).
+/// Los dispositivos SMBus (RAM, placa por I²C) no pasan de `smbus_max_fps`.
+pub fn frame_period(cfg: &EffectConfig, dev: DeviceKind, smbus_max_fps: f64) -> Option<f64> {
+    let kind = cfg.kind;
+    let base = if kind.is_static() {
+        return None;
+    } else if kind.needs_audio() || kind.needs_car() {
+        1.0 / REACTIVE_FPS
+    } else if kind.needs_telemetry() || kind == EffectKind::SolarCycle {
+        SLOW_PERIOD_SECS
+    } else {
+        cfg.frame_interval()
+    };
+    Some(if dev.is_smbus() {
+        base.max(1.0 / smbus_max_fps.clamp(1.0, 60.0))
+    } else {
+        base
+    })
+}
+
 impl EffectConfig {
     pub fn normalized(mut self) -> Self {
         self.speed = self.speed.clamp(1, 100);
@@ -642,6 +668,49 @@ fn solar_cycle(cfg: &EffectConfig, n: usize, minutes: f64) -> Vec<Rgb> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frame_period_rules() {
+        let c = |kind| EffectConfig {
+            kind,
+            speed: 50,
+            ..Default::default()
+        };
+        assert_eq!(
+            frame_period(&c(EffectKind::Static), DeviceKind::Keyboard, 10.0),
+            None
+        );
+        assert_eq!(
+            frame_period(&c(EffectKind::Off), DeviceKind::Dram, 10.0),
+            None
+        );
+        // Audio: 30 fps en USB, limitado a 10 en la RAM.
+        let audio = frame_period(&c(EffectKind::AudioSpectrum), DeviceKind::Keyboard, 10.0);
+        assert!((audio.unwrap() - 1.0 / 30.0).abs() < 1e-9);
+        assert_eq!(
+            frame_period(&c(EffectKind::AudioSpectrum), DeviceKind::Dram, 10.0),
+            Some(0.1)
+        );
+        // Con el límite SMBus a 30 la RAM sigue al audio.
+        let ram30 = frame_period(&c(EffectKind::AudioSpectrum), DeviceKind::Dram, 30.0);
+        assert!((ram30.unwrap() - 1.0 / 30.0).abs() < 1e-9);
+        // Sensores: medio segundo, sin tocar por el límite SMBus.
+        assert_eq!(
+            frame_period(&c(EffectKind::DualThermo), DeviceKind::Dram, 10.0),
+            Some(0.5)
+        );
+        assert_eq!(
+            frame_period(&c(EffectKind::SolarCycle), DeviceKind::Mouse, 10.0),
+            Some(0.5)
+        );
+        // Animados: su intervalo propio; límites absurdos se acotan a 1–60 fps.
+        let rainbow = c(EffectKind::HyperRainbow);
+        assert_eq!(
+            frame_period(&rainbow, DeviceKind::Mousemat, 10.0),
+            Some(rainbow.frame_interval())
+        );
+        assert_eq!(frame_period(&rainbow, DeviceKind::Dram, 0.0), Some(1.0));
+    }
 
     fn dev(index: usize, leds: usize) -> DeviceLayout {
         DeviceLayout {
