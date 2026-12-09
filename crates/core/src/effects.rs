@@ -868,20 +868,8 @@ fn blink(t: f64, hz: f64) -> bool {
     (t * hz).rem_euclid(1.0) < 0.5
 }
 
-fn beamng_tach(cfg: &EffectConfig, dev: &DeviceLayout, t: f64, car: &CarState) -> Vec<Rgb> {
+fn tach_base(dev: &DeviceLayout, car: &CarState) -> Vec<Rgb> {
     let n = dev.leds;
-    let b = cfg.brightness as i32;
-    if !car.live {
-        return vec![cfg.primary.scale(0.15).with_brightness(b); n];
-    }
-    if car.shift {
-        let c = if blink(t, 5.0) {
-            cfg.secondary
-        } else {
-            Rgb::BLACK
-        };
-        return vec![c.with_brightness(b); n];
-    }
     let frac = car.rpm_frac as f64;
     match dev.kind {
         DeviceKind::Dram | DeviceKind::Mousemat | DeviceKind::LedStrip => {
@@ -889,20 +877,74 @@ fn beamng_tach(cfg: &EffectConfig, dev: &DeviceLayout, t: f64, car: &CarState) -
             (0..n)
                 .map(|i| {
                     let c = tach_color((i as f64 + 0.5) / n.max(1) as f64);
-                    if i < lit { c } else { c.scale(0.05) }.with_brightness(b)
+                    if i < lit { c } else { c.scale(0.05) }
                 })
                 .collect()
         }
         DeviceKind::Motherboard => {
-            let c = if (car.abs || car.tc) && blink(t, 7.5) {
-                Rgb::new(255, 128, 0)
-            } else {
-                Rgb::new(255, 0, 0).scale(0.1 + 0.9 * car.brake as f64)
-            };
-            vec![c.with_brightness(b); n]
+            vec![Rgb::new(255, 0, 0).scale(0.1 + 0.9 * car.brake as f64); n]
         }
-        _ => vec![tach_color(frac).with_brightness(b); n],
+        _ => vec![tach_color(frac); n],
     }
+}
+
+fn paint_signals(frame: &mut [Rgb], dev: &DeviceLayout, car: &CarState) {
+    let amber = Rgb::new(255, 160, 0);
+    if dev.kind_count > 1 {
+        let is_left = car.signal_left && dev.kind_index == 0;
+        let is_right = car.signal_right && dev.kind_index + 1 == dev.kind_count;
+        if is_left || is_right {
+            frame.fill(amber);
+        }
+    } else if !frame.is_empty() {
+        let third = (frame.len() / 3).max(1);
+        if car.signal_left {
+            frame[..third].fill(amber);
+        }
+        if car.signal_right {
+            let start = frame.len() - third;
+            frame[start..].fill(amber);
+        }
+    }
+}
+
+fn beamng_tach(cfg: &EffectConfig, dev: &DeviceLayout, t: f64, car: &CarState) -> Vec<Rgb> {
+    let n = dev.leds;
+    let b = cfg.brightness as i32;
+    if !car.live {
+        return vec![cfg.primary.scale(0.15).with_brightness(b); n];
+    }
+
+    let mut frame = tach_base(dev, car);
+
+    if car.handbrake {
+        let red = Rgb::new(255, 0, 0);
+        for c in &mut frame {
+            *c = c.lerp(red, 0.4);
+        }
+    }
+
+    if (car.signal_left || car.signal_right) && blink(t, 1.5) {
+        paint_signals(&mut frame, dev, car);
+    }
+
+    if (car.abs || car.tc) && blink(t, 7.5) {
+        frame.fill(Rgb::new(0, 160, 255));
+    }
+
+    if car.shift && dev.kind == DeviceKind::Keyboard {
+        let c = if blink(t, 5.0) {
+            cfg.secondary
+        } else {
+            Rgb::BLACK
+        };
+        frame.fill(c);
+    }
+
+    for c in &mut frame {
+        *c = c.with_brightness(b);
+    }
+    frame
 }
 
 /// Paleta de carga: reposo azul oscuro → cian → amarillo → rojo.
@@ -1154,16 +1196,141 @@ mod tests {
     }
 
     #[test]
-    fn beamng_abs_blinks_orange() {
-        let car = CarState {
+    fn beamng_abs_and_tc_blink_blue() {
+        let abs_car = CarState {
             abs: true,
             brake: 1.0,
             ..live(0.3)
         };
-        let on = beamng(DeviceKind::Motherboard, 2, car, 0.0);
-        assert_eq!(on[0], Rgb::new(255, 128, 0));
-        let off = beamng(DeviceKind::Motherboard, 2, car, 0.1);
+        let on = beamng(DeviceKind::Motherboard, 2, abs_car, 0.0);
+        assert_eq!(on[0], Rgb::new(0, 160, 255));
+        let off = beamng(DeviceKind::Motherboard, 2, abs_car, 0.1);
         assert!(off[0].r > 200 && off[0].g < 30);
+
+        let tc_car = CarState {
+            tc: true,
+            ..live(0.3)
+        };
+        assert_eq!(
+            beamng(DeviceKind::Keyboard, 3, tc_car, 0.0),
+            vec![Rgb::new(0, 160, 255); 3]
+        );
+    }
+
+    #[test]
+    fn signals_light_their_side() {
+        let amber = Rgb::new(255, 160, 0);
+        let left = CarState {
+            signal_left: true,
+            ..live(0.2)
+        };
+        let f_left = beamng(DeviceKind::Keyboard, 9, left, 0.0);
+        assert!(f_left[..3].iter().all(|&c| c == amber), "{f_left:?}");
+        assert!(f_left[3..].iter().all(|&c| c != amber), "{f_left:?}");
+        // Mitad apagada del parpadeo a 1,5 Hz.
+        let f_off = beamng(DeviceKind::Keyboard, 9, left, 0.4);
+        assert!(f_off.iter().all(|&c| c != amber), "{f_off:?}");
+
+        let right = CarState {
+            signal_right: true,
+            ..live(0.2)
+        };
+        let f_right = beamng(DeviceKind::Mousemat, 9, right, 0.0);
+        assert!(f_right[..6].iter().all(|&c| c != amber), "{f_right:?}");
+        assert!(f_right[6..].iter().all(|&c| c == amber), "{f_right:?}");
+
+        // En un grupo (RAM de 4 módulos), solo el primer/último módulo.
+        let cfg = EffectConfig {
+            kind: EffectKind::BeamngTach,
+            ..Default::default()
+        };
+        let inputs = Inputs {
+            car: left,
+            ..Default::default()
+        };
+        for idx in 0..4 {
+            let d = DeviceLayout {
+                kind: DeviceKind::Dram,
+                kind_index: idx,
+                kind_count: 4,
+                ..dev(idx, 5)
+            };
+            let out = render_device(&cfg, &d, 0.0, &inputs);
+            assert_eq!(out.iter().all(|&c| c == amber), idx == 0);
+        }
+    }
+
+    #[test]
+    fn hazard_lights_both() {
+        let amber = Rgb::new(255, 160, 0);
+        let hazard = CarState {
+            signal_left: true,
+            signal_right: true,
+            ..live(0.2)
+        };
+        let f = beamng(DeviceKind::Keyboard, 9, hazard, 0.0);
+        assert!(f[..3].iter().all(|&c| c == amber), "{f:?}");
+        assert!(f[3..6].iter().all(|&c| c != amber), "{f:?}");
+        assert!(f[6..].iter().all(|&c| c == amber), "{f:?}");
+
+        let cfg = EffectConfig {
+            kind: EffectKind::BeamngTach,
+            ..Default::default()
+        };
+        let inputs = Inputs {
+            car: hazard,
+            ..Default::default()
+        };
+        for idx in 0..4 {
+            let d = DeviceLayout {
+                kind: DeviceKind::Dram,
+                kind_index: idx,
+                kind_count: 4,
+                ..dev(idx, 5)
+            };
+            let out = render_device(&cfg, &d, 0.0, &inputs);
+            assert_eq!(out.iter().all(|&c| c == amber), idx == 0 || idx == 3);
+        }
+    }
+
+    #[test]
+    fn handbrake_tints_red() {
+        let base = beamng(DeviceKind::Keyboard, 4, live(0.0), 0.0);
+        let hb = CarState {
+            handbrake: true,
+            ..live(0.0)
+        };
+        let tinted = beamng(DeviceKind::Keyboard, 4, hb, 0.0);
+        for (b, t) in base.iter().zip(&tinted) {
+            assert_eq!(*t, b.lerp(Rgb::new(255, 0, 0), 0.4));
+            assert!(t.r > b.r + 80);
+        }
+    }
+
+    #[test]
+    fn shift_light_on_keyboard_only() {
+        let car = CarState {
+            shift: true,
+            ..live(0.1)
+        };
+        assert!(
+            beamng(DeviceKind::Keyboard, 4, car, 0.0)
+                .iter()
+                .all(|&c| c == Rgb::WHITE)
+        );
+        for kind in [
+            DeviceKind::Dram,
+            DeviceKind::Mousemat,
+            DeviceKind::LedStrip,
+            DeviceKind::Motherboard,
+            DeviceKind::Other,
+        ] {
+            let out = beamng(kind, 6, car, 0.0);
+            assert!(
+                out.iter().all(|&c| c != Rgb::WHITE),
+                "{kind:?} no debe hacer destello de cambio"
+            );
+        }
     }
 
     #[test]

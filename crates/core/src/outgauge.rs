@@ -3,8 +3,11 @@
 use std::time::{Duration, Instant};
 
 pub const DL_SHIFT: u32 = 1 << 0;
+pub const DL_FULLBEAM: u32 = 1 << 1;
 pub const DL_HANDBRAKE: u32 = 1 << 2;
 pub const DL_TC: u32 = 1 << 4;
+pub const DL_SIGNAL_L: u32 = 1 << 5;
+pub const DL_SIGNAL_R: u32 = 1 << 6;
 pub const DL_ABS: u32 = 1 << 10;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -16,6 +19,9 @@ pub struct Packet {
     pub shift: bool,
     pub abs: bool,
     pub tc: bool,
+    pub signal_left: bool,
+    pub signal_right: bool,
+    pub handbrake: bool,
 }
 
 /// Tamaño mínimo del paquete (sin el campo opcional `id`).
@@ -50,6 +56,9 @@ pub fn parse(buf: &[u8]) -> Option<Packet> {
         shift: show & DL_SHIFT != 0,
         abs: show & DL_ABS != 0,
         tc: show & DL_TC != 0,
+        signal_left: show & DL_SIGNAL_L != 0,
+        signal_right: show & DL_SIGNAL_R != 0,
+        handbrake: show & DL_HANDBRAKE != 0,
     })
 }
 
@@ -57,10 +66,15 @@ pub fn parse(buf: &[u8]) -> Option<Packet> {
 pub struct CarState {
     pub live: bool,
     pub rpm_frac: f32,
+    /// Marcha según OutGauge: 0 = R, 1 = N, 2 = 1.ª…
+    pub gear: u8,
     pub shift: bool,
     pub brake: f32,
     pub abs: bool,
     pub tc: bool,
+    pub signal_left: bool,
+    pub signal_right: bool,
+    pub handbrake: bool,
 }
 
 /// Último paquete recibido y RPM máxima aprendida del coche actual.
@@ -99,10 +113,14 @@ impl CarTracker {
             Some((p, at)) if now.saturating_duration_since(at) < LIVE_TIMEOUT => CarState {
                 live: true,
                 rpm_frac: (p.rpm / self.max_rpm).clamp(0.0, 1.0),
+                gear: p.gear,
                 shift: p.shift,
                 brake: p.brake,
                 abs: p.abs,
                 tc: p.tc,
+                signal_left: p.signal_left,
+                signal_right: p.signal_right,
+                handbrake: p.handbrake,
             },
             _ => CarState::default(),
         }
@@ -138,6 +156,37 @@ mod tests {
         assert_eq!(p.gear, 3);
         assert_eq!(p.throttle, 0.8);
         assert!(p.abs && !p.tc && !p.shift);
+        assert!(!p.signal_left && !p.signal_right && !p.handbrake);
+    }
+
+    #[test]
+    fn parse_reads_signals_and_handbrake() {
+        let p = parse(&packet(3000.0, 0.0, DL_SIGNAL_L | DL_HANDBRAKE)).unwrap();
+        assert!(p.signal_left && !p.signal_right && p.handbrake);
+        let p2 = parse(&packet(3000.0, 0.0, DL_SIGNAL_R)).unwrap();
+        assert!(!p2.signal_left && p2.signal_right && !p2.handbrake);
+        let both = parse(&packet(3000.0, 0.0, DL_SIGNAL_L | DL_SIGNAL_R)).unwrap();
+        assert!(both.signal_left && both.signal_right);
+
+        let t0 = Instant::now();
+        let mut t = CarTracker::new();
+        t.feed(&p, t0);
+        let s = t.state(t0);
+        assert!(s.signal_left && !s.signal_right && s.handbrake);
+    }
+
+    #[test]
+    fn gear_parsed() {
+        let t0 = Instant::now();
+        let mut t = CarTracker::new();
+        for gear in [0u8, 1, 2, 5] {
+            let mut raw = packet(2500.0, 0.0, 0);
+            raw[10] = gear;
+            let p = parse(&raw).unwrap();
+            assert_eq!(p.gear, gear);
+            t.feed(&p, t0);
+            assert_eq!(t.state(t0).gear, gear);
+        }
     }
 
     #[test]
