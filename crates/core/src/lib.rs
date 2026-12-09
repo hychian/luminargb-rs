@@ -11,6 +11,7 @@ pub mod device;
 pub mod effects;
 pub mod events;
 pub mod fans;
+pub mod history;
 pub mod ipc;
 pub mod outgauge;
 pub mod power;

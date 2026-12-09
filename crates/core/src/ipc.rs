@@ -133,6 +133,8 @@ pub enum Request {
         update: EventUpdate,
     },
     /// Eventos en curso.
+    /// Historial largo de la telemetría (medias por minuto y por hora).
+    History,
     /// La configuración de los efectos de evento (interruptor, prioridad, destino, efecto).
     ListEventConfigs,
     /// Sustituye la configuración de los eventos y la guarda en `config.toml`.
@@ -376,6 +378,11 @@ pub enum Response {
         rules: Vec<Rule>,
         active: Option<usize>,
         inputs: Option<RuleInputs>,
+    },
+    /// Respuesta a [`Request::History`]: 24 h por minuto y 7 días por hora.
+    History {
+        minutes: Vec<crate::history::Point>,
+        hours: Vec<crate::history::Point>,
     },
     /// Respuesta a [`Request::ListEventConfigs`].
     EventConfigs {

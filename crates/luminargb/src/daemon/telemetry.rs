@@ -2,7 +2,7 @@
 //! cuando un efecto lo necesita o hay una ventana suscrita.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use lumina_core::sensors::Sampler;
 
@@ -12,6 +12,7 @@ pub async fn run(ctx: Arc<Ctx>) {
     let mut sampler = Sampler::new();
     sampler.sample();
     let mut ticks: u64 = 0;
+    let mut last_history_save = Instant::now();
     loop {
         let (fast, subscribed) = {
             let s = ctx.lock();
@@ -37,6 +38,7 @@ pub async fn run(ctx: Arc<Ctx>) {
 
         let t = sampler.sample();
         let cpu_temp = t.cpu_temp;
+        record_history(&ctx, &t, &mut last_history_save);
         ctx.lock().telemetry = t;
         super::fans::safety_check(&ctx, cpu_temp).await;
         super::fans::conflict_check(&ctx);
@@ -45,5 +47,27 @@ pub async fn run(ctx: Arc<Ctx>) {
         if !fast || (!subscribed && ticks.is_multiple_of(20)) {
             ctx.bump();
         }
+    }
+}
+
+/// Guardado del historial: cada 10 min (se pierde como mucho ese rato si el daemon muere).
+const HISTORY_SAVE_EVERY: Duration = Duration::from_secs(600);
+
+fn record_history(ctx: &Arc<Ctx>, t: &lumina_core::effects::Telemetry, last_save: &mut Instant) {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let mut h = ctx.history.lock().unwrap_or_else(|e| e.into_inner());
+    h.add(now, t);
+    if last_save.elapsed() >= HISTORY_SAVE_EVERY {
+        *last_save = Instant::now();
+        let copy = h.clone();
+        drop(h);
+        tokio::task::spawn_blocking(move || {
+            if let Err(e) = copy.save() {
+                tracing::warn!("[historial] no se pudo guardar: {e:#}");
+            }
+        });
     }
 }

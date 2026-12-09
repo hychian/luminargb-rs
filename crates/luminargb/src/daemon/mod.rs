@@ -88,6 +88,8 @@ pub struct Ctx {
     started: Instant,
     /// Peticiones de mostrar Control Center, para los suscritos.
     pub ui: tokio::sync::broadcast::Sender<GuiMode>,
+    /// Historial largo de la telemetría (P2.3.2).
+    pub history: Mutex<lumina_core::history::History>,
     /// Último fotograma de cada dispositivo (vista previa, `Topic::Frames`).
     pub frames: tokio::sync::watch::Sender<Arc<Vec<DeviceFrame>>>,
     /// Suscritos a `Topic::Frames`: sin ninguno, el motor no prepara la vista previa.
@@ -424,6 +426,14 @@ pub async fn handle(ctx: &Arc<Ctx>, req: Request) -> Response {
                 inputs: s.rule_inputs.clone(),
             }
         }
+        Request::History => {
+            let (minutes, hours) = ctx
+                .history
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .snapshot();
+            Response::History { minutes, hours }
+        }
         Request::ListEventConfigs => Response::EventConfigs {
             events: ctx.lock().cfg.events.clone(),
         },
@@ -688,6 +698,7 @@ pub async fn run() -> Result<()> {
         started: Instant::now(),
         ui: tokio::sync::broadcast::channel(4).0,
         frames: tokio::sync::watch::channel(Arc::new(Vec::new())).0,
+        history: Mutex::new(lumina_core::history::History::load()),
         frame_subscribers: std::sync::atomic::AtomicUsize::new(0),
     });
 
@@ -737,6 +748,9 @@ pub async fn run() -> Result<()> {
         _ = term.recv() => {},
     }
     ctx.saved_state().save(&dir).ok();
+    if let Err(e) = ctx.history.lock().unwrap_or_else(|e| e.into_inner()).save() {
+        tracing::warn!("[historial] no se pudo guardar: {e:#}");
+    }
     fans::on_shutdown(&ctx);
     ipc::cleanup();
     tracing::info!("[daemon] detenido");
