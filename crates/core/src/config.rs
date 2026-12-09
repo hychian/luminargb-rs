@@ -233,6 +233,12 @@ pub struct Config {
     pub fans: FanConfig,
     #[serde(default)]
     pub calibration: BTreeMap<String, Calibration>,
+    /// Efectos de evento (build, IA, Android, pomodoro, avisos).
+    #[serde(default = "crate::events::default_events")]
+    pub events: Vec<crate::events::EventConfig>,
+    /// Reglas que cambian la escena entera.
+    #[serde(default)]
+    pub rules: Vec<crate::rules::Rule>,
 }
 
 impl Config {

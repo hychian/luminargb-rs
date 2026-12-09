@@ -12,6 +12,7 @@ use std::collections::BTreeMap;
 use crate::audio_source::{AudioApp, AudioSource};
 use crate::device::DeviceId;
 use crate::effects::{AudioLevels, DeviceLayout, EffectConfig, Telemetry};
+use crate::events::{ActiveEvent, EventUpdate};
 use crate::fans::FansSnapshot;
 use crate::power::{PowerMode, PowerStatus};
 use crate::profiles::{Profile, ProfileInfo};
@@ -61,6 +62,9 @@ pub struct Snapshot {
     /// De dónde se captura el audio.
     #[serde(default)]
     pub audio_source: AudioSource,
+    /// Eventos en curso.
+    #[serde(default)]
+    pub events: Vec<ActiveEvent>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -127,6 +131,18 @@ pub enum Request {
     },
     /// Aplicaciones que están reproduciendo audio ahora.
     ListAudioApps,
+    /// Noticia de un evento (una build, el uso de IA…).
+    Event {
+        update: EventUpdate,
+    },
+    /// Eventos en curso.
+    ListEvents,
+    /// Temporizador (pomodoro): `secs = 0` lo cancela.
+    Timer {
+        secs: u32,
+        #[serde(default)]
+        label: String,
+    },
     /// Sustituye las capas de la escena actual (la capa base es el efecto actual).
     SetLayers {
         layers: Vec<Layer>,
@@ -296,6 +312,10 @@ pub enum Response {
     /// Niveles de audio, para los suscritos con `SubscribeAudio`.
     Audio {
         levels: Box<AudioLevels>,
+    },
+    /// Respuesta a [`Request::ListEvents`].
+    Events {
+        events: Vec<ActiveEvent>,
     },
     /// Respuesta a [`Request::ListAudioApps`].
     AudioApps {

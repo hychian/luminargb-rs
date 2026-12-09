@@ -277,10 +277,11 @@ async fn drive(ctx: &Arc<Ctx>, client: &OpenRgbClient, controllers: Vec<Controll
     let mut last_scene: Option<(EffectConfig, Vec<Layer>)> = None;
     let mut fade_start: Option<Instant> = None;
     let mut flash_was_active = false;
+    let mut last_events: Vec<Layer> = Vec::new();
 
     async {
         loop {
-            let (cfg, layers, transition_ms, smbus_fps, gpu_zones, telemetry, calibration) = {
+            let (cfg, layers, transition_ms, smbus_fps, gpu_zones, telemetry, calibration, events) = {
                 let s = ctx.lock();
                 (
                     s.effect,
@@ -290,8 +291,17 @@ async fn drive(ctx: &Arc<Ctx>, client: &OpenRgbClient, controllers: Vec<Controll
                     s.cfg.lighting.gpu_zones.clone(),
                     s.telemetry.clone(),
                     s.cfg.calibration.clone(),
+                    // De noche (todo apagado) solo se ven los eventos con `when_dark`.
+                    s.events.layers(s.effect.kind == EffectKind::Off && s.layers.is_empty()),
                 )
             };
+            // Si cambian los eventos (empieza uno, avanza una build), reenvío sin fundido.
+            if events != last_events {
+                last_events = events.clone();
+                for d in &mut devices {
+                    d.last_frame.clear();
+                }
+            }
             // Aviso temporal (Flash): color fijo encima de la escena, sin tocarla.
             let flash = ctx.active_flash();
 
@@ -359,7 +369,13 @@ async fn drive(ctx: &Arc<Ctx>, client: &OpenRgbClient, controllers: Vec<Controll
             // despierta al ritmo del más rápido.
             let mut period = STATIC_KEEPALIVE;
             for d in &mut devices {
+                // El ritmo lo marca lo más animado de la escena y de los eventos.
                 let mut secs = frame_period_for(&cfg, &layers, &d.layout, smbus_fps);
+                if !events.is_empty()
+                    && let Some(e) = frame_period_for(&EffectConfig::default(), &events, &d.layout, smbus_fps)
+                {
+                    secs = Some(secs.map_or(e, |p| p.min(e)));
+                }
                 if fading {
                     // Durante el fundido, a 30 fps (o al límite SMBus).
                     secs = Some(if d.layout.kind.is_smbus() {
@@ -394,7 +410,7 @@ async fn drive(ctx: &Arc<Ctx>, client: &OpenRgbClient, controllers: Vec<Controll
                     t,
                     &inputs,
                     fade,
-                    &[],
+                    &events,
                     flash_target.as_ref().map(|(c, tg)| (*c, tg)),
                 );
                 // Calibración del dispositivo (gamma, blanco, brillo máximo), lo último.

@@ -3,6 +3,7 @@
 mod audio;
 mod beamng;
 mod engine;
+pub mod events;
 mod fans;
 mod ipc;
 mod power;
@@ -21,6 +22,7 @@ use lumina_core::Rgb;
 use lumina_core::audio_source::AudioSource;
 use lumina_core::config::{Config, SavedState, config_dir};
 use lumina_core::effects::{AudioLevels, DeviceLayout, EffectConfig, EffectKind, Telemetry};
+use lumina_core::events::{EventKind, EventManager, EventState, EventUpdate};
 use lumina_core::ipc::{Request, Response, ServiceInfo, Snapshot};
 use lumina_core::power::PowerStatus;
 use lumina_core::profiles::ProfileStore;
@@ -55,6 +57,10 @@ pub struct Shared {
     pub fan_conflict_checked: Option<Instant>,
     /// De dónde se captura el audio.
     pub audio_source: AudioSource,
+    /// Efectos de evento en curso.
+    pub events: EventManager,
+    /// Temporizador (pomodoro) en marcha.
+    pub timer: Option<events::Timer>,
     /// Fotogramas por segundo enviados a cada dispositivo (los mide el motor).
     pub device_fps: Vec<(lumina_core::device::DeviceId, f32)>,
 }
@@ -76,6 +82,8 @@ pub struct Ctx {
     pub audio_levels: Arc<Mutex<AudioLevels>>,
     /// Último estado del coche de BeamNG (lo escribe el receptor OutGauge).
     pub car_state: Arc<Mutex<lumina_core::outgauge::CarState>>,
+    /// Origen del reloj monótono de los eventos.
+    started: Instant,
 }
 
 impl Shared {
@@ -88,6 +96,32 @@ impl Shared {
 impl Ctx {
     pub fn lock(&self) -> MutexGuard<'_, Shared> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Segundos desde que arrancó el daemon (reloj de los eventos).
+    pub fn now_secs(&self) -> f64 {
+        self.started.elapsed().as_secs_f64()
+    }
+
+    /// Aplica la noticia de un evento: el motor repinta y, si termina con aviso, destella.
+    pub fn event(&self, u: EventUpdate) {
+        let now = self.now_secs();
+        let changed = {
+            let mut s = self.lock();
+            let before = s.events.active().to_vec();
+            if let Some(f) = s.events.update(now, u) {
+                s.flash = Some((
+                    f.color,
+                    Instant::now() + Duration::from_millis(f.ms.into()),
+                    Some(f.target),
+                ));
+            }
+            before != s.events.active()
+        };
+        self.effect_changed.notify_one();
+        if changed {
+            self.bump();
+        }
     }
 
     pub fn car(&self) -> lumina_core::outgauge::CarState {
@@ -149,6 +183,7 @@ impl Ctx {
             ssh_user: s.cfg.ssh_user(),
             config_error: s.config_error.clone(),
             device_fps: s.device_fps.clone(),
+            events: s.events.active().to_vec(),
             layers: s.layers.clone(),
             audio_source: s.audio_source.clone(),
         }
@@ -378,6 +413,44 @@ pub async fn handle(ctx: &Arc<Ctx>, req: Request) -> Response {
         Request::ListAudioApps => Response::AudioApps {
             apps: audio::list_apps().await,
         },
+        Request::Event { update } => {
+            ctx.event(update);
+            Response::ok()
+        }
+        Request::ListEvents => Response::Events {
+            events: ctx.lock().events.active().to_vec(),
+        },
+        Request::Timer { secs, label } => {
+            if secs == 0 {
+                let had = ctx.lock().timer.take().is_some();
+                if had {
+                    ctx.event(EventUpdate {
+                        kind: EventKind::Pomodoro,
+                        id: "timer".into(),
+                        progress: None,
+                        state: EventState::Done,
+                        label: String::new(),
+                    });
+                }
+                Response::msg(if had {
+                    "Temporizador cancelado"
+                } else {
+                    "No había temporizador"
+                })
+            } else {
+                let label = if label.trim().is_empty() {
+                    format!("{} min", secs.div_ceil(60))
+                } else {
+                    label
+                };
+                ctx.lock().timer = Some(events::Timer {
+                    start: Instant::now(),
+                    duration: Duration::from_secs(secs.into()),
+                    label: label.clone(),
+                });
+                Response::msg(format!("Temporizador: {label}"))
+            }
+        }
         Request::SetLayers { layers } => {
             let (effect, transition) = {
                 let s = ctx.lock();
@@ -453,6 +526,7 @@ async fn config_watcher(ctx: Arc<Ctx>) {
             None => {
                 {
                     let mut s = ctx.lock();
+                    s.events.set_configs(next.events.clone());
                     s.cfg = next;
                     s.config_error = None;
                 }
@@ -512,6 +586,7 @@ pub async fn run() -> Result<()> {
         .with_context(|| format!("config inválida en {}", Config::path().display()))?;
     let profiles = ProfileStore::load(&dir.join("profiles.toml"));
     let saved = SavedState::load(&dir);
+    let cfg_events = cfg.events.clone();
 
     let session = zbus::Connection::session()
         .await
@@ -534,6 +609,8 @@ pub async fn run() -> Result<()> {
             layers: saved.layers,
             transition_ms: 300,
             fan_conflict_checked: None,
+            events: EventManager::new(cfg_events),
+            timer: None,
             audio_source: saved.audio_source,
             profile_name: saved.profile_name,
             devices: vec![],
@@ -558,6 +635,7 @@ pub async fn run() -> Result<()> {
         power_ctl: power::PowerCtl::default(),
         audio_levels: Arc::default(),
         car_state: Arc::default(),
+        started: Instant::now(),
     });
 
     power::init(&ctx).await;
@@ -579,6 +657,7 @@ pub async fn run() -> Result<()> {
     supervise("telemetría", ctx.clone(), |c| Box::pin(telemetry::run(c)));
     tokio::spawn(audio::manage(ctx.clone()));
     tokio::spawn(beamng::manage(ctx.clone()));
+    tokio::spawn(events::run(ctx.clone()));
     supervise("servicios", ctx.clone(), |c| Box::pin(services::run(c)));
     supervise("config", ctx.clone(), |c| Box::pin(config_watcher(c)));
     tokio::spawn(power::watch_tuned(ctx.clone()));

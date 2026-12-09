@@ -7,6 +7,7 @@ use std::process::ExitCode;
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use lumina_core::audio_source::AudioSource;
+use lumina_core::events::EventUpdate;
 use lumina_core::ipc::{Request, Response, ServiceKind, Snapshot, socket_path};
 use lumina_core::power::PowerMode;
 
@@ -69,6 +70,25 @@ enum Cmd {
         #[command(subcommand)]
         cmd: Option<AudioCmd>,
     },
+    /// Noticia de un evento: `event build --id kernel --progress 0.4`, `event build --id kernel --state done`
+    Event {
+        /// build, ai_usage, android, pomodoro o notify
+        kind: String,
+        #[arg(long, default_value = "")]
+        id: String,
+        /// 0–1
+        #[arg(long)]
+        progress: Option<f32>,
+        /// running, done o failed
+        #[arg(long, default_value = "running")]
+        state: String,
+        #[arg(long, default_value = "")]
+        label: String,
+    },
+    /// Eventos en curso
+    Events,
+    /// Temporizador en los LEDs: `timer 25m`, `timer 1h30m Estudio`, `timer stop`
+    Timer { args: Vec<String> },
     /// Lista los dispositivos con su id estable (para `--target device:<id>` y `[calibration]`)
     Devices,
     /// Lista los servicios activos con puerto
@@ -331,6 +351,61 @@ fn run_cli(cmd: Cmd) -> Result<()> {
             Response::Error { message } => bail!(message),
             _ => bail!("respuesta inesperada del daemon"),
         },
+        Cmd::Event {
+            kind,
+            id,
+            progress,
+            state,
+            label,
+        } => {
+            let as_json = |s: &str| serde_json::Value::String(s.trim().to_lowercase());
+            let kind = serde_json::from_value(as_json(&kind))
+                .map_err(|_| anyhow::anyhow!("tipo de evento desconocido: {kind}"))?;
+            let state = serde_json::from_value(as_json(&state)).map_err(|_| {
+                anyhow::anyhow!("estado desconocido: {state} (running, done o failed)")
+            })?;
+            expect_ok(request(&Request::Event {
+                update: EventUpdate {
+                    kind,
+                    id,
+                    progress: progress.map(|p| p.clamp(0.0, 1.0)),
+                    state,
+                    label,
+                },
+            })?)?
+        }
+        Cmd::Events => match request(&Request::ListEvents)? {
+            Response::Events { events } if events.is_empty() => println!("Ningún evento en curso."),
+            Response::Events { events } => {
+                for e in events {
+                    let p = e
+                        .progress
+                        .map(|p| format!("{:>3.0} %", p * 100.0))
+                        .unwrap_or_default();
+                    println!("{:<12} {:<12} {p:>5}  {}", e.kind.label(), e.id, e.label);
+                }
+            }
+            Response::Error { message } => bail!(message),
+            _ => bail!("respuesta inesperada del daemon"),
+        },
+        Cmd::Timer { args } => {
+            let first = args.first().map(String::as_str).unwrap_or("");
+            let req = if matches!(first, "stop" | "parar" | "cancelar") {
+                Request::Timer {
+                    secs: 0,
+                    label: String::new(),
+                }
+            } else {
+                let d = daemon::events::parse_duration(first).ok_or_else(|| {
+                    anyhow::anyhow!("duración no válida: «{first}» (p. ej. 25m, 1h30m, 90s)")
+                })?;
+                Request::Timer {
+                    secs: d.as_secs() as u32,
+                    label: args[1..].join(" "),
+                }
+            };
+            expect_ok(request(&req)?)?
+        }
         Cmd::Devices => {
             let s = snapshot()?;
             for d in &s.devices {
