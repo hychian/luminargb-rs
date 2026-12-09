@@ -22,7 +22,6 @@ jobs:
         run: |
           name="luminargb-${GITHUB_REF_NAME}-linux-x86_64.tar.gz"
           bins=(luminargb)
-          [ -f target/release/luminargb-gui ] && bins+=(luminargb-gui)
           tar czf "$name" -C target/release "${bins[@]}"
           sha256sum "$name" > SHA256SUMS
           echo "ASSET=$name" >> "$GITHUB_ENV"

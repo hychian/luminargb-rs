@@ -9,7 +9,7 @@ con una bandeja nativa de KDE y una ventana pequeña.
 |---|---|
 | `luminargb daemon` | Motor RGB, modos de energía, servicios activos, bandeja y socket local. Lo arranca `luminargb.service`. |
 | `luminargb …` | CLI: habla con el daemon por `$XDG_RUNTIME_DIR/luminargb.sock`. |
-| `luminargb-gui` | Ventana: efectos, colores, velocidad, brillo, perfiles, modos y servicios. |
+| `control-center` | La interfaz (repositorio aparte): escenas, eventos, sensores y la ventana rápida. |
 
 Sin puertos de red: el control remoto se hace por SSH con la CLI.
 
@@ -51,7 +51,7 @@ Tras editar `config.toml`: `systemctl --user restart luminargb`.
 cd ~/luminargb-rs
 cargo test --workspace
 cargo build --release --workspace
-install -m755 target/release/luminargb target/release/luminargb-gui ~/.local/bin/
+install -m755 target/release/luminargb ~/.local/bin/
 systemctl --user restart luminargb
 ```
 
