@@ -344,6 +344,12 @@ pub struct AudioLevels {
     pub left: [f32; AUDIO_BANDS],
     #[serde(default)]
     pub right: [f32; AUDIO_BANDS],
+    /// Fuerza del último golpe detectado (0–1; decae a 0 en ~150 ms).
+    #[serde(default)]
+    pub beat: f32,
+    /// Tempo estimado en pulsaciones por minuto (0 si aún no hay suficientes golpes).
+    #[serde(default)]
+    pub bpm: f32,
 }
 
 /// Entradas externas para un fotograma.

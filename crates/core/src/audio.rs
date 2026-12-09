@@ -8,6 +8,7 @@ use std::sync::Arc;
 use rustfft::num_complex::Complex32;
 use rustfft::{Fft, FftPlanner};
 
+use crate::beat::BeatDetector;
 use crate::effects::{AUDIO_BANDS, AudioLevels};
 
 pub const RATE: f32 = 48_000.0;
@@ -22,6 +23,8 @@ pub struct Analyzer {
     smooth: [[f32; AUDIO_BANDS]; 2],
     /// Control automático de ganancia por banda (común a los dos canales).
     peak: [f32; AUDIO_BANDS],
+    beat_detector: BeatDetector,
+    beat: f32,
 }
 
 impl Default for Analyzer {
@@ -52,6 +55,8 @@ impl Analyzer {
             edges,
             smooth: [[0.0; AUDIO_BANDS]; 2],
             peak: [1e-3; AUDIO_BANDS],
+            beat_detector: BeatDetector::new(),
+            beat: 0.0,
         }
     }
 
@@ -99,11 +104,25 @@ impl Analyzer {
         }
         out.bass = out.bands[..3].iter().copied().fold(0.0, f32::max);
         // Silencio real: sin señal, todo a cero.
+        let dt = WINDOW as f64 / RATE as f64;
         let silent = |s: &[f32]| s.iter().all(|x| x.abs() < 1e-4);
         if silent(left) && silent(right) {
             out = AudioLevels::default();
             self.smooth = [[0.0; AUDIO_BANDS]; 2];
+            self.beat = 0.0;
+            self.beat_detector.feed(&out.bands, dt);
+            return out;
         }
+        if let Some(strength) = self.beat_detector.feed(&out.bands, dt) {
+            self.beat = strength;
+        } else {
+            self.beat *= 0.5;
+            if self.beat < 1e-3 {
+                self.beat = 0.0;
+            }
+        }
+        out.beat = self.beat;
+        out.bpm = self.beat_detector.bpm();
         out
     }
 }
@@ -163,5 +182,42 @@ mod tests {
         let r_max = l.right.iter().copied().fold(0.0, f32::max);
         let l_max = l.left.iter().copied().fold(0.0, f32::max);
         assert!(r_max > 0.5 && l_max < 0.05, "L {l_max} R {r_max}");
+    }
+
+    #[test]
+    fn analyzer_reports_beat_on_kick() {
+        let mut a = Analyzer::new();
+        let kick = tone(60.0, 0.8);
+        let silence = vec![0.0; WINDOW];
+        let dt = WINDOW as f64 / RATE as f64;
+        let total_frames = (2.5 / dt).ceil() as usize;
+        let mut next_kick = 0.0_f64;
+        let mut kick_frames_left = 0_usize;
+        let mut max_beat = 0.0_f32;
+        let mut beat_hits = 0_usize;
+
+        for i in 0..total_frames {
+            let t = i as f64 * dt;
+            if t >= next_kick {
+                kick_frames_left = 3;
+                next_kick += 0.5;
+            }
+            let levels = if kick_frames_left > 0 {
+                kick_frames_left -= 1;
+                a.process_stereo(&kick, &kick)
+            } else {
+                a.process_stereo(&silence, &silence)
+            };
+            max_beat = max_beat.max(levels.beat);
+            if levels.beat > 0.0 {
+                beat_hits += 1;
+            }
+        }
+
+        assert!(max_beat > 0.0, "esperaba beat > 0 con bombo de 60 Hz");
+        assert!(
+            beat_hits >= 3,
+            "esperaba golpes detectados, obtuvo {beat_hits}"
+        );
     }
 }
