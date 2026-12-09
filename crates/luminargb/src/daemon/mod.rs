@@ -51,6 +51,8 @@ pub struct Shared {
     /// Capas de la escena actual (encima de `effect`) y duración del fundido al cambiarla.
     pub layers: Vec<Layer>,
     pub transition_ms: u32,
+    /// Última comprobación de si otro programa controla los ventiladores.
+    pub fan_conflict_checked: Option<Instant>,
     /// De dónde se captura el audio.
     pub audio_source: AudioSource,
     /// Fotogramas por segundo enviados a cada dispositivo (los mide el motor).
@@ -524,6 +526,7 @@ pub async fn run() -> Result<()> {
             effect: saved.effect.normalized(),
             layers: saved.layers,
             transition_ms: 300,
+            fan_conflict_checked: None,
             audio_source: saved.audio_source,
             profile_name: saved.profile_name,
             devices: vec![],

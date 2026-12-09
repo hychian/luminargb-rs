@@ -264,6 +264,39 @@ impl FanConfig {
 }
 
 /// Porcentaje → valor PWM (0–255).
+/// Canales en los que el chip no tiene lo que Lumina dejó: otro programa (CoolerControl,
+/// fancontrol…) los está controlando. `read("pwm2_enable")` lee un archivo del hwmon;
+/// los que no se pueden leer no cuentan.
+pub fn foreign_channels(
+    settings: &[(FanChannel, FanSetting)],
+    read: impl Fn(&str) -> Option<u32>,
+) -> Vec<String> {
+    // El chip redondea: se tolera una pequeña diferencia de pwm.
+    let differs = |file: String, want: u8| read(&file).is_some_and(|v| v.abs_diff(want as u32) > 3);
+    settings
+        .iter()
+        .filter(|(ch, setting)| {
+            let Some(i) = ch.index() else {
+                return false;
+            };
+            let enable = read(&format!("pwm{i}_enable"));
+            match setting {
+                FanSetting::Fixed { percent } => {
+                    enable.is_some_and(|e| e != 1)
+                        || differs(format!("pwm{i}"), pct_to_pwm(*percent))
+                }
+                FanSetting::Curve { points } => {
+                    enable.is_some_and(|e| e != 5)
+                        || points.iter().enumerate().any(|(k, (_, pct))| {
+                            differs(format!("pwm{i}_auto_point{}_pwm", k + 1), pct_to_pwm(*pct))
+                        })
+                }
+            }
+        })
+        .map(|(ch, _)| format!("{} ({})", ch.label, ch.id))
+        .collect()
+}
+
 pub fn pct_to_pwm(pct: u8) -> u8 {
     ((pct.min(100) as u32 * 255 + 50) / 100) as u8
 }
@@ -349,5 +382,42 @@ mod tests {
         );
         assert_eq!(cfg.canonical_name("MANUAL").as_deref(), Some("Manual"));
         assert!(cfg.canonical_name("turbo").is_none());
+    }
+
+    #[test]
+    fn detects_foreign_writer() {
+        use std::collections::HashMap;
+        let ch = |id: &str| FanChannel {
+            id: id.into(),
+            label: format!("Ventilador {id}"),
+            min_percent: 20,
+        };
+        let settings = vec![
+            (ch("fan2"), FanSetting::Fixed { percent: 50 }),
+            (
+                ch("fan3"),
+                FanSetting::Curve {
+                    points: vec![(40, 30), (60, 50), (70, 70), (80, 90), (90, 100)],
+                },
+            ),
+        ];
+        let mut chip: HashMap<String, u32> = HashMap::from([
+            ("pwm2_enable".into(), 1),
+            ("pwm2".into(), pct_to_pwm(50) as u32 + 1),
+            ("pwm3_enable".into(), 5),
+            ("pwm3_auto_point1_pwm".into(), pct_to_pwm(30) as u32),
+            ("pwm3_auto_point5_pwm".into(), 255),
+        ]);
+        let read = |c: &HashMap<String, u32>| {
+            let c = c.clone();
+            move |f: &str| c.get(f).copied()
+        };
+        assert!(foreign_channels(&settings, read(&chip)).is_empty());
+        // CoolerControl pone fan3 en manual y fan2 a otra velocidad.
+        chip.insert("pwm3_enable".into(), 1);
+        chip.insert("pwm2".into(), 200);
+        let f = foreign_channels(&settings, read(&chip));
+        assert_eq!(f.len(), 2, "{f:?}");
+        assert!(f[0].contains("fan2") && f[1].contains("fan3"));
     }
 }

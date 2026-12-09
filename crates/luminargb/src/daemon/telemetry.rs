@@ -164,6 +164,7 @@ pub async fn run(ctx: Arc<Ctx>) {
         let cpu_temp = t.cpu_temp;
         ctx.lock().telemetry = t;
         super::fans::safety_check(&ctx, cpu_temp).await;
+        super::fans::conflict_check(&ctx);
         // La bandeja solo necesita refrescarse cada ~10 s; los suscriptores reciben
         // la telemetría con sus propios eventos periódicos.
         if !fast || (!subscribed && ticks.is_multiple_of(20)) {

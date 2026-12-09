@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::ffi::CStr;
 use std::net::Ipv4Addr;
 use std::os::unix::fs::MetadataExt;
+use std::path::Path;
 
 /// Mapa inodo → puerto de los sockets TCP en estado LISTEN (IPv4 e IPv6).
 pub fn listening_sockets() -> HashMap<u64, u16> {
@@ -32,6 +33,23 @@ pub fn parse_tcp_table(text: &str, out: &mut HashMap<u64, u16>) {
             out.insert(inode, port);
         }
     }
+}
+
+/// ¿Hay algún proceso (de cualquier usuario, también en un contenedor) con este nombre?
+pub fn process_running(comm: &str) -> bool {
+    process_running_in(Path::new("/proc"), comm)
+}
+
+fn process_running_in(proc_dir: &Path, comm: &str) -> bool {
+    let Ok(entries) = std::fs::read_dir(proc_dir) else {
+        return false;
+    };
+    entries.flatten().any(|e| {
+        e.file_name()
+            .to_str()
+            .is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit()))
+            && std::fs::read_to_string(e.path().join("comm")).is_ok_and(|c| c.trim() == comm)
+    })
 }
 
 /// Procesos del usuario actual con sockets en escucha: pid → puertos.
@@ -292,5 +310,18 @@ mod tests {
             " HID: /dev/hidraw8 ",
         ]);
         assert_eq!(names, vec!["hidraw0".to_string(), "hidraw8".to_string()]);
+    }
+
+    #[test]
+    fn finds_process_by_comm() {
+        let dir = std::env::temp_dir().join(format!("lumina-proc-{}", std::process::id()));
+        for (pid, comm) in [("12", "bash\n"), ("340", "coolercontrold\n")] {
+            std::fs::create_dir_all(dir.join(pid)).unwrap();
+            std::fs::write(dir.join(pid).join("comm"), comm).unwrap();
+        }
+        std::fs::create_dir_all(dir.join("self")).unwrap();
+        assert!(process_running_in(&dir, "coolercontrold"));
+        assert!(!process_running_in(&dir, "fancontrol"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

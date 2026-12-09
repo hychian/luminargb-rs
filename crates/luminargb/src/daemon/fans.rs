@@ -217,6 +217,60 @@ pub async fn safety_check(ctx: &Arc<Ctx>, cpu_temp: f64) {
     }
 }
 
+/// Comienzo del aviso de conflicto (para quitarlo cuando el conflicto desaparece).
+const CONFLICT_PREFIX: &str = "Otro programa controla";
+
+/// Comprueba (cada 15 s) que el chip sigue con lo que Lumina dejó. Si no, otro programa
+/// controla esos ventiladores: aviso en `fans` y en la bandeja.
+pub fn conflict_check(ctx: &Ctx) {
+    let (cfg, profile, manual) = {
+        let mut s = ctx.lock();
+        if s.fan_conflict_checked
+            .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(15))
+        {
+            return;
+        }
+        s.fan_conflict_checked = Some(std::time::Instant::now());
+        (
+            s.cfg.fans.clone(),
+            s.fan_profile.clone(),
+            s.fan_manual.clone(),
+        )
+    };
+    if !cfg.enabled || profile.is_empty() {
+        return;
+    }
+    let (Some(hw), Ok(settings)) = (find_hwmon(&cfg.chip), cfg.resolve(&profile, &manual)) else {
+        return;
+    };
+    let foreign = lumina_core::fans::foreign_channels(&settings, |f| read_num(&hw, f));
+    let notice = (!foreign.is_empty()).then(|| {
+        let who = if super::proc::process_running("coolercontrold") {
+            "CoolerControl está en marcha y "
+        } else {
+            ""
+        };
+        format!(
+            "{CONFLICT_PREFIX} estos ventiladores ({who}su ajuste no es el de Lumina): {}. \
+             Desactívalos en uno de los dos.",
+            foreign.join(", ")
+        )
+    });
+    let mut s = ctx.lock();
+    let ours = s
+        .fan_notice
+        .as_deref()
+        .is_none_or(|n| n.starts_with(CONFLICT_PREFIX));
+    if ours && s.fan_notice != notice {
+        if let Some(n) = &notice {
+            tracing::warn!("[ventiladores] {n}");
+        }
+        s.fan_notice = notice;
+        drop(s);
+        ctx.bump();
+    }
+}
+
 /// Al cerrar el daemon: si está en manual (velocidad fija, sin reacción a la
 /// temperatura), deja una curva en el chip. El estado guardado sigue en Manual.
 pub fn on_shutdown(ctx: &Ctx) {
