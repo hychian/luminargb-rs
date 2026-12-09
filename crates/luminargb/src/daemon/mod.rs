@@ -8,6 +8,7 @@ mod fans;
 mod ipc;
 mod power;
 mod proc;
+mod rules;
 mod services;
 mod spawn;
 mod telemetry;
@@ -61,6 +62,11 @@ pub struct Shared {
     pub events: EventManager,
     /// Temporizador (pomodoro) en marcha.
     pub timer: Option<events::Timer>,
+    /// El usuario cambió la escena a mano (las reglas no la pisarán al terminar).
+    pub user_scene_changed: bool,
+    /// Últimas lecturas de los sensores de las reglas y la regla que se cumple.
+    pub rule_inputs: Option<lumina_core::rules::RuleInputs>,
+    pub active_rule: Option<usize>,
     /// Fotogramas por segundo enviados a cada dispositivo (los mide el motor).
     pub device_fps: Vec<(lumina_core::device::DeviceId, f32)>,
 }
@@ -254,6 +260,17 @@ pub fn parse_color(s: &str) -> Option<Rgb> {
 }
 
 pub async fn handle(ctx: &Arc<Ctx>, req: Request) -> Response {
+    // Un cambio de escena a mano: las reglas no deben devolver la anterior al terminar.
+    if matches!(
+        req,
+        Request::LoadProfile { .. }
+            | Request::SetEffect { .. }
+            | Request::SetColor { .. }
+            | Request::SetLayers { .. }
+            | Request::Off
+    ) {
+        ctx.lock().user_scene_changed = true;
+    }
     match req {
         Request::Status => {
             ctx.power_ctl.refresh_ips(ctx);
@@ -416,6 +433,14 @@ pub async fn handle(ctx: &Arc<Ctx>, req: Request) -> Response {
         Request::Event { update } => {
             ctx.event(update);
             Response::ok()
+        }
+        Request::RulesStatus => {
+            let s = ctx.lock();
+            Response::Rules {
+                rules: s.cfg.rules.clone(),
+                active: s.active_rule,
+                inputs: s.rule_inputs.clone(),
+            }
         }
         Request::ListEvents => Response::Events {
             events: ctx.lock().events.active().to_vec(),
@@ -611,6 +636,9 @@ pub async fn run() -> Result<()> {
             fan_conflict_checked: None,
             events: EventManager::new(cfg_events),
             timer: None,
+            user_scene_changed: false,
+            rule_inputs: None,
+            active_rule: None,
             audio_source: saved.audio_source,
             profile_name: saved.profile_name,
             devices: vec![],
@@ -658,6 +686,7 @@ pub async fn run() -> Result<()> {
     tokio::spawn(audio::manage(ctx.clone()));
     tokio::spawn(beamng::manage(ctx.clone()));
     tokio::spawn(events::run(ctx.clone()));
+    tokio::spawn(rules::run(ctx.clone()));
     supervise("servicios", ctx.clone(), |c| Box::pin(services::run(c)));
     supervise("config", ctx.clone(), |c| Box::pin(config_watcher(c)));
     tokio::spawn(power::watch_tuned(ctx.clone()));

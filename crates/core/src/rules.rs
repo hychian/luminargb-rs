@@ -49,6 +49,16 @@ fn yes() -> bool {
     true
 }
 
+/// Reglas por defecto: conducir en BeamNG pone su escena (y al salir vuelve la anterior).
+pub fn default_rules() -> Vec<Rule> {
+    vec![Rule {
+        when: Trigger::OutgaugeActive,
+        scene: "BeamNG".into(),
+        priority: 50,
+        enabled: true,
+    }]
+}
+
 /// Lo que miden los sensores del daemon, para evaluar las reglas.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RuleInputs {
@@ -625,5 +635,16 @@ mod tests {
             engine2.evaluate(&rules, &RuleInputs::default(), "Servidor"),
             None
         );
+    }
+
+    #[test]
+    fn default_rules_are_valid_and_point_to_builtin_scene() {
+        let rules = default_rules();
+        validate_rules(&rules).unwrap();
+        let names: Vec<String> = crate::profiles::builtin_profiles()
+            .into_iter()
+            .map(|p| p.name)
+            .collect();
+        assert!(rules.iter().all(|r| names.contains(&r.scene)), "{names:?}");
     }
 }

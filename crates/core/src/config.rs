@@ -237,7 +237,7 @@ pub struct Config {
     #[serde(default = "crate::events::default_events")]
     pub events: Vec<crate::events::EventConfig>,
     /// Reglas que cambian la escena entera.
-    #[serde(default)]
+    #[serde(default = "crate::rules::default_rules")]
     pub rules: Vec<crate::rules::Rule>,
 }
 
@@ -301,6 +301,7 @@ impl Config {
         for (id, cal) in &self.calibration {
             cal.validate(&format!("calibration.\"{id}\""))?;
         }
+        crate::rules::validate_rules(&self.rules)?;
         Ok(())
     }
 

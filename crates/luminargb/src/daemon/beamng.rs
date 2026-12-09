@@ -35,12 +35,14 @@ async fn receive(sock: UdpSocket, out: Arc<Mutex<CarState>>) {
     }
 }
 
-/// Abre o cierra el socket según la escena (base o alguna capa de BeamNG).
+/// Abre o cierra el socket según la escena (base o alguna capa de BeamNG) o si una regla
+/// espera a OutGauge para poner la escena de BeamNG.
 pub async fn manage(ctx: Arc<super::Ctx>) {
     let mut task: Option<tokio::task::JoinHandle<()>> = None;
     let mut failed_at: Option<Instant> = None;
     loop {
-        let want = ctx.lock().scene_uses(EffectKind::needs_car);
+        let want =
+            ctx.lock().scene_uses(EffectKind::needs_car) || super::rules::rules_want_outgauge(&ctx);
         match (want, task.is_some()) {
             (true, false) if failed_at.is_none_or(|t| t.elapsed() >= RETRY) => {
                 match UdpSocket::bind(ADDR).await {

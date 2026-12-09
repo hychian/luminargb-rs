@@ -16,6 +16,7 @@ use crate::events::{ActiveEvent, EventUpdate};
 use crate::fans::FansSnapshot;
 use crate::power::{PowerMode, PowerStatus};
 use crate::profiles::{Profile, ProfileInfo};
+use crate::rules::{Rule, RuleInputs};
 use crate::scene::{Layer, Target};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -137,6 +138,8 @@ pub enum Request {
     },
     /// Eventos en curso.
     ListEvents,
+    /// Reglas, cuál se cumple y lo que miden los sensores.
+    RulesStatus,
     /// Temporizador (pomodoro): `secs = 0` lo cancela.
     Timer {
         secs: u32,
@@ -312,6 +315,12 @@ pub enum Response {
     /// Niveles de audio, para los suscritos con `SubscribeAudio`.
     Audio {
         levels: Box<AudioLevels>,
+    },
+    /// Respuesta a [`Request::RulesStatus`].
+    Rules {
+        rules: Vec<Rule>,
+        active: Option<usize>,
+        inputs: Option<RuleInputs>,
     },
     /// Respuesta a [`Request::ListEvents`].
     Events {

@@ -87,6 +87,8 @@ enum Cmd {
     },
     /// Eventos en curso
     Events,
+    /// Reglas: cuál se cumple y lo que miden los sensores
+    Rules,
     /// Temporizador en los LEDs: `timer 25m`, `timer 1h30m Estudio`, `timer stop`
     Timer { args: Vec<String> },
     /// Lista los dispositivos con su id estable (para `--target device:<id>` y `[calibration]`)
@@ -374,6 +376,51 @@ fn run_cli(cmd: Cmd) -> Result<()> {
                 },
             })?)?
         }
+        Cmd::Rules => match request(&Request::RulesStatus)? {
+            Response::Rules { rules, .. } if rules.is_empty() => {
+                println!("No hay reglas. Añádelas en config.toml con [[rules]].")
+            }
+            Response::Rules {
+                rules,
+                active,
+                inputs,
+            } => {
+                for (i, r) in rules.iter().enumerate() {
+                    let mark = if active == Some(i) {
+                        "▶"
+                    } else if r.enabled {
+                        " "
+                    } else {
+                        "·"
+                    };
+                    println!(
+                        "{mark} [{i}] {:>4}  {:<28} → {}",
+                        r.priority,
+                        format!("{:?}", r.when),
+                        r.scene
+                    );
+                }
+                if let Some(i) = inputs {
+                    println!(
+                        "\nSensores: juego Steam {:?} · OutGauge {} · inactivo {} s · pantallas {} · modo {:?} · {:02}:{:02} · {} procesos",
+                        i.steam_app,
+                        if i.outgauge_active { "sí" } else { "no" },
+                        i.idle_secs,
+                        if i.screen_off {
+                            "apagadas"
+                        } else {
+                            "encendidas"
+                        },
+                        i.power_mode,
+                        i.minutes_of_day / 60,
+                        i.minutes_of_day % 60,
+                        i.processes.len()
+                    );
+                }
+            }
+            Response::Error { message } => bail!(message),
+            _ => bail!("respuesta inesperada del daemon"),
+        },
         Cmd::Events => match request(&Request::ListEvents)? {
             Response::Events { events } if events.is_empty() => println!("Ningún evento en curso."),
             Response::Events { events } => {
