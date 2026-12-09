@@ -25,7 +25,13 @@ pub struct Analyzer {
     peak: [f32; AUDIO_BANDS],
     beat_detector: BeatDetector,
     beat: f32,
+    /// Pico retenido por canal y banda, y cuánto lleva retenido (s).
+    held: [[(f32, f32); AUDIO_BANDS]; 2],
 }
+
+/// Cuánto se mantiene un pico antes de caer, y a qué velocidad cae (nivel por segundo).
+const PEAK_HOLD_SECS: f32 = 0.4;
+const PEAK_FALL_PER_SEC: f32 = 1.2;
 
 impl Default for Analyzer {
     fn default() -> Self {
@@ -57,6 +63,7 @@ impl Analyzer {
             peak: [1e-3; AUDIO_BANDS],
             beat_detector: BeatDetector::new(),
             beat: 0.0,
+            held: [[(0.0, 0.0); AUDIO_BANDS]; 2],
         }
     }
 
@@ -101,6 +108,21 @@ impl Analyzer {
             out.left[b] = self.smooth[0][b];
             out.right[b] = self.smooth[1][b];
             out.bands[b] = out.left[b].max(out.right[b]);
+            let dt = (WINDOW as f64 / RATE as f64) as f32;
+            for (ch, level) in [out.left[b], out.right[b]].into_iter().enumerate() {
+                let (peak, age) = &mut self.held[ch][b];
+                if level >= *peak {
+                    *peak = level;
+                    *age = 0.0;
+                } else {
+                    *age += dt;
+                    if *age > PEAK_HOLD_SECS {
+                        *peak = (*peak - PEAK_FALL_PER_SEC * dt).max(level);
+                    }
+                }
+            }
+            out.peak_left[b] = self.held[0][b].0;
+            out.peak_right[b] = self.held[1][b].0;
         }
         out.bass = out.bands[..3].iter().copied().fold(0.0, f32::max);
         // Silencio real: sin señal, todo a cero.
@@ -109,6 +131,7 @@ impl Analyzer {
         if silent(left) && silent(right) {
             out = AudioLevels::default();
             self.smooth = [[0.0; AUDIO_BANDS]; 2];
+            self.held = [[(0.0, 0.0); AUDIO_BANDS]; 2];
             self.beat = 0.0;
             self.beat_detector.feed(&out.bands, dt);
             return out;
@@ -219,5 +242,30 @@ mod tests {
             beat_hits >= 3,
             "esperaba golpes detectados, obtuvo {beat_hits}"
         );
+    }
+
+    #[test]
+    fn peaks_hold_then_fall() {
+        let mut a = Analyzer::new();
+        let loud = tone(60.0, 0.8);
+        let quiet = tone(60.0, 0.02);
+        let mut l = a.process_stereo(&loud, &loud);
+        for _ in 0..5 {
+            l = a.process_stereo(&loud, &loud);
+        }
+        let top = l.peak_left[..3].iter().copied().fold(0.0_f32, f32::max);
+        assert!(top > 0.5, "{l:?}");
+        // 0,2 s después sigue retenido…
+        for _ in 0..9 {
+            l = a.process_stereo(&quiet, &quiet);
+        }
+        let held = l.peak_left[..3].iter().copied().fold(0.0_f32, f32::max);
+        assert!((held - top).abs() < 1e-6, "{held} vs {top}");
+        // …y 1,5 s después ya ha caído.
+        for _ in 0..70 {
+            l = a.process_stereo(&quiet, &quiet);
+        }
+        let later = l.peak_left[..3].iter().copied().fold(0.0_f32, f32::max);
+        assert!(later < top * 0.5, "{later} vs {top}");
     }
 }

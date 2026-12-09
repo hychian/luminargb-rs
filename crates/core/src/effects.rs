@@ -177,6 +177,8 @@ pub struct AudioOptions {
     pub smoothing: f32,
     /// El LED 0 del dispositivo está arriba.
     pub led0_top: bool,
+    /// Marca el pico reciente de cada barra con un LED de color `secondary`.
+    pub peak_hold: bool,
 }
 
 impl Default for AudioOptions {
@@ -190,6 +192,7 @@ impl Default for AudioOptions {
             reverse: false,
             smoothing: 0.0,
             led0_top: false,
+            peak_hold: false,
         }
     }
 }
@@ -350,6 +353,11 @@ pub struct AudioLevels {
     /// Tempo estimado en pulsaciones por minuto (0 si aún no hay suficientes golpes).
     #[serde(default)]
     pub bpm: f32,
+    /// Picos retenidos por banda y canal (se mantienen ~0,4 s y luego caen).
+    #[serde(default)]
+    pub peak_left: [f32; AUDIO_BANDS],
+    #[serde(default)]
+    pub peak_right: [f32; AUDIO_BANDS],
 }
 
 /// Entradas externas para un fotograma.
@@ -597,7 +605,32 @@ pub fn monstercat(bands: &[f32], amount: f32) -> Vec<f32> {
 
 /// Barra vertical de `n` LEDs para un nivel 0–1. El color va de `primary` (abajo) a
 /// `secondary` (arriba).
-fn vertical_bar(cfg: &EffectConfig, n: usize, level: f64) -> Vec<Rgb> {
+fn vertical_bar(cfg: &EffectConfig, n: usize, level: f64, peak: Option<f64>) -> Vec<Rgb> {
+    let mut out = bar_body(cfg, n, level);
+    // Pico retenido: un LED de `secondary` donde llegó la barra hace poco.
+    if let Some(peak) = peak.filter(|p| *p > level.clamp(0.0, 1.0) && n > 0) {
+        let o = cfg.audio;
+        let idx = |p: usize| if o.led0_top { n - 1 - p } else { p };
+        let color = cfg.secondary.with_brightness(cfg.brightness as i32);
+        let h = ((peak.clamp(0.0, 1.0) * n as f64).round() as usize).clamp(1, n);
+        let ps: Vec<usize> = match o.origin {
+            BarOrigin::Bottom => vec![h - 1],
+            BarOrigin::Top => vec![n - h],
+            BarOrigin::Center => {
+                let half =
+                    ((peak.clamp(0.0, 1.0) * n as f64 / 2.0).round() as usize).clamp(1, n / 2 + 1);
+                let c = n / 2;
+                vec![(c + half - 1).min(n - 1), c.saturating_sub(half)]
+            }
+        };
+        for p in ps {
+            out[idx(p)] = color;
+        }
+    }
+    out
+}
+
+fn bar_body(cfg: &EffectConfig, n: usize, level: f64) -> Vec<Rgb> {
     let o = cfg.audio;
     let b = cfg.brightness as i32;
     let mut out = vec![Rgb::BLACK; n];
@@ -679,15 +712,23 @@ fn audio_equalizer(cfg: &EffectConfig, dev: &DeviceLayout, audio: &AudioLevels) 
         col = cols - 1 - col;
     }
     // En estéreo, cada mitad de columnas recorre todo el espectro de su canal.
-    let (bands, col, cols) = if o.stereo && cols >= 2 {
+    let max_of = |a: &[f32; AUDIO_BANDS], b: &[f32; AUDIO_BANDS]| {
+        std::array::from_fn::<f32, AUDIO_BANDS, _>(|i| a[i].max(b[i]))
+    };
+    let (bands, peaks, col, cols) = if o.stereo && cols >= 2 {
         let half = cols / 2;
         if col < half {
-            (audio.left, col, half)
+            (audio.left, audio.peak_left, col, half)
         } else {
-            (audio.right, col - half, cols - half)
+            (audio.right, audio.peak_right, col - half, cols - half)
         }
     } else {
-        (audio.bands, col, cols)
+        (
+            audio.bands,
+            max_of(&audio.peak_left, &audio.peak_right),
+            col,
+            cols,
+        )
     };
     let bands = monstercat(&bands, o.smoothing);
     let lo = col * AUDIO_BANDS / cols;
@@ -695,7 +736,10 @@ fn audio_equalizer(cfg: &EffectConfig, dev: &DeviceLayout, audio: &AudioLevels) 
         .max(lo + 1)
         .min(AUDIO_BANDS);
     let level = bands[lo..hi].iter().copied().fold(0.0_f32, f32::max) as f64 * gain;
-    vertical_bar(cfg, dev.leds, level)
+    let peak = o
+        .peak_hold
+        .then(|| peaks[lo..hi].iter().copied().fold(0.0_f32, f32::max) as f64 * gain);
+    vertical_bar(cfg, dev.leds, level, peak)
 }
 
 fn audio_pulse(cfg: &EffectConfig, di: usize, n: usize, audio: &AudioLevels) -> Vec<Rgb> {
@@ -1302,5 +1346,27 @@ mod tests {
         let m = monstercat(&b, 1.0);
         assert!(m[1] > 0.5 && m[3] > 0.5 && m[0] > 0.5 * m[1] * 0.9);
         assert_eq!(monstercat(&b, 0.0), b.to_vec());
+    }
+
+    #[test]
+    fn peak_hold_marks_recent_peak() {
+        let mut a = AudioLevels::default();
+        a.bands[0] = 0.3;
+        a.peak_left[0] = 0.8;
+        let cfg = eq_cfg(AudioOptions {
+            peak_hold: true,
+            ..Default::default()
+        });
+        let f = eq(&cfg, &ram(0, 4), a);
+        assert_eq!(
+            lit(&f),
+            [
+                true, true, true, false, false, false, false, true, false, false
+            ]
+        );
+        assert_eq!(f[7], cfg.secondary);
+        // Sin la opción, no hay pico.
+        let f = eq(&eq_cfg(AudioOptions::default()), &ram(0, 4), a);
+        assert!(!lit(&f)[7]);
     }
 }

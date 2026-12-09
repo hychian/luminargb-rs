@@ -295,7 +295,7 @@ pub enum Response {
     },
     /// Niveles de audio, para los suscritos con `SubscribeAudio`.
     Audio {
-        levels: AudioLevels,
+        levels: Box<AudioLevels>,
     },
     /// Respuesta a [`Request::ListAudioApps`].
     AudioApps {

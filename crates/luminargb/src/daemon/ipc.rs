@@ -135,7 +135,9 @@ async fn subscribe_audio(
         loop {
             tokio::select! {
                 _ = tick.tick() => {
-                    write_line(&mut w, &Response::Audio { levels: ctx.audio() }).await?;
+                    write_line(&mut w, &Response::Audio {
+                            levels: Box::new(ctx.audio()),
+                        }).await?;
                 }
                 l = lines.next_line() => if l?.is_none() { break },
             }
