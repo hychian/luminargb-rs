@@ -96,6 +96,13 @@ impl Default for ModeConfig {
     }
 }
 
+/// Límite nocturno de brillo en una franja `"HH:MM-HH:MM"`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NightCap {
+    pub range: String,
+    pub max_brightness: u8,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Lighting {
@@ -108,6 +115,9 @@ pub struct Lighting {
     pub tray_profiles: Vec<String>,
     /// Colores rápidos de la bandeja: [nombre, "#hex"].
     pub quick_colors: Vec<(String, String)>,
+    /// Límite de brillo en franja nocturna (opcional).
+    #[serde(default)]
+    pub night_cap: Option<NightCap>,
 }
 
 impl Default for Lighting {
@@ -142,6 +152,7 @@ impl Default for Lighting {
             ]
             .map(|(a, b)| (a.to_string(), b.to_string()))
             .to_vec(),
+            night_cap: None,
         }
     }
 }
@@ -261,6 +272,20 @@ impl Config {
                 bail!("lighting.quick_colors[{i}]: «{hex}» no es un color #rrggbb");
             }
         }
+        if let Some(cap) = &self.lighting.night_cap {
+            if crate::rules::parse_time_range(&cap.range).is_none() {
+                bail!(
+                    "lighting.night_cap.range: «{}» no es una franja HH:MM-HH:MM válida",
+                    cap.range
+                );
+            }
+            if cap.max_brightness > 100 {
+                bail!(
+                    "lighting.night_cap.max_brightness: {} debe estar entre 0 y 100",
+                    cap.max_brightness
+                );
+            }
+        }
         for (name, m) in [
             ("server", &self.modes.server),
             ("desktop", &self.modes.desktop),
@@ -358,6 +383,19 @@ fn validate_fan_setting(path: &str, setting: &FanSetting) -> Result<()> {
             }
             Ok(())
         }
+    }
+}
+
+/// Factor de brillo (0,0..=1,0) del límite nocturno para `minutes_of_day`.
+/// Devuelve `1.0` fuera de la franja o cuando no hay límite configurado.
+pub fn night_factor(cap: Option<&NightCap>, minutes_of_day: u32) -> f64 {
+    let Some(cap) = cap else {
+        return 1.0;
+    };
+    if crate::rules::in_time_range(&cap.range, minutes_of_day) {
+        f64::from(cap.max_brightness.min(100)) / 100.0
+    } else {
+        1.0
     }
 }
 
@@ -663,5 +701,61 @@ ssh_user = "hychian"
         assert!(cfg.calibration.is_empty());
         assert_eq!(cfg.lighting.smbus_max_fps, 12.0);
         assert_eq!(cfg.remote.ssh_user, "hychian");
+    }
+
+    #[test]
+    fn night_cap_applies() {
+        assert!((night_factor(None, 0) - 1.0).abs() < 1e-9);
+
+        let day_cap = NightCap {
+            range: "09:00-17:00".into(),
+            max_brightness: 40,
+        };
+        assert!((night_factor(Some(&day_cap), 9 * 60) - 0.4).abs() < 1e-9);
+        assert!((night_factor(Some(&day_cap), 12 * 60) - 0.4).abs() < 1e-9);
+        assert!((night_factor(Some(&day_cap), 17 * 60) - 1.0).abs() < 1e-9);
+        assert!((night_factor(Some(&day_cap), 8 * 60 + 59) - 1.0).abs() < 1e-9);
+
+        let night_cap = NightCap {
+            range: "22:00-07:00".into(),
+            max_brightness: 25,
+        };
+        assert!((night_factor(Some(&night_cap), 21 * 60 + 59) - 1.0).abs() < 1e-9);
+        assert!((night_factor(Some(&night_cap), 22 * 60) - 0.25).abs() < 1e-9);
+        assert!((night_factor(Some(&night_cap), 0) - 0.25).abs() < 1e-9);
+        assert!((night_factor(Some(&night_cap), 6 * 60 + 59) - 0.25).abs() < 1e-9);
+        assert!((night_factor(Some(&night_cap), 7 * 60) - 1.0).abs() < 1e-9);
+        assert!((night_factor(Some(&night_cap), 14 * 60) - 1.0).abs() < 1e-9);
+
+        // Validación de rango y brillo.
+        let mut bad_range = Config::default();
+        bad_range.lighting.night_cap = Some(NightCap {
+            range: "25:00-07:00".into(),
+            max_brightness: 25,
+        });
+        assert!(
+            bad_range
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("lighting.night_cap.range")
+        );
+
+        let mut bad_bright = Config::default();
+        bad_bright.lighting.night_cap = Some(NightCap {
+            range: "22:00-07:00".into(),
+            max_brightness: 101,
+        });
+        assert!(
+            bad_bright
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("lighting.night_cap.max_brightness")
+        );
+
+        let mut ok_cfg = Config::default();
+        ok_cfg.lighting.night_cap = Some(night_cap);
+        ok_cfg.validate().unwrap();
     }
 }

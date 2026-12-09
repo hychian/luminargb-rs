@@ -24,11 +24,11 @@ pub enum EffectKind {
     ElectricLightning,
     NeonHorizon,
     AuroraBorealis,
-    ThermalReactive,
-    LoadReactive,
     AudioSpectrum,
     AudioPulse,
+    #[serde(alias = "load_reactive")]
     CoreMap,
+    #[serde(alias = "thermal_reactive")]
     DualThermo,
     SolarCycle,
     BeamngTach,
@@ -39,7 +39,7 @@ pub enum EffectKind {
 }
 
 impl EffectKind {
-    pub const ALL: [EffectKind; 20] = [
+    pub const ALL: [EffectKind; 18] = [
         EffectKind::Static,
         EffectKind::Off,
         EffectKind::Breathe,
@@ -48,8 +48,6 @@ impl EffectKind {
         EffectKind::ElectricLightning,
         EffectKind::NeonHorizon,
         EffectKind::AuroraBorealis,
-        EffectKind::ThermalReactive,
-        EffectKind::LoadReactive,
         EffectKind::AudioSpectrum,
         EffectKind::AudioPulse,
         EffectKind::CoreMap,
@@ -72,8 +70,6 @@ impl EffectKind {
             EffectKind::ElectricLightning => "Rayos",
             EffectKind::NeonHorizon => "Láseres neón",
             EffectKind::AuroraBorealis => "Aurora",
-            EffectKind::ThermalReactive => "Temperatura CPU",
-            EffectKind::LoadReactive => "Carga CPU",
             EffectKind::AudioSpectrum => "Audio · espectro",
             EffectKind::AudioPulse => "Audio · pulso",
             EffectKind::CoreMap => "Mapa de núcleos",
@@ -87,28 +83,27 @@ impl EffectKind {
         }
     }
 
-    pub fn icon(self) -> &'static str {
+    /// Nombre de icono simbólico de KDE/freedesktop (tema Breeze).
+    pub fn icon_name(self) -> &'static str {
         match self {
-            EffectKind::Static => "💡",
-            EffectKind::Off => "🌙",
-            EffectKind::Breathe => "🫁",
-            EffectKind::HyperRainbow => "🌈",
-            EffectKind::LavaFlow => "🌋",
-            EffectKind::ElectricLightning => "⚡",
-            EffectKind::NeonHorizon => "🌴",
-            EffectKind::AuroraBorealis => "🌌",
-            EffectKind::ThermalReactive => "🌡️",
-            EffectKind::LoadReactive => "📊",
-            EffectKind::AudioSpectrum => "🎵",
-            EffectKind::AudioPulse => "🥁",
-            EffectKind::CoreMap => "🧮",
-            EffectKind::DualThermo => "🌡️",
-            EffectKind::SolarCycle => "🌅",
-            EffectKind::BeamngTach => "🏎️",
-            EffectKind::AudioEqualizer => "📶",
-            EffectKind::Fire => "🔥",
-            EffectKind::Rain => "🌧️",
-            EffectKind::Progress => "⏳",
+            EffectKind::Static => "color-fill",
+            EffectKind::Off => "weather-clear-night",
+            EffectKind::Breathe => "color-gradient",
+            EffectKind::HyperRainbow => "preferences-desktop-color",
+            EffectKind::LavaFlow => "temperature-warm",
+            EffectKind::ElectricLightning => "weather-storm",
+            EffectKind::NeonHorizon => "flashlight-on",
+            EffectKind::AuroraBorealis => "weather-few-clouds-night",
+            EffectKind::AudioSpectrum => "audio-volume-high",
+            EffectKind::AudioPulse => "waveform",
+            EffectKind::CoreMap => "cpu",
+            EffectKind::DualThermo => "temperature-normal",
+            EffectKind::SolarCycle => "weather-clear",
+            EffectKind::BeamngTach => "speedometer",
+            EffectKind::AudioEqualizer => "view-media-equalizer",
+            EffectKind::Fire => "tools-media-optical-burn",
+            EffectKind::Rain => "weather-showers",
+            EffectKind::Progress => "chronometer",
         }
     }
 
@@ -125,13 +120,7 @@ impl EffectKind {
     }
 
     pub fn needs_telemetry(self) -> bool {
-        matches!(
-            self,
-            EffectKind::ThermalReactive
-                | EffectKind::LoadReactive
-                | EffectKind::CoreMap
-                | EffectKind::DualThermo
-        )
+        matches!(self, EffectKind::CoreMap | EffectKind::DualThermo)
     }
 
     /// Efectos cuyo fotograma no cambia con el paso del tiempo.
@@ -144,10 +133,7 @@ impl EffectKind {
 
     /// Efectos que cambian muy despacio (se refrescan ~1 vez por segundo).
     pub fn is_slow(self) -> bool {
-        matches!(
-            self,
-            EffectKind::ThermalReactive | EffectKind::DualThermo | EffectKind::SolarCycle
-        )
+        matches!(self, EffectKind::DualThermo | EffectKind::SolarCycle)
     }
 
     pub fn uses_secondary(self) -> bool {
@@ -157,7 +143,6 @@ impl EffectKind {
                 | EffectKind::Off
                 | EffectKind::HyperRainbow
                 | EffectKind::LavaFlow
-                | EffectKind::ThermalReactive
                 | EffectKind::DualThermo
                 | EffectKind::SolarCycle
                 | EffectKind::CoreMap
@@ -439,10 +424,6 @@ pub fn render_device(cfg: &EffectConfig, dev: &DeviceLayout, t: f64, inputs: &In
         EffectKind::ElectricLightning => electric_lightning(cfg, di, n, step),
         EffectKind::NeonHorizon => neon_horizon(cfg, di, n, step),
         EffectKind::AuroraBorealis => aurora_borealis(cfg, di, n, step),
-        EffectKind::ThermalReactive => {
-            vec![thermal_color(inputs.telemetry.cpu_temp).with_brightness(cfg.brightness as i32); n]
-        }
-        EffectKind::LoadReactive => load_reactive(cfg, n, inputs.telemetry.cpu_load),
         EffectKind::AudioSpectrum => audio_spectrum(cfg, n, &inputs.audio),
         EffectKind::AudioPulse => audio_pulse(cfg, di, n, &inputs.audio),
         EffectKind::CoreMap => core_map(cfg, di, n, &inputs.telemetry.core_loads),
@@ -596,13 +577,6 @@ fn aurora_borealis(cfg: &EffectConfig, di: usize, n: usize, step: f64) -> Vec<Rg
                 .with_brightness(cfg.brightness as i32)
         })
         .collect()
-}
-
-fn load_reactive(cfg: &EffectConfig, n: usize, load: f64) -> Vec<Rgb> {
-    let active = ((load / 100.0) * n as f64).round_ties_even() as usize;
-    let on = cfg.primary.with_brightness(cfg.brightness as i32);
-    let dim = cfg.secondary.with_brightness(cfg.brightness as i32);
-    (0..n).map(|i| if i < active { on } else { dim }).collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -1828,5 +1802,55 @@ mod tests {
         let f = render_device(&cfg, &strip, 0.0, &Inputs::default());
         assert_eq!(on(&f), 6);
         assert!(on(&f[..6]) == 6 && on(&f[6..]) == 0);
+    }
+
+    #[test]
+    fn old_kinds_migrate() {
+        let fx_thermal: EffectConfig = toml::from_str(r#"kind = "thermal_reactive""#).unwrap();
+        assert_eq!(fx_thermal.kind, EffectKind::DualThermo);
+
+        let fx_load: EffectConfig = toml::from_str(r#"kind = "load_reactive""#).unwrap();
+        assert_eq!(fx_load.kind, EffectKind::CoreMap);
+
+        let prof_toml = r##"name = "Antiguo"
+[effect]
+kind = "thermal_reactive"
+"##;
+        let prof: crate::profiles::Profile = toml::from_str(prof_toml).unwrap();
+        assert_eq!(prof.effect.kind, EffectKind::DualThermo);
+
+        let prof_load_toml = r##"name = "Carga antigua"
+[effect]
+kind = "load_reactive"
+"##;
+        let prof_load: crate::profiles::Profile = toml::from_str(prof_load_toml).unwrap();
+        assert_eq!(prof_load.effect.kind, EffectKind::CoreMap);
+
+        let state_toml = r##"profile_name = "Thermal Sentinel"
+[effect]
+kind = "thermal_reactive"
+"##;
+        let state: crate::config::SavedState = toml::from_str(state_toml).unwrap();
+        assert_eq!(state.effect.kind, EffectKind::DualThermo);
+
+        let state_load_toml = r##"profile_name = "Pulso de Carga"
+[effect]
+kind = "load_reactive"
+"##;
+        let state_load: crate::config::SavedState = toml::from_str(state_load_toml).unwrap();
+        assert_eq!(state_load.effect.kind, EffectKind::CoreMap);
+    }
+
+    #[test]
+    fn every_kind_has_icon_name() {
+        for kind in EffectKind::ALL {
+            let icon = kind.icon_name();
+            assert!(!icon.is_empty(), "{kind:?} tiene icon_name vacío");
+            assert!(
+                !icon.chars().any(char::is_whitespace),
+                "{kind:?} tiene espacios en icon_name: {icon:?}"
+            );
+            assert!(icon.is_ascii(), "{kind:?} no es ASCII: {icon:?}");
+        }
     }
 }
