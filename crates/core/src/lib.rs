@@ -4,6 +4,7 @@ pub mod audio;
 pub mod audio_source;
 pub mod beat;
 pub mod calibration;
+pub mod client;
 pub mod color;
 pub mod config;
 pub mod device;

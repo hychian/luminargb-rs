@@ -2,10 +2,7 @@
 
 mod daemon;
 
-use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixStream;
 use std::process::ExitCode;
-use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
@@ -85,22 +82,13 @@ enum Cmd {
 }
 
 fn request(req: &Request) -> Result<Response> {
-    let path = socket_path();
-    let mut stream = UnixStream::connect(&path).with_context(|| {
-        format!(
+    lumina_core::client::request(req).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused => anyhow::anyhow!(
             "el daemon de LuminaRGB no está corriendo ({}).\n  Arráncalo con: systemctl --user start luminargb",
-            path.display()
-        )
-    })?;
-    // Los cambios de modo pueden tardar (TuneD).
-    stream.set_read_timeout(Some(Duration::from_secs(60)))?;
-    let mut line = serde_json::to_vec(req)?;
-    line.push(b'\n');
-    stream.write_all(&line)?;
-    let mut reader = BufReader::new(stream);
-    let mut resp = String::new();
-    reader.read_line(&mut resp)?;
-    serde_json::from_str(&resp).context("respuesta inválida del daemon")
+            socket_path().display()
+        ),
+        _ => anyhow::Error::new(e).context("sin respuesta válida del daemon"),
+    })
 }
 
 fn expect_ok(resp: Response) -> Result<()> {
