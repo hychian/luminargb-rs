@@ -315,8 +315,7 @@ impl App {
                     .weak(),
             );
         }
-        let interval = cfg.frame_interval();
-        let step = (self.started.elapsed().as_secs_f64() / interval) as u64;
+        let t = self.started.elapsed().as_secs_f64();
         let inputs = Inputs {
             telemetry: snap.telemetry.clone(),
             minutes_of_day: local_minutes(),
@@ -330,7 +329,7 @@ impl App {
                     [190.0, 14.0],
                     egui::Label::new(RichText::new(&dev.name).small()).truncate(),
                 );
-                let frame = render_device(&cfg, dev, step, &inputs);
+                let frame = render_device(&cfg, dev, t, &inputs);
                 let n = frame.len().max(1) as f32;
                 let (rect, _) = ui
                     .allocate_exact_size(egui::vec2(width.max(100.0), 14.0), egui::Sense::hover());

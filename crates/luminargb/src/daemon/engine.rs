@@ -183,7 +183,8 @@ async fn drive(ctx: &Arc<Ctx>, client: &OpenRgbClient, controllers: Vec<Controll
     );
     set_connected(ctx, true, layouts);
 
-    let mut step: u64 = 0;
+    // Inicio del efecto actual: la animación se calcula por tiempo, no por fotogramas.
+    let mut started = Instant::now();
     let mut last_check = Instant::now();
     let mut last_effect: Option<EffectConfig> = None;
 
@@ -214,7 +215,7 @@ async fn drive(ctx: &Arc<Ctx>, client: &OpenRgbClient, controllers: Vec<Controll
             // Si cambió el efecto, fuerza el reenvío y reinicia la animación.
             if last_effect != Some(cfg) {
                 if last_effect.map(|e| e.kind) != Some(cfg.kind) {
-                    step = 0;
+                    started = Instant::now();
                 }
                 for d in &mut devices {
                     d.last_frame.clear();
@@ -272,6 +273,7 @@ async fn drive(ctx: &Arc<Ctx>, client: &OpenRgbClient, controllers: Vec<Controll
             };
 
             let frame_start = Instant::now();
+            let t = started.elapsed().as_secs_f64();
             for d in &mut devices {
                 let due = d.last_frame.is_empty()
                     || !d.layout.kind.is_smbus()
@@ -279,10 +281,9 @@ async fn drive(ctx: &Arc<Ctx>, client: &OpenRgbClient, controllers: Vec<Controll
                 if !due {
                     continue;
                 }
-                let frame = render_device(&cfg, &d.layout, step, &inputs);
+                let frame = render_device(&cfg, &d.layout, t, &inputs);
                 send(d, frame).await?;
             }
-            step = step.wrapping_add(1);
 
             // Espera al siguiente fotograma, o a que cambie el efecto.
             let mut wait = period.saturating_sub(frame_start.elapsed());

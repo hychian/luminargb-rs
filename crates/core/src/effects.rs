@@ -263,14 +263,14 @@ fn custom_or_default(color: Rgb, sentinel: Rgb, fallback: Rgb) -> Rgb {
 }
 
 /// Calcula el fotograma completo de un dispositivo.
-pub fn render_device(
-    cfg: &EffectConfig,
-    dev: &DeviceLayout,
-    step: u64,
-    inputs: &Inputs,
-) -> Vec<Rgb> {
+///
+/// `t` son los segundos transcurridos desde que empezó el efecto: el resultado no depende
+/// de cuántos fotogramas se hayan calculado antes, así que la velocidad es la misma a 10
+/// o a 60 fps. Los efectos animados avanzan un «paso» cada [`EffectConfig::frame_interval`].
+pub fn render_device(cfg: &EffectConfig, dev: &DeviceLayout, t: f64, inputs: &Inputs) -> Vec<Rgb> {
     let n = dev.leds;
     let di = dev.index;
+    let step = t.max(0.0) / cfg.frame_interval();
     match cfg.kind {
         EffectKind::Static => vec![cfg.primary.with_brightness(cfg.brightness as i32); n],
         EffectKind::Off => vec![Rgb::BLACK; n],
@@ -289,16 +289,16 @@ pub fn render_device(
         EffectKind::CoreMap => core_map(cfg, di, n, &inputs.telemetry.core_loads),
         EffectKind::DualThermo => dual_thermo(cfg, dev, inputs),
         EffectKind::SolarCycle => solar_cycle(cfg, n, inputs.minutes_of_day),
-        EffectKind::BeamngTach => beamng_tach(cfg, dev, step, &inputs.car),
+        EffectKind::BeamngTach => beamng_tach(cfg, dev, t, &inputs.car),
     }
 }
 
 // ---------------------------------------------------------------------------
 // Efectos animados
 
-fn breathe(cfg: &EffectConfig, n: usize, step: u64) -> Vec<Rgb> {
+fn breathe(cfg: &EffectConfig, n: usize, step: f64) -> Vec<Rgb> {
     let speed = cfg.speed as f64 / 100.0;
-    let phase = (step as f64 * 0.05 * speed).sin();
+    let phase = (step * 0.05 * speed).sin();
     let t = (phase + 1.0) / 2.0;
     vec![
         cfg.primary
@@ -308,9 +308,9 @@ fn breathe(cfg: &EffectConfig, n: usize, step: u64) -> Vec<Rgb> {
     ]
 }
 
-fn hyper_rainbow(cfg: &EffectConfig, di: usize, n: usize, step: u64) -> Vec<Rgb> {
+fn hyper_rainbow(cfg: &EffectConfig, di: usize, n: usize, step: f64) -> Vec<Rgb> {
     let speed = (cfg.speed as f64 / 100.0) * 0.03;
-    let base = step as f64 * speed + di as f64 * 0.15;
+    let base = step * speed + di as f64 * 0.15;
     (0..n)
         .map(|i| {
             let hue = (base + i as f64 / n.max(1) as f64).rem_euclid(1.0);
@@ -319,13 +319,13 @@ fn hyper_rainbow(cfg: &EffectConfig, di: usize, n: usize, step: u64) -> Vec<Rgb>
         .collect()
 }
 
-fn lava_flow(cfg: &EffectConfig, di: usize, n: usize, step: u64) -> Vec<Rgb> {
+fn lava_flow(cfg: &EffectConfig, di: usize, n: usize, step: f64) -> Vec<Rgb> {
     let speed = (cfg.speed as f64 / 100.0) * 0.035;
     let vermilion = Rgb::new(255, 24, 0);
     let orange = Rgb::new(255, 102, 0);
     let amber = Rgb::new(255, 190, 20);
     let crust = Rgb::new(32, 6, 2);
-    let s = step as f64;
+    let s = step;
     (0..n)
         .map(|i| {
             let fi = i as f64;
@@ -352,7 +352,9 @@ fn hash64(mut x: u64) -> u64 {
     x ^ (x >> 31)
 }
 
-fn electric_lightning(cfg: &EffectConfig, di: usize, n: usize, step: u64) -> Vec<Rgb> {
+fn electric_lightning(cfg: &EffectConfig, di: usize, n: usize, step: f64) -> Vec<Rgb> {
+    // Efecto discreto: paso entero (el épsilon evita que 3,0 se convierta en 2,999…).
+    let step = (step + 1e-6).floor() as u64;
     let period = (30 - (cfg.speed as f64 / 4.0) as i64).max(5) as u64;
     let cycle = (step + di as u64 * 3) % period;
     let strike = cycle < 3;
@@ -384,14 +386,14 @@ fn electric_lightning(cfg: &EffectConfig, di: usize, n: usize, step: u64) -> Vec
         .collect()
 }
 
-fn neon_horizon(cfg: &EffectConfig, di: usize, n: usize, step: u64) -> Vec<Rgb> {
+fn neon_horizon(cfg: &EffectConfig, di: usize, n: usize, step: f64) -> Vec<Rgb> {
     let speed = (cfg.speed as f64 / 100.0) * 0.14;
     let night = Rgb::new(10, 4, 24);
     let beam_a = custom_or_default(cfg.primary, DEFAULT_PRIMARY, Rgb::new(0, 245, 212));
     let beam_b = custom_or_default(cfg.secondary, DEFAULT_SECONDARY, Rgb::new(247, 37, 133));
     let clash = Rgb::new(240, 220, 255);
     let span = n.max(1) as f64;
-    let s = step as f64;
+    let s = step;
     let pos_a = (s * speed + di as f64 * 1.7).rem_euclid(span);
     let pos_b = span - 1.0 - (s * speed * 1.15 + di as f64 * 2.1).rem_euclid(span);
     (0..n)
@@ -408,13 +410,13 @@ fn neon_horizon(cfg: &EffectConfig, di: usize, n: usize, step: u64) -> Vec<Rgb> 
         .collect()
 }
 
-fn aurora_borealis(cfg: &EffectConfig, di: usize, n: usize, step: u64) -> Vec<Rgb> {
+fn aurora_borealis(cfg: &EffectConfig, di: usize, n: usize, step: f64) -> Vec<Rgb> {
     let speed = (cfg.speed as f64 / 100.0) * 0.04;
     let sky = Rgb::new(4, 14, 28);
     let green = custom_or_default(cfg.primary, DEFAULT_PRIMARY, Rgb::new(16, 245, 140));
     let cyan = Rgb::new(0, 205, 255);
     let violet = custom_or_default(cfg.secondary, DEFAULT_SECONDARY, Rgb::new(140, 20, 255));
-    let s = step as f64;
+    let s = step;
     (0..n)
         .map(|i| {
             let fi = i as f64;
@@ -491,14 +493,19 @@ fn tach_color(frac: f64) -> Rgb {
     }
 }
 
-fn beamng_tach(cfg: &EffectConfig, dev: &DeviceLayout, step: u64, car: &CarState) -> Vec<Rgb> {
+/// Parpadeo a `hz` (mitad encendido, mitad apagado) en tiempo real.
+fn blink(t: f64, hz: f64) -> bool {
+    (t * hz).rem_euclid(1.0) < 0.5
+}
+
+fn beamng_tach(cfg: &EffectConfig, dev: &DeviceLayout, t: f64, car: &CarState) -> Vec<Rgb> {
     let n = dev.leds;
     let b = cfg.brightness as i32;
     if !car.live {
         return vec![cfg.primary.scale(0.15).with_brightness(b); n];
     }
     if car.shift {
-        let c = if step % 6 < 3 {
+        let c = if blink(t, 5.0) {
             cfg.secondary
         } else {
             Rgb::BLACK
@@ -517,7 +524,7 @@ fn beamng_tach(cfg: &EffectConfig, dev: &DeviceLayout, step: u64, car: &CarState
                 .collect()
         }
         DeviceKind::Motherboard => {
-            let c = if (car.abs || car.tc) && step % 4 < 2 {
+            let c = if (car.abs || car.tc) && blink(t, 7.5) {
                 Rgb::new(255, 128, 0)
             } else {
                 Rgb::new(255, 0, 0).scale(0.1 + 0.9 * car.brake as f64)
@@ -653,13 +660,13 @@ mod tests {
                 ..Default::default()
             };
             for leds in [0, 1, 8, 30, 132] {
-                let f = render_device(&cfg, &dev(2, leds), 123, &inputs);
+                let f = render_device(&cfg, &dev(2, leds), 4.1, &inputs);
                 assert_eq!(f.len(), leds, "{kind:?} con {leds} LEDs");
             }
         }
     }
 
-    fn beamng(kind: DeviceKind, leds: usize, car: CarState, step: u64) -> Vec<Rgb> {
+    fn beamng(kind: DeviceKind, leds: usize, car: CarState, t: f64) -> Vec<Rgb> {
         let cfg = EffectConfig {
             kind: EffectKind::BeamngTach,
             primary: Rgb::new(0, 255, 102),
@@ -674,7 +681,7 @@ mod tests {
             car,
             ..Default::default()
         };
-        render_device(&cfg, &d, step, &inputs)
+        render_device(&cfg, &d, t, &inputs)
     }
 
     fn live(rpm_frac: f32) -> CarState {
@@ -687,19 +694,19 @@ mod tests {
 
     #[test]
     fn beamng_idle_dim() {
-        let f = beamng(DeviceKind::Dram, 10, CarState::default(), 0);
+        let f = beamng(DeviceKind::Dram, 10, CarState::default(), 0.0);
         let want = Rgb::new(0, 255, 102).scale(0.15);
         assert!(f.iter().all(|&c| c == want), "{f:?}");
     }
 
     #[test]
     fn beamng_bar_fills() {
-        let f = beamng(DeviceKind::Dram, 10, live(0.5), 0);
+        let f = beamng(DeviceKind::Dram, 10, live(0.5), 0.0);
         let dim = |c: Rgb| c.r as u32 + c.g as u32 + c.b as u32;
         assert!(f[..5].iter().all(|&c| dim(c) > 150), "{f:?}");
         assert!(f[5..].iter().all(|&c| dim(c) < 40), "{f:?}");
         // Abajo verde, arriba más rojo.
-        let full = beamng(DeviceKind::Dram, 10, live(1.0), 0);
+        let full = beamng(DeviceKind::Dram, 10, live(1.0), 0.0);
         assert!(full[0].g > full[0].r && full[9].r > full[9].g, "{full:?}");
     }
 
@@ -710,12 +717,12 @@ mod tests {
             ..live(0.95)
         };
         assert!(
-            beamng(DeviceKind::Keyboard, 4, car, 0)
+            beamng(DeviceKind::Keyboard, 4, car, 0.0)
                 .iter()
                 .all(|&c| c == Rgb::WHITE)
         );
         assert!(
-            beamng(DeviceKind::Keyboard, 4, car, 3)
+            beamng(DeviceKind::Keyboard, 4, car, 0.15)
                 .iter()
                 .all(|&c| c == Rgb::BLACK)
         );
@@ -727,9 +734,9 @@ mod tests {
             brake: 1.0,
             ..live(0.3)
         };
-        let f = beamng(DeviceKind::Motherboard, 6, car, 0);
+        let f = beamng(DeviceKind::Motherboard, 6, car, 0.0);
         assert!(f.iter().all(|c| c.r > 200 && c.g < 30), "{f:?}");
-        let soft = beamng(DeviceKind::Motherboard, 6, live(0.3), 0);
+        let soft = beamng(DeviceKind::Motherboard, 6, live(0.3), 0.0);
         assert!(soft[0].r < 60, "{soft:?}");
     }
 
@@ -740,16 +747,16 @@ mod tests {
             brake: 1.0,
             ..live(0.3)
         };
-        let on = beamng(DeviceKind::Motherboard, 2, car, 0);
+        let on = beamng(DeviceKind::Motherboard, 2, car, 0.0);
         assert_eq!(on[0], Rgb::new(255, 128, 0));
-        let off = beamng(DeviceKind::Motherboard, 2, car, 2);
+        let off = beamng(DeviceKind::Motherboard, 2, car, 0.1);
         assert!(off[0].r > 200 && off[0].g < 30);
     }
 
     #[test]
     fn beamng_keyboard_follows_rpm() {
-        let low = beamng(DeviceKind::Keyboard, 3, live(0.1), 0);
-        let high = beamng(DeviceKind::Keyboard, 3, live(1.0), 0);
+        let low = beamng(DeviceKind::Keyboard, 3, live(0.1), 0.0);
+        let high = beamng(DeviceKind::Keyboard, 3, live(1.0), 0.0);
         assert!(low[0].g > low[0].r && high[0].r > high[0].g);
         assert!(low.iter().all(|&c| c == low[0]));
     }
@@ -793,7 +800,7 @@ mod tests {
             kind: EffectKind::DualThermo,
             ..Default::default()
         };
-        let f = render_device(&cfg, &d, 0, &inputs);
+        let f = render_device(&cfg, &d, 0.0, &inputs);
         assert_eq!(f[0], thermal_color(30.0));
         assert_eq!(f[4], thermal_color(90.0));
     }
