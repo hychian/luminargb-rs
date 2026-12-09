@@ -155,6 +155,8 @@ fn render_segment(seg: &Segment, dev: &DeviceLayout, t: f64, inputs: &Inputs) ->
         leds: len,
         zones,
         location: dev.location.clone(),
+        kind_index: dev.kind_index,
+        kind_count: dev.kind_count,
     };
     render_device(&seg.effect, &virtual_dev, t, inputs)
 }
@@ -264,6 +266,7 @@ mod tests {
                 })
                 .collect(),
             location: String::new(),
+            ..Default::default()
         }
     }
 

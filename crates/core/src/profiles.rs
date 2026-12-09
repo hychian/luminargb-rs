@@ -6,8 +6,8 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::color::Rgb;
-use crate::effects::{EffectConfig, EffectKind};
-use crate::scene::Layer;
+use crate::effects::{AudioOptions, DeviceKind, EffectConfig, EffectKind};
+use crate::scene::{Layer, Target};
 
 pub const DEFAULT_TRANSITION_MS: u32 = 300;
 
@@ -69,6 +69,7 @@ fn fx(
         speed,
         brightness,
         sensitivity: 50,
+        audio: d.audio,
     }
 }
 
@@ -128,6 +129,33 @@ pub fn builtin_profiles() -> Vec<Profile> {
                 ..fx(AudioSpectrum, Some("#00f0ff"), Some("#ff0055"), 50, 100)
             },
         ),
+        Profile {
+            layers: vec![Layer {
+                target: Target::Kind {
+                    kind: DeviceKind::Dram,
+                },
+                effect: EffectConfig {
+                    sensitivity: 60,
+                    audio: AudioOptions {
+                        smoothing: 0.4,
+                        ..AudioOptions::default()
+                    },
+                    ..fx(AudioEqualizer, Some("#00ff66"), Some("#ff0033"), 50, 100)
+                },
+            }],
+            ..p(
+                "Ecualizador RAM",
+                "Cada módulo de RAM es una barra del ecualizador; el resto, espectro en espejo.",
+                EffectConfig {
+                    sensitivity: 60,
+                    audio: AudioOptions {
+                        mirror: true,
+                        ..AudioOptions::default()
+                    },
+                    ..fx(AudioSpectrum, Some("#00f0ff"), Some("#ff0055"), 50, 100)
+                },
+            )
+        },
         p(
             "Audio Pulso",
             "Toda la PC late con los graves de la música.",

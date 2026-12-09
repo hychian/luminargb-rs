@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
 use lumina_core::Rgb;
-use lumina_core::device::{assign_ids, layout_signature};
+use lumina_core::device::{assign_ids, layout_signature, set_kind_positions};
 use lumina_core::effects::{
     DeviceKind, DeviceLayout, EffectConfig, EffectKind, Inputs, ZoneLayout,
 };
@@ -59,7 +59,7 @@ fn layouts(controllers: &[Controller]) -> Vec<DeviceLayout> {
             c.location(),
         )
     }));
-    controllers
+    let mut out = controllers
         .iter()
         .zip(ids)
         .enumerate()
@@ -77,8 +77,12 @@ fn layouts(controllers: &[Controller]) -> Vec<DeviceLayout> {
                 })
                 .collect(),
             location: c.location().trim().to_string(),
+            kind_index: 0,
+            kind_count: 0,
         })
-        .collect()
+        .collect::<Vec<_>>();
+    set_kind_positions(&mut out);
+    out
 }
 
 /// Firma de la lista actual de OpenRGB (0 si no se puede leer).

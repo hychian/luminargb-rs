@@ -102,6 +102,25 @@ pub fn assign_ids<'a>(
         .collect()
 }
 
+/// Rellena `kind_index` y `kind_count`: posición entre los del mismo tipo, en orden de id.
+/// Para la RAM el id lleva la dirección I²C, así que el orden de las columnas no depende de
+/// cómo los detecte OpenRGB.
+pub fn set_kind_positions(devices: &mut [DeviceLayout]) {
+    let mut kinds: Vec<DeviceKind> = devices.iter().map(|d| d.kind).collect();
+    kinds.dedup();
+    for kind in kinds {
+        let mut same: Vec<usize> = (0..devices.len())
+            .filter(|&i| devices[i].kind == kind)
+            .collect();
+        same.sort_by(|&a, &b| devices[a].id.cmp(&devices[b].id));
+        let count = same.len();
+        for (pos, i) in same.into_iter().enumerate() {
+            devices[i].kind_index = pos;
+            devices[i].kind_count = count;
+        }
+    }
+}
+
 /// Huella de la lista de dispositivos: cambia si aparece, desaparece o se reconecta alguno
 /// (la ubicación `/dev/hidrawN` de un USB cambia al reconectarlo) o si cambia su nº de LEDs.
 pub fn layout_signature(devices: &[DeviceLayout]) -> u64 {
@@ -210,5 +229,30 @@ mod tests {
     fn device_id_serializes_as_plain_string() {
         let id = DeviceId("dram:x:i2c-0x58".into());
         assert_eq!(serde_json::to_string(&id).unwrap(), r#""dram:x:i2c-0x58""#);
+    }
+
+    #[test]
+    fn kind_positions_follow_id_order() {
+        let mut d = vec![
+            DeviceLayout {
+                kind: DeviceKind::Dram,
+                id: DeviceId("dram:r:i2c-0x5a".into()),
+                ..Default::default()
+            },
+            DeviceLayout {
+                kind: DeviceKind::Keyboard,
+                id: DeviceId("keyboard:k:0".into()),
+                ..Default::default()
+            },
+            DeviceLayout {
+                kind: DeviceKind::Dram,
+                id: DeviceId("dram:r:i2c-0x58".into()),
+                ..Default::default()
+            },
+        ];
+        set_kind_positions(&mut d);
+        assert_eq!((d[0].kind_index, d[0].kind_count), (1, 2));
+        assert_eq!((d[2].kind_index, d[2].kind_count), (0, 2));
+        assert_eq!((d[1].kind_index, d[1].kind_count), (0, 1));
     }
 }

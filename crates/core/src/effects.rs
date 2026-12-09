@@ -30,10 +30,11 @@ pub enum EffectKind {
     DualThermo,
     SolarCycle,
     BeamngTach,
+    AudioEqualizer,
 }
 
 impl EffectKind {
-    pub const ALL: [EffectKind; 16] = [
+    pub const ALL: [EffectKind; 17] = [
         EffectKind::Static,
         EffectKind::Off,
         EffectKind::Breathe,
@@ -50,6 +51,7 @@ impl EffectKind {
         EffectKind::DualThermo,
         EffectKind::SolarCycle,
         EffectKind::BeamngTach,
+        EffectKind::AudioEqualizer,
     ];
 
     pub fn label(self) -> &'static str {
@@ -70,6 +72,7 @@ impl EffectKind {
             EffectKind::DualThermo => "Termómetro doble",
             EffectKind::SolarCycle => "Ciclo solar",
             EffectKind::BeamngTach => "BeamNG · tacómetro",
+            EffectKind::AudioEqualizer => "Audio · ecualizador",
         }
     }
 
@@ -91,11 +94,15 @@ impl EffectKind {
             EffectKind::DualThermo => "🌡️",
             EffectKind::SolarCycle => "🌅",
             EffectKind::BeamngTach => "🏎️",
+            EffectKind::AudioEqualizer => "📶",
         }
     }
 
     pub fn needs_audio(self) -> bool {
-        matches!(self, EffectKind::AudioSpectrum | EffectKind::AudioPulse)
+        matches!(
+            self,
+            EffectKind::AudioSpectrum | EffectKind::AudioPulse | EffectKind::AudioEqualizer
+        )
     }
 
     /// Efectos que usan la telemetría OutGauge de un juego de coches.
@@ -141,6 +148,52 @@ impl EffectKind {
     }
 }
 
+/// Desde dónde crecen las barras de los efectos de audio.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BarOrigin {
+    #[default]
+    Bottom,
+    Center,
+    Top,
+}
+
+/// Opciones de los efectos de audio (ecualizador y espectro).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AudioOptions {
+    pub origin: BarOrigin,
+    /// Solo se enciende la punta de cada barra.
+    pub hollow: bool,
+    /// Línea tenue en el origen cuando no suena nada.
+    pub idle_line: bool,
+    /// Espectro en espejo: graves en el centro y agudos hacia los extremos.
+    pub mirror: bool,
+    /// Ecualizador en estéreo: la primera mitad de columnas es el canal izquierdo.
+    pub stereo: bool,
+    /// Invierte el orden de las columnas (según cómo estén montados los módulos).
+    pub reverse: bool,
+    /// Suavizado entre bandas vecinas (0 = ninguno, 1 = máximo).
+    pub smoothing: f32,
+    /// El LED 0 del dispositivo está arriba.
+    pub led0_top: bool,
+}
+
+impl Default for AudioOptions {
+    fn default() -> Self {
+        Self {
+            origin: BarOrigin::Bottom,
+            hollow: false,
+            idle_line: true,
+            mirror: false,
+            stereo: false,
+            reverse: false,
+            smoothing: 0.0,
+            led0_top: false,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct EffectConfig {
@@ -153,6 +206,8 @@ pub struct EffectConfig {
     pub brightness: u8,
     /// 1–100, solo para efectos de audio.
     pub sensitivity: u8,
+    /// Opciones de los efectos de audio.
+    pub audio: AudioOptions,
 }
 
 impl Default for EffectConfig {
@@ -164,6 +219,7 @@ impl Default for EffectConfig {
             speed: 50,
             brightness: 100,
             sensitivity: 50,
+            audio: AudioOptions::default(),
         }
     }
 }
@@ -254,6 +310,12 @@ pub struct DeviceLayout {
     /// Ubicación según OpenRGB (`HID: /dev/hidraw0`, `I2C: …, address 0x58`).
     #[serde(default)]
     pub location: String,
+    /// Posición entre los dispositivos del mismo tipo y cuántos hay (los 4 módulos de RAM
+    /// son las columnas 0–3 del ecualizador).
+    #[serde(default)]
+    pub kind_index: usize,
+    #[serde(default)]
+    pub kind_count: usize,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -329,6 +391,7 @@ pub fn render_device(cfg: &EffectConfig, dev: &DeviceLayout, t: f64, inputs: &In
         EffectKind::DualThermo => dual_thermo(cfg, dev, inputs),
         EffectKind::SolarCycle => solar_cycle(cfg, n, inputs.minutes_of_day),
         EffectKind::BeamngTach => beamng_tach(cfg, dev, t, &inputs.car),
+        EffectKind::AudioEqualizer => audio_equalizer(cfg, dev, &inputs.audio),
     }
 }
 
@@ -493,6 +556,12 @@ fn audio_spectrum(cfg: &EffectConfig, n: usize, audio: &AudioLevels) -> Vec<Rgb>
             } else {
                 0.0
             };
+            // En espejo, graves en el centro y agudos hacia los dos extremos.
+            let pos = if cfg.audio.mirror {
+                ((pos - 0.5).abs() * 2.0).min(1.0)
+            } else {
+                pos
+            };
             let band = ((pos * AUDIO_BANDS as f64) as usize).min(AUDIO_BANDS - 1);
             let level = (audio.bands[band] as f64 * gain).clamp(0.0, 1.0);
             let base = cfg.primary.lerp(cfg.secondary, pos);
@@ -500,6 +569,127 @@ fn audio_spectrum(cfg: &EffectConfig, n: usize, audio: &AudioLevels) -> Vec<Rgb>
                 .with_brightness(cfg.brightness as i32)
         })
         .collect()
+}
+
+/// Suavizado «monstercat»: cada banda arrastra a sus vecinas con un factor que decae
+/// con la distancia.
+pub fn monstercat(bands: &[f32], amount: f32) -> Vec<f32> {
+    let k = amount.clamp(0.0, 1.0) * 0.85;
+    if k <= 0.0 {
+        return bands.to_vec();
+    }
+    (0..bands.len())
+        .map(|i| {
+            bands
+                .iter()
+                .enumerate()
+                .map(|(j, &b)| b * k.powi((i as i32 - j as i32).abs()))
+                .fold(bands[i], f32::max)
+        })
+        .collect()
+}
+
+/// Barra vertical de `n` LEDs para un nivel 0–1. El color va de `primary` (abajo) a
+/// `secondary` (arriba).
+fn vertical_bar(cfg: &EffectConfig, n: usize, level: f64) -> Vec<Rgb> {
+    let o = cfg.audio;
+    let b = cfg.brightness as i32;
+    let mut out = vec![Rgb::BLACK; n];
+    if n == 0 {
+        return out;
+    }
+    // Posición visual p (0 = abajo) → índice de LED.
+    let idx = |p: usize| if o.led0_top { n - 1 - p } else { p };
+    let color = |p: usize| {
+        cfg.primary
+            .lerp(cfg.secondary, p as f64 / (n - 1).max(1) as f64)
+            .with_brightness(b)
+    };
+    let level = level.clamp(0.0, 1.0);
+    let lit: Vec<usize> = match o.origin {
+        BarOrigin::Bottom | BarOrigin::Top => {
+            let h = (level * n as f64).round() as usize;
+            let ps: Vec<usize> = (0..h).collect();
+            if o.origin == BarOrigin::Top {
+                ps.into_iter().map(|p| n - 1 - p).collect()
+            } else {
+                ps
+            }
+        }
+        BarOrigin::Center => {
+            let half = (level * n as f64 / 2.0).round() as usize;
+            let c = n / 2;
+            (0..n)
+                .filter(|&p| {
+                    let d = if p >= c { p - c } else { c - 1 - p };
+                    d < half
+                })
+                .collect()
+        }
+    };
+    if lit.is_empty() {
+        if o.idle_line {
+            let p = match o.origin {
+                BarOrigin::Bottom => 0,
+                BarOrigin::Top => n - 1,
+                BarOrigin::Center => n / 2,
+            };
+            out[idx(p)] = cfg.primary.scale(0.15).with_brightness(b);
+        }
+        return out;
+    }
+    if o.hollow {
+        // Solo la punta (o las dos puntas si crece desde el centro).
+        let tips: Vec<usize> = match o.origin {
+            BarOrigin::Bottom => vec![*lit.iter().max().unwrap_or(&0)],
+            BarOrigin::Top => vec![*lit.iter().min().unwrap_or(&0)],
+            BarOrigin::Center => vec![
+                *lit.iter().min().unwrap_or(&0),
+                *lit.iter().max().unwrap_or(&0),
+            ],
+        };
+        for p in tips {
+            out[idx(p)] = color(p);
+        }
+    } else {
+        for p in lit {
+            out[idx(p)] = color(p);
+        }
+    }
+    out
+}
+
+/// Ecualizador: cada dispositivo de un grupo (los módulos de RAM) es una columna con su
+/// franja de frecuencias. En un dispositivo suelto (teclado, alfombrilla) hace de espectro.
+fn audio_equalizer(cfg: &EffectConfig, dev: &DeviceLayout, audio: &AudioLevels) -> Vec<Rgb> {
+    let o = cfg.audio;
+    let gain = 0.5 + cfg.sensitivity as f64 / 100.0;
+    let cols = dev.kind_count.max(1);
+    if cols == 1 {
+        return audio_spectrum(cfg, dev.leds, audio);
+    }
+    let mut col = dev.kind_index.min(cols - 1);
+    if o.reverse {
+        col = cols - 1 - col;
+    }
+    // En estéreo, cada mitad de columnas recorre todo el espectro de su canal.
+    let (bands, col, cols) = if o.stereo && cols >= 2 {
+        let half = cols / 2;
+        if col < half {
+            (audio.left, col, half)
+        } else {
+            (audio.right, col - half, cols - half)
+        }
+    } else {
+        (audio.bands, col, cols)
+    };
+    let bands = monstercat(&bands, o.smoothing);
+    let lo = col * AUDIO_BANDS / cols;
+    let hi = ((col + 1) * AUDIO_BANDS / cols)
+        .max(lo + 1)
+        .min(AUDIO_BANDS);
+    let level = bands[lo..hi].iter().copied().fold(0.0_f32, f32::max) as f64 * gain;
+    vertical_bar(cfg, dev.leds, level)
 }
 
 fn audio_pulse(cfg: &EffectConfig, di: usize, n: usize, audio: &AudioLevels) -> Vec<Rgb> {
@@ -894,5 +1084,217 @@ mod tests {
         let (k_noon, b_noon) = solar_profile(60.0 * 12.0);
         assert!(k_night < 2000.0 && b_night < 0.5);
         assert!(k_noon > 5000.0 && (b_noon - 1.0).abs() < 1e-9);
+    }
+
+    fn ram(col: usize, cols: usize) -> DeviceLayout {
+        DeviceLayout {
+            kind: DeviceKind::Dram,
+            leds: 10,
+            kind_index: col,
+            kind_count: cols,
+            ..Default::default()
+        }
+    }
+
+    fn eq_cfg(audio: AudioOptions) -> EffectConfig {
+        EffectConfig {
+            kind: EffectKind::AudioEqualizer,
+            primary: Rgb::new(0, 255, 0),
+            secondary: Rgb::new(255, 0, 0),
+            sensitivity: 50, // ganancia 1,0
+            audio,
+            ..Default::default()
+        }
+    }
+
+    fn eq(cfg: &EffectConfig, dev: &DeviceLayout, audio: AudioLevels) -> Vec<Rgb> {
+        let inputs = Inputs {
+            audio,
+            ..Default::default()
+        };
+        render_device(cfg, dev, 0.0, &inputs)
+    }
+
+    fn lit(f: &[Rgb]) -> Vec<bool> {
+        f.iter().map(|&c| c != Rgb::BLACK).collect()
+    }
+
+    #[test]
+    fn bar_height_from_level() {
+        let mut a = AudioLevels::default();
+        a.bands[0] = 0.5; // primera columna: bandas 0–3
+        let f = eq(&eq_cfg(AudioOptions::default()), &ram(0, 4), a);
+        assert_eq!(
+            lit(&f),
+            [
+                true, true, true, true, true, false, false, false, false, false
+            ]
+        );
+        // Abajo verde (primary), arriba más rojo.
+        assert!(f[0].g > f[0].r && f[4].r > 0, "{f:?}");
+        // Con el LED 0 arriba, la barra se dibuja al revés.
+        let top = eq_cfg(AudioOptions {
+            led0_top: true,
+            ..Default::default()
+        });
+        let f = eq(&top, &ram(0, 4), a);
+        assert_eq!(
+            lit(&f),
+            [
+                false, false, false, false, false, true, true, true, true, true
+            ]
+        );
+    }
+
+    #[test]
+    fn hollow_only_tip() {
+        let mut a = AudioLevels::default();
+        a.bands[0] = 0.5;
+        let cfg = eq_cfg(AudioOptions {
+            hollow: true,
+            ..Default::default()
+        });
+        assert_eq!(
+            lit(&eq(&cfg, &ram(0, 4), a)),
+            [
+                false, false, false, false, true, false, false, false, false, false
+            ]
+        );
+    }
+
+    #[test]
+    fn center_origin_grows_both_ways() {
+        let mut a = AudioLevels::default();
+        a.bands[0] = 0.4; // 2 LEDs por lado
+        let cfg = eq_cfg(AudioOptions {
+            origin: BarOrigin::Center,
+            ..Default::default()
+        });
+        assert_eq!(
+            lit(&eq(&cfg, &ram(0, 4), a)),
+            [
+                false, false, false, true, true, true, true, false, false, false
+            ]
+        );
+    }
+
+    #[test]
+    fn silence_decays_to_idle() {
+        let f = eq(
+            &eq_cfg(AudioOptions::default()),
+            &ram(2, 4),
+            AudioLevels::default(),
+        );
+        assert_eq!(
+            lit(&f),
+            [
+                true, false, false, false, false, false, false, false, false, false
+            ]
+        );
+        assert!(f[0].g < 60, "línea tenue: {f:?}");
+        let none = eq_cfg(AudioOptions {
+            idle_line: false,
+            ..Default::default()
+        });
+        assert!(
+            lit(&eq(&none, &ram(2, 4), AudioLevels::default()))
+                .iter()
+                .all(|l| !l)
+        );
+    }
+
+    #[test]
+    fn columns_take_their_band_group_and_reverse() {
+        let mut a = AudioLevels::default();
+        a.bands[15] = 1.0; // solo agudos → última columna
+        let cfg = eq_cfg(AudioOptions::default());
+        assert!(lit(&eq(&cfg, &ram(3, 4), a)).iter().all(|&l| l));
+        assert_eq!(
+            lit(&eq(&cfg, &ram(0, 4), a)).iter().filter(|&&l| l).count(),
+            1
+        );
+        let rev = eq_cfg(AudioOptions {
+            reverse: true,
+            ..Default::default()
+        });
+        assert!(lit(&eq(&rev, &ram(0, 4), a)).iter().all(|&l| l));
+    }
+
+    #[test]
+    fn stereo_splits_channels() {
+        let mut a = AudioLevels::default();
+        a.left[0] = 1.0; // graves solo a la izquierda
+        let cfg = eq_cfg(AudioOptions {
+            stereo: true,
+            ..Default::default()
+        });
+        assert!(
+            lit(&eq(&cfg, &ram(0, 4), a)).iter().all(|&l| l),
+            "izquierda, graves"
+        );
+        assert_eq!(
+            lit(&eq(&cfg, &ram(2, 4), a)).iter().filter(|&&l| l).count(),
+            1,
+            "derecha, graves"
+        );
+    }
+
+    #[test]
+    fn single_device_falls_back_to_spectrum() {
+        let a = AudioLevels {
+            bands: [0.8; AUDIO_BANDS],
+            ..Default::default()
+        };
+        let kb = DeviceLayout {
+            kind: DeviceKind::Keyboard,
+            leds: 20,
+            kind_index: 0,
+            kind_count: 1,
+            ..Default::default()
+        };
+        let f = eq(&eq_cfg(AudioOptions::default()), &kb, a);
+        assert_eq!(f.len(), 20);
+        assert!(f.iter().all(|&c| c != Rgb::BLACK));
+    }
+
+    #[test]
+    fn mirror_symmetric() {
+        let mut a = AudioLevels::default();
+        for (i, b) in a.bands.iter_mut().enumerate() {
+            *b = i as f32 / 15.0;
+        }
+        let cfg = EffectConfig {
+            kind: EffectKind::AudioSpectrum,
+            audio: AudioOptions {
+                mirror: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let d = DeviceLayout {
+            kind: DeviceKind::Mousemat,
+            leds: 19,
+            ..Default::default()
+        };
+        let inputs = Inputs {
+            audio: a,
+            ..Default::default()
+        };
+        let f = render_device(&cfg, &d, 0.0, &inputs);
+        for i in 0..19 {
+            assert_eq!(f[i], f[18 - i], "LED {i}");
+        }
+        // Graves (centro) más apagados que agudos (extremos) con este espectro creciente.
+        let sum = |c: Rgb| c.r as u32 + c.g as u32 + c.b as u32;
+        assert!(sum(f[9]) < sum(f[0]));
+    }
+
+    #[test]
+    fn monstercat_spreads_peaks() {
+        let mut b = [0.0_f32; 5];
+        b[2] = 1.0;
+        let m = monstercat(&b, 1.0);
+        assert!(m[1] > 0.5 && m[3] > 0.5 && m[0] > 0.5 * m[1] * 0.9);
+        assert_eq!(monstercat(&b, 0.0), b.to_vec());
     }
 }
