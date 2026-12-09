@@ -188,7 +188,7 @@ impl App {
                 ui.label(RichText::new(title).small().weak());
                 for p in list {
                     ui.horizontal(|ui| {
-                        let label = format!("{} {}", p.profile.effect.kind.icon(), p.profile.name);
+                        let label = format!("{} {}", p.profile.effect.kind.label(), p.profile.name);
                         let resp = ui
                             .selectable_label(p.profile.name.eq_ignore_ascii_case(active), label)
                             .on_hover_text(&p.profile.description);
@@ -227,15 +227,11 @@ impl App {
             .show(ui, |ui| {
                 ui.label("Tipo");
                 egui::ComboBox::from_id_salt("kind")
-                    .selected_text(format!("{} {}", d.kind.icon(), d.kind.label()))
+                    .selected_text(d.kind.label())
                     .width(220.0)
                     .show_ui(ui, |ui| {
                         for k in EffectKind::ALL {
-                            ui.selectable_value(
-                                &mut d.kind,
-                                k,
-                                format!("{} {}", k.icon(), k.label()),
-                            );
+                            ui.selectable_value(&mut d.kind, k, k.label());
                         }
                     });
                 ui.end_row();

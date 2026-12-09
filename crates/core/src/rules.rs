@@ -141,9 +141,25 @@ fn parse_hhmm(part: &str) -> Option<u32> {
     Some(hours * 60 + minutes)
 }
 
-fn parse_time_range(range: &str) -> Option<(u32, u32)> {
+pub(crate) fn parse_time_range(range: &str) -> Option<(u32, u32)> {
     let (start_s, end_s) = range.split_once('-')?;
     Some((parse_hhmm(start_s)?, parse_hhmm(end_s)?))
+}
+
+/// Comprueba si `minutes_of_day` cae dentro de la franja `"HH:MM-HH:MM"` (inicio incluido,
+/// fin excluido; admite cruce de medianoche).
+pub(crate) fn in_time_range(range: &str, minutes_of_day: u32) -> bool {
+    let Some((start, end)) = parse_time_range(range) else {
+        return false;
+    };
+    if minutes_of_day >= 24 * 60 {
+        return false;
+    }
+    if start <= end {
+        minutes_of_day >= start && minutes_of_day < end
+    } else {
+        minutes_of_day >= start || minutes_of_day < end
+    }
 }
 
 /// Comprueba si una condición `Trigger` se cumple con los sensores actuales.
@@ -159,20 +175,7 @@ pub fn trigger_matches(t: &Trigger, i: &RuleInputs) -> bool {
         Trigger::Idle(secs) => i.idle_secs >= *secs,
         Trigger::ScreenOff => i.screen_off,
         Trigger::PowerMode(mode) => i.power_mode == Some(*mode),
-        Trigger::TimeRange(range) => {
-            let Some((start, end)) = parse_time_range(range) else {
-                return false;
-            };
-            if i.minutes_of_day >= 24 * 60 {
-                return false;
-            }
-            let now = i.minutes_of_day;
-            if start <= end {
-                now >= start && now < end
-            } else {
-                now >= start || now < end
-            }
-        }
+        Trigger::TimeRange(range) => in_time_range(range, i.minutes_of_day),
     }
 }
 

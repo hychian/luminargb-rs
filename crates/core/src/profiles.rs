@@ -115,12 +115,12 @@ pub fn builtin_profiles() -> Vec<Profile> {
         p(
             "Thermal Sentinel",
             "Color según la temperatura del Ryzen en tiempo real.",
-            fx(ThermalReactive, Some("#10b981"), Some("#ef4444"), 50, 90),
+            fx(DualThermo, Some("#10b981"), Some("#ef4444"), 50, 90),
         ),
         p(
             "Pulso de Carga",
             "Barra de progreso con la carga de la CPU.",
-            fx(LoadReactive, Some("#00f0ff"), Some("#0f172a"), 50, 90),
+            fx(CoreMap, Some("#00f0ff"), Some("#0f172a"), 50, 90),
         ),
         p(
             "Audio Espectro",

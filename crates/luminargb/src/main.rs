@@ -179,9 +179,8 @@ fn print_status(s: &Snapshot) {
     println!(" Modo de energía: {}", s.power.mode.label());
     println!("{}", "-".repeat(64));
     println!(
-        " Perfil: {}  ({} {}, brillo {}%, velocidad {}%)",
+        " Perfil: {}  ({}, brillo {}%, velocidad {}%)",
         s.profile_name,
-        s.effect.kind.icon(),
         s.effect.kind.label(),
         s.effect.brightness,
         s.effect.speed
@@ -473,12 +472,7 @@ fn run_cli(cmd: Cmd) -> Result<()> {
             Response::Profiles { profiles } => {
                 for p in profiles {
                     let tag = if p.builtin { "" } else { "  (propio)" };
-                    println!(
-                        " {} {:<20} {}{tag}",
-                        p.profile.effect.kind.icon(),
-                        p.profile.name,
-                        p.profile.description
-                    );
+                    println!(" {:<20} {}{tag}", p.profile.name, p.profile.description);
                 }
             }
             other => bail!("respuesta inesperada: {other:?}"),
