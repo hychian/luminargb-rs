@@ -8,6 +8,7 @@ pub mod color;
 pub mod config;
 pub mod device;
 pub mod effects;
+pub mod events;
 pub mod fans;
 pub mod ipc;
 pub mod outgauge;

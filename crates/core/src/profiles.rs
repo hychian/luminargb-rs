@@ -70,6 +70,7 @@ fn fx(
         brightness,
         sensitivity: 50,
         audio: d.audio,
+        progress: 0,
     }
 }
 

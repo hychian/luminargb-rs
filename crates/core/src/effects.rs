@@ -35,10 +35,11 @@ pub enum EffectKind {
     AudioEqualizer,
     Fire,
     Rain,
+    Progress,
 }
 
 impl EffectKind {
-    pub const ALL: [EffectKind; 19] = [
+    pub const ALL: [EffectKind; 20] = [
         EffectKind::Static,
         EffectKind::Off,
         EffectKind::Breathe,
@@ -58,6 +59,7 @@ impl EffectKind {
         EffectKind::AudioEqualizer,
         EffectKind::Fire,
         EffectKind::Rain,
+        EffectKind::Progress,
     ];
 
     pub fn label(self) -> &'static str {
@@ -81,6 +83,7 @@ impl EffectKind {
             EffectKind::AudioEqualizer => "Audio · ecualizador",
             EffectKind::Fire => "Fuego",
             EffectKind::Rain => "Lluvia digital",
+            EffectKind::Progress => "Progreso",
         }
     }
 
@@ -105,6 +108,7 @@ impl EffectKind {
             EffectKind::AudioEqualizer => "📶",
             EffectKind::Fire => "🔥",
             EffectKind::Rain => "🌧️",
+            EffectKind::Progress => "⏳",
         }
     }
 
@@ -132,7 +136,10 @@ impl EffectKind {
 
     /// Efectos cuyo fotograma no cambia con el paso del tiempo.
     pub fn is_static(self) -> bool {
-        matches!(self, EffectKind::Static | EffectKind::Off)
+        matches!(
+            self,
+            EffectKind::Static | EffectKind::Off | EffectKind::Progress
+        )
     }
 
     /// Efectos que cambian muy despacio (se refrescan ~1 vez por segundo).
@@ -221,6 +228,8 @@ pub struct EffectConfig {
     pub sensitivity: u8,
     /// Opciones de los efectos de audio.
     pub audio: AudioOptions,
+    /// 0–100, para `Progress` (lo pone el evento: una build, un pomodoro…).
+    pub progress: u8,
 }
 
 impl Default for EffectConfig {
@@ -233,6 +242,7 @@ impl Default for EffectConfig {
             brightness: 100,
             sensitivity: 50,
             audio: AudioOptions::default(),
+            progress: 0,
         }
     }
 }
@@ -442,6 +452,7 @@ pub fn render_device(cfg: &EffectConfig, dev: &DeviceLayout, t: f64, inputs: &In
         EffectKind::AudioEqualizer => audio_equalizer(cfg, dev, &inputs.audio),
         EffectKind::Fire => fx2::fire(cfg, dev, t.max(0.0)),
         EffectKind::Rain => fx2::rain(cfg, dev, t.max(0.0)),
+        EffectKind::Progress => progress(cfg, dev),
     }
 }
 
@@ -617,6 +628,46 @@ fn audio_spectrum(cfg: &EffectConfig, n: usize, audio: &AudioLevels) -> Vec<Rgb>
             let base = cfg.primary.lerp(cfg.secondary, pos);
             base.scale(0.04 + 0.96 * level)
                 .with_brightness(cfg.brightness as i32)
+        })
+        .collect()
+}
+
+/// Barra de progreso. En un grupo (la RAM) se llenan las columnas una tras otra, cada una
+/// de abajo arriba; en un dispositivo suelto, del LED 0 al último. Lo que falta, tenue.
+fn progress(cfg: &EffectConfig, dev: &DeviceLayout) -> Vec<Rgb> {
+    let n = dev.leds;
+    let frac = f64::from(cfg.progress.min(100)) / 100.0;
+    let b = cfg.brightness as i32;
+    let cols = dev.kind_count.max(1);
+    // Parte de este dispositivo que está llena (0–1) y posición de cada LED a lo largo de toda
+    // la barra (para el degradado primary → secondary).
+    let (fill, pos): (f64, Box<dyn Fn(usize) -> f64>) = if cols > 1 {
+        let col = dev.kind_index.min(cols - 1);
+        let fill = (frac * cols as f64 - col as f64).clamp(0.0, 1.0);
+        let led0_top = cfg.audio.led0_top;
+        (
+            fill,
+            Box::new(move |i: usize| {
+                let p = if led0_top { n - 1 - i } else { i };
+                (col as f64 + (p as f64 + 0.5) / n.max(1) as f64) / cols as f64
+            }),
+        )
+    } else {
+        (
+            frac,
+            Box::new(move |i: usize| (i as f64 + 0.5) / n.max(1) as f64),
+        )
+    };
+    let lit = (fill * n as f64).round() as usize;
+    (0..n)
+        .map(|i| {
+            let p = if cols > 1 && cfg.audio.led0_top {
+                n - 1 - i
+            } else {
+                i
+            };
+            let c = cfg.primary.lerp(cfg.secondary, pos(i));
+            if p < lit { c } else { c.scale(0.06) }.with_brightness(b)
         })
         .collect()
 }
@@ -1582,5 +1633,33 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn progress_fills_columns_in_order() {
+        let cfg = EffectConfig {
+            kind: EffectKind::Progress,
+            progress: 60,
+            ..Default::default()
+        };
+        let on = |f: &[Rgb]| {
+            f.iter()
+                .filter(|c| c.r as u32 + c.g as u32 + c.b as u32 > 60)
+                .count()
+        };
+        // 4 módulos de 10 LEDs al 60 %: dos llenos, el tercero a medias y el cuarto vacío.
+        let counts: Vec<usize> = (0..4)
+            .map(|c| on(&render_device(&cfg, &ram(c, 4), 0.0, &Inputs::default())))
+            .collect();
+        assert_eq!(counts, [10, 10, 4, 0]);
+        // Un dispositivo suelto: del LED 0 en adelante.
+        let strip = DeviceLayout {
+            kind: DeviceKind::Mousemat,
+            leds: 10,
+            ..Default::default()
+        };
+        let f = render_device(&cfg, &strip, 0.0, &Inputs::default());
+        assert_eq!(on(&f), 6);
+        assert!(on(&f[..6]) == 6 && on(&f[6..]) == 0);
     }
 }
