@@ -14,7 +14,7 @@ use lumina_core::power::PowerMode;
 #[derive(Parser)]
 #[command(
     name = "luminargb",
-    version,
+    version = env!("LONG_VERSION"),
     about = "Iluminación RGB y modos de energía de la PC"
 )]
 struct Cli {
