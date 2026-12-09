@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
 use lumina_core::Rgb;
+use lumina_core::calibration::calibrate;
 use lumina_core::device::{assign_ids, layout_signature, set_kind_positions};
 use lumina_core::effects::{
     DeviceKind, DeviceLayout, EffectConfig, EffectKind, Inputs, ZoneLayout,
@@ -279,7 +280,7 @@ async fn drive(ctx: &Arc<Ctx>, client: &OpenRgbClient, controllers: Vec<Controll
 
     async {
         loop {
-            let (cfg, layers, transition_ms, smbus_fps, gpu_zones, telemetry) = {
+            let (cfg, layers, transition_ms, smbus_fps, gpu_zones, telemetry, calibration) = {
                 let s = ctx.lock();
                 (
                     s.effect,
@@ -288,6 +289,7 @@ async fn drive(ctx: &Arc<Ctx>, client: &OpenRgbClient, controllers: Vec<Controll
                     s.cfg.lighting.smbus_max_fps,
                     s.cfg.lighting.gpu_zones.clone(),
                     s.telemetry.clone(),
+                    s.cfg.calibration.clone(),
                 )
             };
             // Aviso temporal (Flash): color fijo encima de la escena, sin tocarla.
@@ -385,7 +387,7 @@ async fn drive(ctx: &Arc<Ctx>, client: &OpenRgbClient, controllers: Vec<Controll
                 let flash_target = flash
                     .as_ref()
                     .map(|(c, _, target)| (*c, target.clone().unwrap_or(Target::All)));
-                let frame = compose_frame(
+                let mut frame = compose_frame(
                     &cfg,
                     &layers,
                     &d.layout,
@@ -394,6 +396,10 @@ async fn drive(ctx: &Arc<Ctx>, client: &OpenRgbClient, controllers: Vec<Controll
                     fade,
                     flash_target.as_ref().map(|(c, tg)| (*c, tg)),
                 );
+                // Calibración del dispositivo (gamma, blanco, brillo máximo), lo último.
+                if let Some(cal) = calibration.get(d.layout.id.as_str()) {
+                    calibrate(&mut frame, cal);
+                }
                 send(d, frame).await?;
             }
 

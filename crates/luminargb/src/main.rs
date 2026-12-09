@@ -58,6 +58,8 @@ enum Cmd {
     Profile { name: Vec<String> },
     /// Lista los perfiles
     Profiles,
+    /// Lista los dispositivos con su id estable (para `--target device:<id>` y `[calibration]`)
+    Devices,
     /// Lista los servicios activos con puerto
     Services,
     /// Controla un servicio activo: `luminargb service <id> stop|open`
@@ -307,6 +309,18 @@ fn run_cli(cmd: Cmd) -> Result<()> {
         Cmd::Profile { name } => expect_ok(request(&Request::LoadProfile {
             name: name.join(" "),
         })?)?,
+        Cmd::Devices => {
+            let s = snapshot()?;
+            for d in &s.devices {
+                println!(
+                    "{:<12} {:>4} LEDs  {}  ({})",
+                    format!("{:?}", d.kind).to_lowercase(),
+                    d.leds,
+                    d.id,
+                    d.name
+                );
+            }
+        }
         Cmd::Profiles => match request(&Request::ListProfiles)? {
             Response::Profiles { profiles } => {
                 for p in profiles {
