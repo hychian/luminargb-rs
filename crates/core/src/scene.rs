@@ -9,13 +9,25 @@ use crate::device::DeviceId;
 use crate::effects::{self, DeviceKind, DeviceLayout, EffectConfig, Inputs, render_device};
 
 /// Ámbito al que apunta una capa de una escena.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Target {
     All,
-    Kind { kind: DeviceKind },
-    Device { id: DeviceId },
-    Zone { id: DeviceId, zone: String },
+    Kind {
+        kind: DeviceKind,
+    },
+    Device {
+        id: DeviceId,
+    },
+    Zone {
+        id: DeviceId,
+        zone: String,
+    },
+    Part {
+        target: Box<Target>,
+        index: u8,
+        count: u8,
+    },
 }
 
 impl Target {
@@ -25,6 +37,7 @@ impl Target {
             Target::Kind { .. } => 1,
             Target::Device { .. } => 2,
             Target::Zone { .. } => 3,
+            Target::Part { target, .. } => target.specificity(),
         }
     }
 }
@@ -68,6 +81,26 @@ pub fn target_range(target: &Target, dev: &DeviceLayout) -> Option<(Range<usize>
             zone_range(dev, zone).map(|(range, name)| (range, Some(name)))
         }
         Target::Zone { .. } => None,
+        Target::Part {
+            target,
+            index,
+            count,
+        } => {
+            if *count == 0 || *index >= *count {
+                return None;
+            }
+            let (range, zone) = target_range(target, dev)?;
+            let idx = usize::from(*index);
+            let cnt = usize::from(*count);
+            if matches!(target.as_ref(), Target::Kind { .. }) && dev.kind_count > 1 {
+                let matches_device = dev.kind_index * cnt / dev.kind_count == idx;
+                return matches_device.then_some((range, zone));
+            }
+            let len = range.len();
+            let start = range.start + idx * len / cnt;
+            let end = range.start + (idx + 1) * len / cnt;
+            Some((start..end, zone))
+        }
     }
 }
 
@@ -181,10 +214,74 @@ pub fn render_scene(
     out
 }
 
-/// Mezcla lineal por canal entre dos fotogramas (`k` acotado a `0.0..=1.0`).
-/// Si las longitudes difieren, devuelve `to` sin modificar.
+fn part_kind_slice(target: &Target, dev: &DeviceLayout) -> Option<(usize, usize)> {
+    let Target::Part {
+        target: inner,
+        index,
+        count,
+    } = target
+    else {
+        return None;
+    };
+    if !matches!(inner.as_ref(), Target::Kind { .. }) || dev.kind_count <= 1 || *count == 0 {
+        return None;
+    }
+    let cnt = usize::from(*count);
+    let idx = usize::from(*index);
+    let kc = dev.kind_count;
+    let matching: Vec<usize> = (0..kc).filter(|&k| k * cnt / kc == idx).collect();
+    let local_index = matching.iter().position(|&k| k == dev.kind_index)?;
+    Some((local_index, matching.len()))
+}
+
+/// Pinta cada capa en orden encima de `frame`, solo en su `target_range`, sin mirar especificidad.
+pub fn overlay_layers(
+    frame: &mut [Rgb],
+    layers: &[Layer],
+    dev: &DeviceLayout,
+    t: f64,
+    inputs: &Inputs,
+) {
+    if dev.leds == 0 || frame.is_empty() {
+        return;
+    }
+    for layer in layers {
+        let Some((range, zone)) = target_range(&layer.target, dev) else {
+            continue;
+        };
+        if range.is_empty() {
+            continue;
+        }
+        let colors = if let Some((local_index, local_count)) = part_kind_slice(&layer.target, dev) {
+            let virtual_dev = DeviceLayout {
+                index: dev.index,
+                id: dev.id.clone(),
+                name: dev.name.clone(),
+                kind: dev.kind,
+                leds: range.len(),
+                zones: Vec::new(),
+                location: dev.location.clone(),
+                kind_index: local_index,
+                kind_count: local_count,
+            };
+            render_device(&layer.effect, &virtual_dev, t, inputs)
+        } else {
+            let seg = Segment {
+                range: range.clone(),
+                effect: layer.effect,
+                zone,
+            };
+            render_segment(&seg, dev, t, inputs)
+        };
+        let max_len = frame.len().saturating_sub(range.start);
+        let copy_len = range.len().min(colors.len()).min(max_len);
+        frame[range.start..range.start + copy_len].copy_from_slice(&colors[..copy_len]);
+    }
+}
+
 /// Fotograma final de un dispositivo: la escena, mezclada con `fade = (lo que se veía, k)`
-/// durante un fundido, y con el aviso `flash = (color, destino)` encima de todo.
+/// durante un fundido, las capas de evento encima y el aviso `flash = (color, destino)` al final.
+#[allow(clippy::too_many_arguments)]
 pub fn compose_frame(
     base: &EffectConfig,
     layers: &[Layer],
@@ -192,11 +289,15 @@ pub fn compose_frame(
     t: f64,
     inputs: &Inputs,
     fade: Option<(&[Rgb], f64)>,
+    events: &[Layer],
     flash: Option<(Rgb, &Target)>,
 ) -> Vec<Rgb> {
     let mut frame = render_scene(base, layers, dev, t, inputs);
     if let Some((from, k)) = fade {
         frame = crossfade(from, &frame, k);
+    }
+    if !events.is_empty() {
+        overlay_layers(&mut frame, events, dev, t, inputs);
     }
     if let Some((color, target)) = flash
         && let Some((range, _)) = target_range(target, dev)
@@ -206,6 +307,8 @@ pub fn compose_frame(
     frame
 }
 
+/// Mezcla lineal por canal entre dos fotogramas (`k` acotado a `0.0..=1.0`).
+/// Si las longitudes difieren, devuelve `to` sin modificar.
 pub fn crossfade(from: &[Rgb], to: &[Rgb], k: f64) -> Vec<Rgb> {
     if from.len() != to.len() {
         return to.to_vec();
@@ -587,8 +690,26 @@ mod tests {
         };
         let white = Rgb::new(255, 255, 255);
         let inputs = Inputs::default();
-        let k = compose_frame(&base, &[], &kb, 0.0, &inputs, None, Some((white, &target)));
-        let r = compose_frame(&base, &[], &ram, 0.0, &inputs, None, Some((white, &target)));
+        let k = compose_frame(
+            &base,
+            &[],
+            &kb,
+            0.0,
+            &inputs,
+            None,
+            &[],
+            Some((white, &target)),
+        );
+        let r = compose_frame(
+            &base,
+            &[],
+            &ram,
+            0.0,
+            &inputs,
+            None,
+            &[],
+            Some((white, &target)),
+        );
         assert!(k.iter().all(|&c| c == white), "{k:?}");
         assert_eq!(r, render_scene(&base, &[], &ram, 0.0, &inputs));
     }
@@ -600,7 +721,16 @@ mod tests {
         let inputs = Inputs::default();
         let to = render_scene(&base, &[], &dev, 0.0, &inputs);
         let from = vec![Rgb::BLACK; 2];
-        let mid = compose_frame(&base, &[], &dev, 0.0, &inputs, Some((&from, 0.5)), None);
+        let mid = compose_frame(
+            &base,
+            &[],
+            &dev,
+            0.0,
+            &inputs,
+            Some((&from, 0.5)),
+            &[],
+            None,
+        );
         for (m, t) in mid.iter().zip(&to) {
             assert!(
                 (i32::from(m.r) - i32::from(t.r) / 2).abs() <= 1,
@@ -615,8 +745,103 @@ mod tests {
             0.0,
             &inputs,
             Some((&from, 0.5)),
+            &[],
             Some((blue, &Target::All)),
         );
         assert!(f.iter().all(|&c| c == blue));
+    }
+
+    #[test]
+    fn part_target_ranges() {
+        let dram_target = Target::Kind {
+            kind: DeviceKind::Dram,
+        };
+        let dram = |idx| DeviceLayout {
+            id: DeviceId(format!("dram:r:i2c-0x5{idx}")),
+            kind: DeviceKind::Dram,
+            leds: 10,
+            kind_index: idx,
+            kind_count: 4,
+            ..Default::default()
+        };
+        let part0 = Target::Part {
+            target: Box::new(dram_target.clone()),
+            index: 0,
+            count: 2,
+        };
+        let part1 = Target::Part {
+            target: Box::new(dram_target),
+            index: 1,
+            count: 2,
+        };
+        assert_eq!(target_range(&part0, &dram(0)), Some((0..10, None)));
+        assert_eq!(target_range(&part0, &dram(1)), Some((0..10, None)));
+        assert_eq!(target_range(&part0, &dram(2)), None);
+        assert_eq!(target_range(&part0, &dram(3)), None);
+        assert_eq!(target_range(&part1, &dram(0)), None);
+        assert_eq!(target_range(&part1, &dram(1)), None);
+        assert_eq!(target_range(&part1, &dram(2)), Some((0..10, None)));
+        assert_eq!(target_range(&part1, &dram(3)), Some((0..10, None)));
+
+        let strip_id = DeviceId("ledstrip:s:0".into());
+        let strip = plain(DeviceKind::LedStrip, strip_id.as_str(), 10);
+        let strip_target = Box::new(Target::Device { id: strip_id });
+        let ranges: Vec<_> = (0..3)
+            .map(|i| {
+                target_range(
+                    &Target::Part {
+                        target: strip_target.clone(),
+                        index: i,
+                        count: 3,
+                    },
+                    &strip,
+                )
+            })
+            .collect();
+        assert_eq!(
+            ranges,
+            vec![Some((0..3, None)), Some((3..6, None)), Some((6..10, None)),]
+        );
+    }
+
+    #[test]
+    fn compose_order_scene_fade_events_flash() {
+        let id = DeviceId("motherboard:asus:0".into());
+        let mobo = dev(
+            id.as_str(),
+            DeviceKind::Motherboard,
+            6,
+            vec![("Z1", 2), ("Z2", 2), ("Z3", 2)],
+        );
+        let base = fx_static(Rgb::new(200, 0, 0));
+        let from = vec![Rgb::BLACK; 6];
+        let events = [Layer {
+            target: Target::Zone {
+                id: id.clone(),
+                zone: "Z2".into(),
+            },
+            effect: fx_static(GREEN),
+        }];
+        let flash_target = Target::Zone {
+            id,
+            zone: "Z3".into(),
+        };
+        let frame = compose_frame(
+            &base,
+            &[],
+            &mobo,
+            0.0,
+            &Inputs::default(),
+            Some((&from, 0.5)),
+            &events,
+            Some((BLUE, &flash_target)),
+        );
+        // Z1: escena con fundido al 50 %; Z2: evento encima del fundido; Z3: flash encima de todo.
+        assert!((i32::from(frame[0].r) - 100).abs() <= 1);
+        assert!((i32::from(frame[1].r) - 100).abs() <= 1);
+        assert_eq!(frame[2], GREEN);
+        assert_eq!(frame[3], GREEN);
+        assert_eq!(frame[4], BLUE);
+        assert_eq!(frame[5], BLUE);
     }
 }
