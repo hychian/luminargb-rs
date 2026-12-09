@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
+use lumina_core::audio_source::AudioSource;
 use lumina_core::ipc::{Request, Response, ServiceKind, Snapshot, socket_path};
 use lumina_core::power::PowerMode;
 
@@ -21,6 +22,14 @@ use lumina_core::power::PowerMode;
 struct Cli {
     #[command(subcommand)]
     command: Option<Cmd>,
+}
+
+#[derive(Subcommand)]
+enum AudioCmd {
+    /// Elige de dónde se captura: `sistema`, `mic` o `app:<nombre>` (p. ej. `app:spotify`)
+    Source { name: Vec<String> },
+    /// Aplicaciones que están reproduciendo audio ahora
+    Apps,
 }
 
 #[derive(Subcommand)]
@@ -58,6 +67,11 @@ enum Cmd {
     Profile { name: Vec<String> },
     /// Lista los perfiles
     Profiles,
+    /// Fuente del audio: `audio` (ver), `audio source <sistema|mic|app:<nombre>>`, `audio apps`
+    Audio {
+        #[command(subcommand)]
+        cmd: Option<AudioCmd>,
+    },
     /// Lista los dispositivos con su id estable (para `--target device:<id>` y `[calibration]`)
     Devices,
     /// Lista los servicios activos con puerto
@@ -309,6 +323,26 @@ fn run_cli(cmd: Cmd) -> Result<()> {
         Cmd::Profile { name } => expect_ok(request(&Request::LoadProfile {
             name: name.join(" "),
         })?)?,
+        Cmd::Audio { cmd: None } => println!("Fuente de audio: {}", snapshot()?.audio_source),
+        Cmd::Audio {
+            cmd: Some(AudioCmd::Source { name }),
+        } => expect_ok(request(&Request::SetAudioSource {
+            source: AudioSource::parse(&name.join(" ")),
+        })?)?,
+        Cmd::Audio {
+            cmd: Some(AudioCmd::Apps),
+        } => match request(&Request::ListAudioApps)? {
+            Response::AudioApps { apps } if apps.is_empty() => {
+                println!("Ninguna aplicación está reproduciendo audio.")
+            }
+            Response::AudioApps { apps } => {
+                for a in apps {
+                    println!("{:<28} {}", a.name, a.binary);
+                }
+            }
+            Response::Error { message } => bail!(message),
+            _ => bail!("respuesta inesperada del daemon"),
+        },
         Cmd::Devices => {
             let s = snapshot()?;
             for d in &s.devices {

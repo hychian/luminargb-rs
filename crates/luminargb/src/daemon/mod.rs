@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use lumina_core::Rgb;
+use lumina_core::audio_source::AudioSource;
 use lumina_core::config::{Config, SavedState, config_dir};
 use lumina_core::effects::{AudioLevels, DeviceLayout, EffectConfig, EffectKind, Telemetry};
 use lumina_core::ipc::{Request, Response, ServiceInfo, Snapshot};
@@ -50,6 +51,8 @@ pub struct Shared {
     /// Capas de la escena actual (encima de `effect`) y duración del fundido al cambiarla.
     pub layers: Vec<Layer>,
     pub transition_ms: u32,
+    /// De dónde se captura el audio.
+    pub audio_source: AudioSource,
     /// Fotogramas por segundo enviados a cada dispositivo (los mide el motor).
     pub device_fps: Vec<(lumina_core::device::DeviceId, f32)>,
 }
@@ -109,6 +112,7 @@ impl Ctx {
             layers: s.layers.clone(),
             fan_profile: (!s.fan_profile.is_empty()).then(|| s.fan_profile.clone()),
             fan_manual: s.fan_manual.clone(),
+            audio_source: s.audio_source.clone(),
         }
     }
 
@@ -137,6 +141,7 @@ impl Ctx {
             config_error: s.config_error.clone(),
             device_fps: s.device_fps.clone(),
             layers: s.layers.clone(),
+            audio_source: s.audio_source.clone(),
         }
     }
 
@@ -354,6 +359,16 @@ pub async fn handle(ctx: &Arc<Ctx>, req: Request) -> Response {
             Err(e) => Response::err(format!("{e:#}")),
         },
         Request::SubscribeAudio => Response::err("subscribe_audio solo por conexión dedicada"),
+        Request::SetAudioSource { source } => {
+            let msg = format!("Audio: {source}");
+            ctx.lock().audio_source = source;
+            ctx.save_requested.notify_one();
+            ctx.bump();
+            Response::msg(msg)
+        }
+        Request::ListAudioApps => Response::AudioApps {
+            apps: audio::list_apps().await,
+        },
         Request::SetLayers { layers } => {
             let (effect, transition) = {
                 let s = ctx.lock();
@@ -509,6 +524,7 @@ pub async fn run() -> Result<()> {
             effect: saved.effect.normalized(),
             layers: saved.layers,
             transition_ms: 300,
+            audio_source: saved.audio_source,
             profile_name: saved.profile_name,
             devices: vec![],
             openrgb_connected: false,

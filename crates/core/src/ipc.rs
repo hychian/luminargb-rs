@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use std::collections::BTreeMap;
 
+use crate::audio_source::{AudioApp, AudioSource};
 use crate::device::DeviceId;
 use crate::effects::{AudioLevels, DeviceLayout, EffectConfig, Telemetry};
 use crate::fans::FansSnapshot;
@@ -57,6 +58,9 @@ pub struct Snapshot {
     /// Capas de la escena actual, encima de `effect` (vacío = el efecto en todo).
     #[serde(default)]
     pub layers: Vec<Layer>,
+    /// De dónde se captura el audio.
+    #[serde(default)]
+    pub audio_source: AudioSource,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -117,6 +121,12 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         target: Option<Target>,
     },
+    /// Cambia de dónde se captura el audio (se guarda).
+    SetAudioSource {
+        source: AudioSource,
+    },
+    /// Aplicaciones que están reproduciendo audio ahora.
+    ListAudioApps,
     /// Sustituye las capas de la escena actual (la capa base es el efecto actual).
     SetLayers {
         layers: Vec<Layer>,
@@ -286,6 +296,10 @@ pub enum Response {
     /// Niveles de audio, para los suscritos con `SubscribeAudio`.
     Audio {
         levels: AudioLevels,
+    },
+    /// Respuesta a [`Request::ListAudioApps`].
+    AudioApps {
+        apps: Vec<AudioApp>,
     },
     /// Respuesta a [`Request::Hello`].
     Hello {

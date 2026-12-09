@@ -375,6 +375,9 @@ pub struct SavedState {
     /// Últimos porcentajes del modo manual.
     #[serde(default)]
     pub fan_manual: std::collections::BTreeMap<String, u8>,
+    /// De dónde se captura el audio.
+    #[serde(default)]
+    pub audio_source: crate::audio_source::AudioSource,
 }
 
 impl Default for SavedState {
@@ -399,6 +402,7 @@ impl SavedState {
             layers: Vec::new(),
             fan_profile: None,
             fan_manual: Default::default(),
+            audio_source: Default::default(),
         }
     }
 
