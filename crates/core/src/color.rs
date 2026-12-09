@@ -113,6 +113,11 @@ impl<'de> Deserialize<'de> for Rgb {
     }
 }
 
+/// Comprueba si `s` tiene exactamente el formato `#rrggbb`.
+pub(crate) fn is_hex_rrggbb(s: &str) -> bool {
+    s.len() == 7 && s.starts_with('#') && s[1..].bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 /// Color en función de la temperatura (verde → ámbar → carmesí), como `get_thermal_color`.
 pub fn thermal_color(celsius: f64) -> Rgb {
     let green = Rgb::new(16, 185, 129);
