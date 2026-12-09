@@ -2,10 +2,11 @@
 
 use std::os::unix::fs::PermissionsExt;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use anyhow::{Result, bail};
-use lumina_core::ipc::{Request, Response, Topic, TopicDiff, socket_path};
+use lumina_core::ipc::{Request, Response, Topic, TopicDiff, Update, socket_path};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 
@@ -171,6 +172,11 @@ async fn subscribe_topics(
     let mut ui = ctx.ui.subscribe();
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     let mut diff = TopicDiff::default();
+    let want_frames = topics.contains(&Topic::Frames);
+    let mut frames = ctx.frames.subscribe();
+    if want_frames {
+        ctx.frame_subscribers.fetch_add(1, Ordering::Relaxed);
+    }
     let result = async {
         loop {
             let snap = ctx.snapshot();
@@ -184,6 +190,12 @@ async fn subscribe_topics(
                 r = changed.changed() => if r.is_err() { break },
                 m = ui.recv() => if let Ok(mode) = m {
                     write_line(&mut w, &Response::ShowUi { mode }).await?;
+                },
+                r = frames.changed(), if want_frames => {
+                    if r.is_err() { break }
+                    let frames = frames.borrow_and_update().as_ref().clone();
+                    let update = Box::new(Update::Frames { frames });
+                    write_line(&mut w, &Response::Update { update }).await?;
                 },
                 _ = tick.tick() => {},
                 l = lines.next_line() => match l? {
@@ -201,6 +213,9 @@ async fn subscribe_topics(
         Ok(())
     }
     .await;
+    if want_frames {
+        ctx.frame_subscribers.fetch_sub(1, Ordering::Relaxed);
+    }
     ctx.lock().subscribers -= 1;
     result
 }

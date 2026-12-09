@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 use crate::audio_source::{AudioApp, AudioSource};
+use crate::color::Rgb;
 use crate::device::DeviceId;
 use crate::effects::{AudioLevels, DeviceLayout, EffectConfig, Telemetry};
 use crate::events::{ActiveEvent, EventUpdate};
@@ -180,6 +181,42 @@ pub enum Topic {
     Telemetry,
     Services,
     Config,
+    /// Los colores que el motor manda a cada dispositivo (≤ 15 fps; vista previa).
+    Frames,
+}
+
+/// Fotograma de un dispositivo: un color por LED, en hexadecimal seguido (`rrggbbrrggbb…`),
+/// antes de la calibración. Compacto: ~6 bytes por LED.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceFrame {
+    pub id: DeviceId,
+    pub colors: String,
+}
+
+impl DeviceFrame {
+    pub fn new(id: DeviceId, colors: &[Rgb]) -> Self {
+        use std::fmt::Write;
+        let mut hex = String::with_capacity(colors.len() * 6);
+        for c in colors {
+            let _ = write!(hex, "{:02x}{:02x}{:02x}", c.r, c.g, c.b);
+        }
+        Self { id, colors: hex }
+    }
+
+    /// Los colores; lo que no sea hexadecimal válido se ignora.
+    pub fn rgb(&self) -> Vec<Rgb> {
+        self.colors
+            .as_bytes()
+            .as_chunks::<6>()
+            .0
+            .iter()
+            .filter_map(|c| {
+                let s = std::str::from_utf8(c).ok()?;
+                let v = u32::from_str_radix(s, 16).ok()?;
+                Some(Rgb::new((v >> 16) as u8, (v >> 8) as u8, v as u8))
+            })
+            .collect()
+    }
 }
 
 /// Una parte del estado, enviada a quien esté suscrito a su tema.
@@ -210,6 +247,9 @@ pub enum Update {
     Config {
         error: Option<String>,
     },
+    Frames {
+        frames: Vec<DeviceFrame>,
+    },
 }
 
 impl Update {
@@ -221,39 +261,44 @@ impl Update {
             Update::Telemetry { .. } => Topic::Telemetry,
             Update::Services { .. } => Topic::Services,
             Update::Config { .. } => Topic::Config,
+            Update::Frames { .. } => Topic::Frames,
         }
     }
 }
 
 /// Parte un [`Snapshot`] en las actualizaciones de los temas pedidos (en el orden pedido).
+/// Los fotogramas no salen del `Snapshot` (van por su propio canal) y se omiten aquí.
 pub fn updates_for(snap: &Snapshot, topics: &[Topic]) -> Vec<Update> {
     topics
         .iter()
-        .map(|t| match t {
-            Topic::Lighting => Update::Lighting {
-                profile_name: snap.profile_name.clone(),
-                effect: snap.effect,
-                layers: snap.layers.clone(),
-                openrgb_connected: snap.openrgb_connected,
-                devices: snap.devices.clone(),
-                device_fps: snap.device_fps.clone(),
-            },
-            Topic::Power => Update::Power {
-                power: snap.power.clone(),
-                ssh_user: snap.ssh_user.clone(),
-            },
-            Topic::Fans => Update::Fans {
-                fans: snap.fans.clone(),
-            },
-            Topic::Telemetry => Update::Telemetry {
-                telemetry: snap.telemetry.clone(),
-            },
-            Topic::Services => Update::Services {
-                services: snap.services.clone(),
-            },
-            Topic::Config => Update::Config {
-                error: snap.config_error.clone(),
-            },
+        .filter_map(|t| {
+            Some(match t {
+                Topic::Lighting => Update::Lighting {
+                    profile_name: snap.profile_name.clone(),
+                    effect: snap.effect,
+                    layers: snap.layers.clone(),
+                    openrgb_connected: snap.openrgb_connected,
+                    devices: snap.devices.clone(),
+                    device_fps: snap.device_fps.clone(),
+                },
+                Topic::Power => Update::Power {
+                    power: snap.power.clone(),
+                    ssh_user: snap.ssh_user.clone(),
+                },
+                Topic::Fans => Update::Fans {
+                    fans: snap.fans.clone(),
+                },
+                Topic::Telemetry => Update::Telemetry {
+                    telemetry: snap.telemetry.clone(),
+                },
+                Topic::Services => Update::Services {
+                    services: snap.services.clone(),
+                },
+                Topic::Config => Update::Config {
+                    error: snap.config_error.clone(),
+                },
+                Topic::Frames => return None,
+            })
         })
         .collect()
 }
@@ -496,5 +541,25 @@ mod tests {
                 mode: GuiMode::Dashboard
             }
         );
+    }
+
+    #[test]
+    fn device_frame_roundtrip() {
+        let colors = [Rgb::new(255, 0, 16), Rgb::new(1, 2, 3)];
+        let f = DeviceFrame::new(DeviceId("ram:0".into()), &colors);
+        assert_eq!(f.colors, "ff0010010203");
+        assert_eq!(f.rgb(), colors);
+        let bad = DeviceFrame {
+            id: DeviceId("x".into()),
+            colors: "zz0000ff".into(),
+        };
+        assert!(bad.rgb().is_empty());
+    }
+
+    #[test]
+    fn frames_topic_not_in_snapshot_updates() {
+        let u = updates_for(&Snapshot::default(), &[Topic::Frames, Topic::Config]);
+        assert_eq!(u.len(), 1);
+        assert_eq!(u[0].topic(), Topic::Config);
     }
 }

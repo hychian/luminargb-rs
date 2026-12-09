@@ -24,7 +24,7 @@ use lumina_core::audio_source::AudioSource;
 use lumina_core::config::{Config, SavedState, config_dir};
 use lumina_core::effects::{AudioLevels, DeviceLayout, EffectConfig, EffectKind, Telemetry};
 use lumina_core::events::{EventKind, EventManager, EventState, EventUpdate};
-use lumina_core::ipc::{GuiMode, Request, Response, ServiceInfo, Snapshot};
+use lumina_core::ipc::{DeviceFrame, GuiMode, Request, Response, ServiceInfo, Snapshot};
 use lumina_core::power::PowerStatus;
 use lumina_core::profiles::ProfileStore;
 use lumina_core::scene::{Layer, Target};
@@ -92,6 +92,10 @@ pub struct Ctx {
     started: Instant,
     /// Peticiones de mostrar Control Center, para los suscritos.
     pub ui: tokio::sync::broadcast::Sender<GuiMode>,
+    /// Último fotograma de cada dispositivo (vista previa, `Topic::Frames`).
+    pub frames: tokio::sync::watch::Sender<Arc<Vec<DeviceFrame>>>,
+    /// Suscritos a `Topic::Frames`: sin ninguno, el motor no prepara la vista previa.
+    pub frame_subscribers: std::sync::atomic::AtomicUsize,
 }
 
 impl Shared {
@@ -673,6 +677,8 @@ pub async fn run() -> Result<()> {
         car_state: Arc::default(),
         started: Instant::now(),
         ui: tokio::sync::broadcast::channel(4).0,
+        frames: tokio::sync::watch::channel(Arc::new(Vec::new())).0,
+        frame_subscribers: std::sync::atomic::AtomicUsize::new(0),
     });
 
     power::init(&ctx).await;

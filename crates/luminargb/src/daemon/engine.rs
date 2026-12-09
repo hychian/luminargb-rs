@@ -17,6 +17,7 @@ use lumina_core::device::{assign_ids, layout_signature, set_kind_positions};
 use lumina_core::effects::{
     DeviceKind, DeviceLayout, EffectConfig, EffectKind, Inputs, ZoneLayout,
 };
+use lumina_core::ipc::DeviceFrame;
 use lumina_core::scene::{Layer, Target, compose_frame, frame_period_for};
 use openrgb2::{Color, Controller, DeviceType, OpenRgbClient};
 
@@ -24,6 +25,8 @@ use super::power::SystemdManagerProxy;
 use super::{Ctx, proc};
 
 const OPENRGB_ADDR: (std::net::Ipv4Addr, u16) = (std::net::Ipv4Addr::LOCALHOST, 6742);
+/// Vista previa a 15 fps como máximo.
+const PREVIEW_PERIOD: Duration = Duration::from_millis(66);
 const STATIC_KEEPALIVE: Duration = Duration::from_secs(30);
 const DEVICE_RECHECK: Duration = Duration::from_secs(10);
 /// Tiempo máximo que se espera a OpenRGB tras pedirle un rescan (los USB van después de la RAM).
@@ -280,6 +283,11 @@ async fn drive(ctx: &Arc<Ctx>, client: &OpenRgbClient, controllers: Vec<Controll
     let mut flash_was_active = false;
     let mut last_events: Vec<Layer> = Vec::new();
     let mut last_night = 1.0_f64;
+    // Vista previa (Topic::Frames): último fotograma por dispositivo, a ≤ 15 fps.
+    let mut preview: Vec<Option<DeviceFrame>> = vec![None; devices.len()];
+    let mut preview_dirty = false;
+    let mut preview_sent = Instant::now();
+    let mut last_want_preview = false;
 
     async {
         loop {
@@ -389,8 +397,21 @@ async fn drive(ctx: &Arc<Ctx>, client: &OpenRgbClient, controllers: Vec<Controll
             let t = started.elapsed().as_secs_f64();
             // Cada dispositivo a su ritmo (la RAM por SMBus, más despacio). El bucle se
             // despierta al ritmo del más rápido.
+            let want_preview = ctx
+                .frame_subscribers
+                .load(std::sync::atomic::Ordering::Relaxed)
+                > 0;
+            if want_preview != last_want_preview {
+                // Alguien abre la vista previa: un fotograma de cada dispositivo ya.
+                last_want_preview = want_preview;
+                if want_preview {
+                    for d in &mut devices {
+                        d.last_frame.clear();
+                    }
+                }
+            }
             let mut period = STATIC_KEEPALIVE;
-            for d in &mut devices {
+            for (idx, d) in devices.iter_mut().enumerate() {
                 // El ritmo lo marca lo más animado de la escena y de los eventos.
                 let mut secs = frame_period_for(&cfg, &layers, &d.layout, smbus_fps);
                 if !events.is_empty()
@@ -441,11 +462,22 @@ async fn drive(ctx: &Arc<Ctx>, client: &OpenRgbClient, controllers: Vec<Controll
                         *c = c.scale(night);
                     }
                 }
+                if want_preview && let Some(slot) = preview.get_mut(idx) {
+                    *slot = Some(DeviceFrame::new(d.layout.id.clone(), &frame));
+                    preview_dirty = true;
+                }
                 // Calibración del dispositivo (gamma, blanco, brillo máximo), lo último.
                 if let Some(cal) = calibration.get(d.layout.id.as_str()) {
                     calibrate(&mut frame, cal);
                 }
                 send(d, frame).await?;
+            }
+
+            if preview_dirty && preview_sent.elapsed() >= PREVIEW_PERIOD {
+                preview_dirty = false;
+                preview_sent = Instant::now();
+                ctx.frames
+                    .send_replace(Arc::new(preview.iter().flatten().cloned().collect()));
             }
 
             // fps reales por dispositivo, medidos cada segundo (para `status`).
