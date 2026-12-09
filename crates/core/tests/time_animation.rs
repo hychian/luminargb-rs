@@ -100,7 +100,10 @@ fn speed_independent_of_fps() {
 fn beamng_shift_blinks_at_5hz() {
     use lumina_core::outgauge::CarState;
     let cfg = cfg(EffectKind::BeamngTach, 50);
-    let d = dev(0, 10);
+    let d = DeviceLayout {
+        kind: DeviceKind::Keyboard,
+        ..dev(0, 10)
+    };
     let inputs = |t| {
         let _ = t;
         Inputs {
