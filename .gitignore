@@ -1,1 +1,8 @@
 target/
+
+# Planes y notas de agentes (locales, no se publican)
+.superpowers/
+docs/superpowers/
+PLAN*.md
+TAREAS.md
+NOTAS.md
