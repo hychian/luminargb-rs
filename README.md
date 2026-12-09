@@ -1,49 +1,90 @@
 # LuminaRGB 2 (Rust)
 
-Iluminación RGB (OpenRGB), modos de energía de la PC y lista de servicios activos,
-con una bandeja nativa de KDE y una ventana pequeña.
+Motor de iluminación RGB (OpenRGB), modos de energía y ventiladores de la PC. No tiene ventana
+propia: funciona como daemon con bandeja de KDE y CLI, y la interfaz es **Control Center**
+(repositorio aparte), que se abre desde la bandeja, con `luminargb gui` o con Meta+C.
 
 ## Piezas
 
-| Binario | Qué hace |
+| Pieza | Qué hace |
 |---|---|
-| `luminargb daemon` | Motor RGB, modos de energía, servicios activos, bandeja y socket local. Lo arranca `luminargb.service`. |
+| `luminargb daemon` | Motor RGB, eventos, reglas, sensores, historial, ventiladores, modos de energía, bandeja y socket local. Lo arranca `luminargb.service`. |
 | `luminargb …` | CLI: habla con el daemon por `$XDG_RUNTIME_DIR/luminargb.sock`. |
-| `control-center` | La interfaz (repositorio aparte): escenas, eventos, sensores y la ventana rápida. |
+| `lumina-core` | La biblioteca compartida (`crates/core`): protocolo IPC, cliente, configuración, sensores, escenas. Control Center la usa. |
+| Control Center | La única interfaz: editor de escenas, eventos y reglas, vista previa de los LEDs, sensores, servicios… |
 
 Sin puertos de red: el control remoto se hace por SSH con la CLI.
+
+## Escenas, eventos y destellos
+
+Lo que se ve en los LEDs sale de tres capas, de abajo arriba:
+
+1. **Escena** (perfil): un efecto de fondo y, si se quiere, capas por destino (`kind:ram`,
+   `device:<id>`…), con fundido al cambiar. La eligen el usuario o las **reglas**.
+2. **Eventos**: avisos con duración que tapan la escena solo en su destino. Una build llena la RAM
+   según su progreso `[n/m]`, el pomodoro cuenta en la RAM, una tablet conectada se ve en la
+   alfombrilla… En el mismo destino gana la prioridad más alta.
+3. **Destellos** (`flash`): un color unos milisegundos, encima de todo.
+
+Eventos que vienen de serie (se cambian en `[[events]]` o en el panel Iluminación):
+
+| Evento | Destino | Prioridad | Activo |
+|---|---|---|---|
+| build (`cc-build`) | RAM | 20 | sí |
+| uso de IA | RAM | 10 | no |
+| Android | alfombrilla | 15 | sí |
+| pomodoro (`timer`) | RAM | 30 | sí |
+
+**Reglas** (`[[rules]]`): mientras se cumple la condición, se pone una escena. Condiciones:
+`process_running` (con `*` y `?`), `steam_game`, `outgauge_active` (BeamNG conduciendo), `idle`,
+`screen_off`, `power_mode` y `time_range` (`"23:00-07:00"`). Si se cumplen varias, gana la de prioridad
+más alta; al dejar de cumplirse vuelve la escena anterior.
+
+```toml
+[[rules]]
+when = { kind = "process_running", value = "BeamNG*" }
+scene = "BeamNG"
+priority = 10
+```
+
+`night_cap` limita el brillo por franja horaria, y `[calibration."<id>"]` corrige la gamma y el
+balance de blancos por dispositivo (`luminargb devices` da los id).
 
 ## CLI
 
 ```bash
-luminargb status                 # dispositivos, perfil y sensores
-luminargb power status           # modo, IPs para SSH
-luminargb power server|desktop|performance
-luminargb power dpms             # alterna la pantalla
-luminargb profiles               # lista de perfiles
-luminargb profile Magma Core
+luminargb status                 # dispositivos, escena y sensores
+luminargb --version              # versión y commit: «2.0.0 (v2, abc1234)»
+luminargb gui [--dashboard]      # Control Center: ventana rápida o dashboard (también sin daemon)
+luminargb profiles | profile Magma Core
 luminargb set cyan -b 60         # color fijo (#hex o nombre)
 luminargb brightness 40
 luminargb off
-luminargb services               # servicios con puerto en escucha
-luminargb service <id> stop|open
-luminargb gui
+luminargb flash red --ms 800 --target kind:keyboard
+luminargb event build --id kernel --progress 0.4     # lo usa cc-build
+luminargb events | rules | devices
+luminargb timer 25m              # pomodoro en los LEDs; `timer stop`
+luminargb audio source sistema|mic|app:<nombre>
+luminargb power status|server|desktop|performance|dpms
+luminargb fans [perfil]
 ```
 
-`~/modo-servidor.sh`, `~/modo-escritorio.sh` y `~/modo-performance.sh` siguen
-funcionando igual (ya no necesitan sudo).
+Los servicios con puerto en escucha ya no están en el daemon: los muestra Control Center (panel
+Servicios), y el elemento «Servicios…» de la bandeja abre ese panel.
 
 ## Configuración
 
-`~/.config/luminargb/config.toml` se crea al primer arranque. Ahí se ajusta:
+`~/.config/luminargb/config.toml` se crea al primer arranque y se recarga sola (unos 2 s) al guardarla: si tiene un
+error, se sigue usando la anterior y el error se ve en `luminargb status`. Antes de cada cambio desde
+Control Center se guarda una copia `config.toml.bak`; los comentarios se conservan.
 
-- **Modos de energía:** perfil de luces, unidades que se paran, perfil de TuneD, tiempos de pantalla e inhibición de suspensión.
-- **Bandeja:** perfiles favoritos y colores rápidos.
-- **Dispositivos y zonas:** FPS máximos de los dispositivos SMBus, y zonas que siguen la temperatura de la GPU.
-- **Servicios:** exclusiones de la lista, con comodín `*`.
+- **Modos de energía:** escena, unidades que se paran, perfil de TuneD, pantalla y suspensión.
+- **Bandeja:** escenas favoritas y colores rápidos.
+- **Dispositivos:** fps máximos por dispositivo y calibración.
+- **Eventos y reglas:** ver arriba.
 
-Los perfiles propios se guardan en `profiles.toml`; el último efecto, en `state.toml`.
-Tras editar `config.toml`: `systemctl --user restart luminargb`.
+Las escenas propias se guardan en `profiles.toml`; la última, en `state.toml`. El historial de
+sensores (24 h por minuto, 7 días por hora) está en `~/.local/state/luminargb/history.json`.
 
 ## Compilar e instalar
 
@@ -60,7 +101,9 @@ Rust está instalado en `~/.cargo` (rustup, a nivel de usuario).
 ## Volver a la versión anterior
 
 Cada versión publicada lleva sus binarios en
-[Releases](https://github.com/hychian/luminargb-rs/releases). Para volver a `v1`:
+[Releases](https://github.com/hychian/luminargb-rs/releases). La v2 lee la configuración y los perfiles de la
+v1 tal cual (lo nuevo toma valores por defecto). Antes de volver, guarda una copia de
+`~/.config/luminargb/`. Para volver a `v1`:
 
 ```bash
 tar xzf luminargb-v1-linux-x86_64.tar.gz -C ~/.local/bin
