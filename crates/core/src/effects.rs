@@ -298,10 +298,51 @@ impl DeviceKind {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ZoneLayout {
     pub name: String,
     pub leds: usize,
+    /// Distribución física de las teclas, si OpenRGB da la matriz de la zona (3.6).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keymap: Option<KeyMap>,
+}
+
+/// Teclado como matriz (3.6): dónde está cada tecla y qué LED es.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct KeyMap {
+    pub width: usize,
+    pub height: usize,
+    /// Fila a fila (`row * width + col`): índice del LED en el dispositivo, o nada.
+    pub cells: Vec<Option<usize>>,
+    /// Teclas de un carácter («1», «R», «N»…) → LED del dispositivo.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub keys: std::collections::BTreeMap<String, usize>,
+}
+
+impl KeyMap {
+    /// (fila, columna) de cada uno de los `n` LEDs del dispositivo (None si no está en la matriz).
+    pub fn positions(&self, n: usize) -> Vec<Option<(usize, usize)>> {
+        let mut out = vec![None; n];
+        for (i, cell) in self.cells.iter().enumerate() {
+            if let Some(led) = *cell
+                && let Some(slot) = out.get_mut(led)
+                && self.width > 0
+            {
+                *slot = Some((i / self.width, i % self.width));
+            }
+        }
+        out
+    }
+}
+
+/// Etiqueta de una tecla de un carácter a partir del nombre de LED de OpenRGB:
+/// «Key: 1» → «1», «Key: r» → «R». Otras («Key: Left Shift», «Logo») → None.
+pub fn key_label(led_name: &str) -> Option<String> {
+    let rest = led_name.strip_prefix("Key:")?.trim();
+    let mut chars = rest.chars();
+    let c = chars.next()?;
+    (chars.next().is_none() && c.is_ascii_alphanumeric())
+        .then(|| c.to_ascii_uppercase().to_string())
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -324,6 +365,13 @@ pub struct DeviceLayout {
     pub kind_index: usize,
     #[serde(default)]
     pub kind_count: usize,
+}
+
+impl DeviceLayout {
+    /// La matriz de teclas, si alguna zona la tiene.
+    pub fn keymap(&self) -> Option<&KeyMap> {
+        self.zones.iter().find_map(|z| z.keymap.as_ref())
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -946,10 +994,34 @@ fn beamng_tach(cfg: &EffectConfig, dev: &DeviceLayout, t: f64, car: &CarState) -
         frame.fill(c);
     }
 
+    // 3.10: la marcha en su tecla (R, N, 1–9), encima de todo.
+    if dev.kind == DeviceKind::Keyboard
+        && let Some(km) = dev.keymap()
+        && let Some(label) = gear_label(car.gear)
+        && let Some(&led) = km.keys.get(&label)
+        && let Some(c) = frame.get_mut(led)
+    {
+        *c = if car.gear == 0 {
+            Rgb::new(255, 0, 0)
+        } else {
+            Rgb::WHITE
+        };
+    }
+
     for c in &mut frame {
         *c = c.with_brightness(b);
     }
     frame
+}
+
+/// Tecla de la marcha de OutGauge: 0 = R, 1 = N, 2 = primera…
+fn gear_label(gear: u8) -> Option<String> {
+    match gear {
+        0 => Some("R".into()),
+        1 => Some("N".into()),
+        2..=10 => Some((gear - 1).to_string()),
+        _ => None,
+    }
 }
 
 /// Paleta de carga: reposo azul oscuro → cian → amarillo → rojo.
@@ -1339,6 +1411,95 @@ mod tests {
     }
 
     #[test]
+    fn keymap_positions_and_labels() {
+        let km = KeyMap {
+            width: 3,
+            height: 2,
+            cells: vec![Some(0), None, Some(1), Some(2), Some(3), None],
+            keys: [("1".to_string(), 3)].into_iter().collect(),
+        };
+        assert_eq!(
+            km.positions(5),
+            vec![Some((0, 0)), Some((0, 2)), Some((1, 0)), Some((1, 1)), None]
+        );
+        assert_eq!(key_label("Key: 1").as_deref(), Some("1"));
+        assert_eq!(key_label("Key: r").as_deref(), Some("R"));
+        assert_eq!(key_label("Key: Left Shift"), None);
+        assert_eq!(key_label("Logo"), None);
+        assert_eq!(gear_label(0).as_deref(), Some("R"));
+        assert_eq!(gear_label(1).as_deref(), Some("N"));
+        assert_eq!(gear_label(4).as_deref(), Some("3"));
+    }
+
+    fn keyboard_with_matrix() -> DeviceLayout {
+        let mut keys = std::collections::BTreeMap::new();
+        for (k, led) in [("R", 0), ("N", 1), ("1", 2), ("2", 3)] {
+            keys.insert(k.to_string(), led);
+        }
+        DeviceLayout {
+            kind: DeviceKind::Keyboard,
+            leds: 6,
+            zones: vec![ZoneLayout {
+                name: "Teclado".into(),
+                leds: 6,
+                keymap: Some(KeyMap {
+                    width: 2,
+                    height: 3,
+                    cells: (0..6).map(Some).collect(),
+                    keys,
+                }),
+            }],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn beamng_gear_lights_its_key() {
+        let dev = keyboard_with_matrix();
+        let mut car = live(0.3);
+        car.gear = 3; // segunda
+        let cfg = EffectConfig {
+            kind: EffectKind::BeamngTach,
+            brightness: 100,
+            ..Default::default()
+        };
+        let f = beamng_tach(&cfg, &dev, 0.0, &car);
+        assert_eq!(f[3], Rgb::WHITE);
+        car.gear = 0;
+        let f = beamng_tach(&cfg, &dev, 0.0, &car);
+        assert_eq!(f[0], Rgb::new(255, 0, 0));
+    }
+
+    #[test]
+    fn fire_and_rain_use_keyboard_rows() {
+        let dev = keyboard_with_matrix();
+        for kind in [EffectKind::Fire, EffectKind::Rain] {
+            let cfg = EffectConfig {
+                kind,
+                brightness: 100,
+                ..Default::default()
+            };
+            let f = render_device(&cfg, &dev, 1.0, &Inputs::default());
+            assert_eq!(f.len(), 6);
+        }
+        // Fuego: la fila de abajo (LEDs 4 y 5) más brillante de media que la de arriba (0 y 1).
+        let cfg = EffectConfig {
+            kind: EffectKind::Fire,
+            brightness: 100,
+            ..Default::default()
+        };
+        let mut top = 0u32;
+        let mut bottom = 0u32;
+        for step in 0..40 {
+            let f = render_device(&cfg, &dev, step as f64 * 0.1, &Inputs::default());
+            let lum = |c: Rgb| c.r as u32 + c.g as u32 + c.b as u32;
+            top += lum(f[0]) + lum(f[1]);
+            bottom += lum(f[4]) + lum(f[5]);
+        }
+        assert!(bottom > top, "abajo {bottom} vs arriba {top}");
+    }
+
+    #[test]
     fn beamng_keyboard_follows_rpm() {
         let low = beamng(DeviceKind::Keyboard, 3, live(0.1), 0.0);
         let high = beamng(DeviceKind::Keyboard, 3, live(1.0), 0.0);
@@ -1365,10 +1526,12 @@ mod tests {
                 ZoneLayout {
                     name: "Aura Mainboard".into(),
                     leds: 2,
+                    ..Default::default()
                 },
                 ZoneLayout {
                     name: "Addressable 2".into(),
                     leds: 3,
+                    ..Default::default()
                 },
             ],
             ..Default::default()

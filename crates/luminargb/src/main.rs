@@ -434,6 +434,16 @@ fn run_cli(cmd: Cmd) -> Result<()> {
                     d.id,
                     d.name
                 );
+                if let Some(km) = d.keymap() {
+                    let mapped = km.cells.iter().flatten().count();
+                    println!(
+                        "{:<12} matriz {}×{} ({mapped} teclas; con nombre: {})",
+                        "",
+                        km.height,
+                        km.width,
+                        km.keys.keys().cloned().collect::<Vec<_>>().join("")
+                    );
+                }
             }
         }
         Cmd::Profiles => match request(&Request::ListProfiles)? {

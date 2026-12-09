@@ -560,8 +560,6 @@ checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 [[package]]
 name = "openrgb2"
 version = "0.4.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "47c1fe93fa91858f1685959af18b7136e8297c1efcf3267cd3727024afc325d7"
 dependencies = [
  "delegate",
  "flagset",

@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["crates/core", "crates/luminargb"]
+exclude = ["vendor"]
 
 [workspace.package]
 version = "2.0.0"
@@ -20,3 +21,7 @@ unwrap_used = "warn"
 lto = "thin"
 codegen-units = 4
 strip = true
+
+# 3.6: openrgb2 0.4.1 no deja leer la matriz de LEDs; copia con ese parche (ver vendor/openrgb2/PARCHE.md).
+[patch.crates-io]
+openrgb2 = { path = "vendor/openrgb2" }

@@ -366,6 +366,7 @@ mod tests {
                 .map(|(name, n)| ZoneLayout {
                     name: name.into(),
                     leds: n,
+                    ..Default::default()
                 })
                 .collect(),
             location: String::new(),

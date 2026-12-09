@@ -55,6 +55,25 @@ pub(super) fn fire(cfg: &EffectConfig, dev: &DeviceLayout, t: f64) -> Vec<Rgb> {
     let grouped = dev.kind_count > 1;
     let center = (n - 1) as f64 / 2.0;
 
+    // 3.6: teclado con matriz → filas reales, la base en la fila de abajo.
+    if let Some(km) = dev.keymap().filter(|k| k.height > 1) {
+        let top = (km.height - 1) as f64;
+        return km
+            .positions(n)
+            .into_iter()
+            .map(|pos| {
+                let Some((row, col)) = pos else {
+                    return Rgb::BLACK;
+                };
+                let h = (top - row as f64) / top;
+                let x = dev.index as f64 * 3.1 + col as f64 * 0.45;
+                let noise = value_noise_2d(x, h * 3.5 - t * speed);
+                let heat = (0.32 + 0.68 * noise) * (1.0 - 0.88 * h);
+                fire_color(heat, primary, secondary).with_brightness(cfg.brightness as i32)
+            })
+            .collect();
+    }
+
     (0..n)
         .map(|i| {
             let (x, h) = if grouped {
@@ -108,6 +127,27 @@ pub(super) fn rain(cfg: &EffectConfig, dev: &DeviceLayout, t: f64) -> Vec<Rgb> {
     let base_speed = 4.0 + (cfg.speed.clamp(1, 100) as f64 / 100.0) * 12.0;
     let grouped = dev.kind_count > 1;
     let br = cfg.brightness as i32;
+
+    // 3.6: teclado con matriz → cada columna de teclas es una columna de lluvia.
+    if let Some(km) = dev.keymap().filter(|k| k.height > 1) {
+        let track = km.height as f64 + 6.0;
+        return km
+            .positions(n)
+            .into_iter()
+            .map(|pos| {
+                let Some((row, col)) = pos else {
+                    return Rgb::BLACK;
+                };
+                let col = (dev.index as u64)
+                    .wrapping_mul(10_007)
+                    .wrapping_add(col as u64);
+                let phase = hash01(col, 0xA1);
+                let col_speed = base_speed * (0.75 + 0.5 * hash01(col, 0xB2));
+                let head_y = (t * col_speed + phase * track).rem_euclid(track);
+                drop_color(head_y - row as f64, head, trail).with_brightness(br)
+            })
+            .collect();
+    }
 
     (0..n)
         .map(|i| {

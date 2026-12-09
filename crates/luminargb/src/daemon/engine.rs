@@ -15,7 +15,7 @@ use lumina_core::calibration::calibrate;
 use lumina_core::config::night_factor;
 use lumina_core::device::{assign_ids, layout_signature, set_kind_positions};
 use lumina_core::effects::{
-    DeviceKind, DeviceLayout, EffectConfig, EffectKind, Inputs, ZoneLayout,
+    DeviceKind, DeviceLayout, EffectConfig, EffectKind, Inputs, KeyMap, ZoneLayout, key_label,
 };
 use lumina_core::ipc::DeviceFrame;
 use lumina_core::scene::{Layer, Target, compose_frame, frame_period_for};
@@ -74,13 +74,7 @@ fn layouts(controllers: &[Controller]) -> Vec<DeviceLayout> {
             name: c.name().to_string(),
             kind: device_kind(c.device_type()),
             leds: c.num_leds(),
-            zones: c
-                .get_all_zones()
-                .map(|z| ZoneLayout {
-                    name: z.name().to_string(),
-                    leds: z.num_leds(),
-                })
-                .collect(),
+            zones: zone_layouts(c),
             location: c.location().trim().to_string(),
             kind_index: 0,
             kind_count: 0,
@@ -88,6 +82,47 @@ fn layouts(controllers: &[Controller]) -> Vec<DeviceLayout> {
         .collect::<Vec<_>>();
     set_kind_positions(&mut out);
     out
+}
+
+/// Zonas del controlador; las que tienen matriz (teclados) llevan su [`KeyMap`] (3.6), con
+/// los índices de LED ya contados desde el principio del dispositivo.
+fn zone_layouts(c: &Controller) -> Vec<ZoneLayout> {
+    let names: Vec<String> = c.led_iter().map(|l| l.name().to_string()).collect();
+    let mut offset = 0usize;
+    c.get_all_zones()
+        .map(|z| {
+            let start = offset;
+            let leds = z.num_leds();
+            offset += leds;
+            let keymap = z.matrix_data().map(|m| {
+                let (w, h) = (m.width(), m.height());
+                KeyMap {
+                    width: w as usize,
+                    height: h as usize,
+                    cells: (0..h)
+                        .flat_map(|r| (0..w).map(move |col| (r, col)))
+                        .map(|(r, col)| {
+                            m.get(r, col)
+                                .map(|v| start + v as usize)
+                                .filter(|&led| led < start + leds)
+                        })
+                        .collect(),
+                    keys: names
+                        .iter()
+                        .enumerate()
+                        .skip(start)
+                        .take(leds)
+                        .filter_map(|(i, n)| key_label(n).map(|k| (k, i)))
+                        .collect(),
+                }
+            });
+            ZoneLayout {
+                name: z.name().to_string(),
+                leds,
+                keymap,
+            }
+        })
+        .collect()
 }
 
 /// Firma de la lista actual de OpenRGB (0 si no se puede leer).
