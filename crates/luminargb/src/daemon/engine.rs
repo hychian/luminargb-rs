@@ -394,6 +394,7 @@ async fn drive(ctx: &Arc<Ctx>, client: &OpenRgbClient, controllers: Vec<Controll
                     t,
                     &inputs,
                     fade,
+                    &[],
                     flash_target.as_ref().map(|(c, tg)| (*c, tg)),
                 );
                 // Calibración del dispositivo (gamma, blanco, brillo máximo), lo último.
