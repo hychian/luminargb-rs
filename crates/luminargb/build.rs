@@ -20,4 +20,5 @@ fn main() {
     println!("cargo:rustc-env=LONG_VERSION={version}");
     println!("cargo:rerun-if-changed=../../.git/HEAD");
     println!("cargo:rerun-if-changed=../../.git/index");
+    println!("cargo:rerun-if-changed=../../.git/refs/heads");
 }
