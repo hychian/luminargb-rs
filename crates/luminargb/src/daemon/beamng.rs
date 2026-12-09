@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use std::time::{Duration, Instant};
 
+use lumina_core::effects::EffectKind;
 use lumina_core::outgauge::{CarState, CarTracker, parse};
 use tokio::net::UdpSocket;
 
@@ -34,12 +35,12 @@ async fn receive(sock: UdpSocket, out: Arc<Mutex<CarState>>) {
     }
 }
 
-/// Abre o cierra el socket según el efecto activo.
+/// Abre o cierra el socket según la escena (base o alguna capa de BeamNG).
 pub async fn manage(ctx: Arc<super::Ctx>) {
     let mut task: Option<tokio::task::JoinHandle<()>> = None;
     let mut failed_at: Option<Instant> = None;
     loop {
-        let want = ctx.lock().effect.kind.needs_car();
+        let want = ctx.lock().scene_uses(EffectKind::needs_car);
         match (want, task.is_some()) {
             (true, false) if failed_at.is_none_or(|t| t.elapsed() >= RETRY) => {
                 match UdpSocket::bind(ADDR).await {

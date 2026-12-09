@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 
 use lumina_core::audio::{Analyzer, WINDOW};
 use lumina_core::audio_source::{AudioApp, AudioSource, audio_apps, find_app, pw_record_args};
-use lumina_core::effects::AudioLevels;
+use lumina_core::effects::{AudioLevels, EffectKind};
 use tokio::io::AsyncReadExt;
 use tokio::process::{Child, Command};
 
@@ -81,11 +81,6 @@ pub async fn list_apps() -> Vec<AudioApp> {
     }
 }
 
-/// ¿Algún efecto de la escena (base o capas) usa el audio?
-fn scene_needs_audio(s: &super::Shared) -> bool {
-    s.effect.kind.needs_audio() || s.layers.iter().any(|l| l.effect.kind.needs_audio())
-}
-
 /// Arranca o para la captura según haga falta (efecto de audio o suscriptores) y la
 /// relanza si cambia la fuente o, con una aplicación, si esta se cierra o vuelve a abrir.
 pub async fn manage(ctx: std::sync::Arc<super::Ctx>) {
@@ -100,7 +95,7 @@ pub async fn manage(ctx: std::sync::Arc<super::Ctx>) {
         let (want, source) = {
             let s = ctx.lock();
             (
-                scene_needs_audio(&s) || s.audio_subscribers > 0,
+                s.scene_uses(EffectKind::needs_audio) || s.audio_subscribers > 0,
                 s.audio_source.clone(),
             )
         };

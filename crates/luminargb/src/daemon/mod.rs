@@ -78,6 +78,13 @@ pub struct Ctx {
     pub car_state: Arc<Mutex<lumina_core::outgauge::CarState>>,
 }
 
+impl Shared {
+    /// ¿Algún efecto de la escena (base o capas) cumple `f`?
+    pub fn scene_uses(&self, f: impl Fn(EffectKind) -> bool) -> bool {
+        f(self.effect.kind) || self.layers.iter().any(|l| f(l.effect.kind))
+    }
+}
+
 impl Ctx {
     pub fn lock(&self) -> MutexGuard<'_, Shared> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
