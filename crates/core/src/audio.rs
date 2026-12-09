@@ -25,6 +25,8 @@ pub struct Analyzer {
     peak: [f32; AUDIO_BANDS],
     beat_detector: BeatDetector,
     beat: f32,
+    /// Segundos desde el último golpe.
+    since_beat: f32,
     /// Pico retenido por canal y banda, y cuánto lleva retenido (s).
     held: [[(f32, f32); AUDIO_BANDS]; 2],
 }
@@ -64,6 +66,7 @@ impl Analyzer {
             beat_detector: BeatDetector::new(),
             beat: 0.0,
             held: [[(0.0, 0.0); AUDIO_BANDS]; 2],
+            since_beat: f32::MAX,
         }
     }
 
@@ -133,11 +136,15 @@ impl Analyzer {
             self.smooth = [[0.0; AUDIO_BANDS]; 2];
             self.held = [[(0.0, 0.0); AUDIO_BANDS]; 2];
             self.beat = 0.0;
+            self.since_beat = f32::MAX;
+            out.since_beat = f32::MAX;
             self.beat_detector.feed(&out.bands, dt);
             return out;
         }
+        self.since_beat += dt as f32;
         if let Some(strength) = self.beat_detector.feed(&out.bands, dt) {
             self.beat = strength;
+            self.since_beat = 0.0;
         } else {
             self.beat *= 0.5;
             if self.beat < 1e-3 {
@@ -146,6 +153,7 @@ impl Analyzer {
         }
         out.beat = self.beat;
         out.bpm = self.beat_detector.bpm();
+        out.since_beat = self.since_beat;
         out
     }
 }
