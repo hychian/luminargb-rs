@@ -17,6 +17,8 @@ use crate::ipc::{Request, Response, socket_path};
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 /// Espera entre intentos de reconexión de una suscripción.
 pub const RECONNECT_EVERY: Duration = Duration::from_secs(2);
+/// Cada cuánto se vuelve a mirar `want()` mientras no se quiere la suscripción.
+const IDLE_POLL: Duration = Duration::from_millis(300);
 
 fn connect(path: &Path) -> io::Result<UnixStream> {
     UnixStream::connect(path)
@@ -81,8 +83,12 @@ pub fn subscribe(
         .name(name.into())
         .spawn(move || {
             loop {
-                if want()
-                    && let Ok(mut stream) = connect(path.as_ref())
+                // Sin interés: se mira a menudo para conectar en cuanto haga falta.
+                if !want() {
+                    std::thread::sleep(IDLE_POLL);
+                    continue;
+                }
+                if let Ok(mut stream) = connect(path.as_ref())
                     && stream.set_read_timeout(read_timeout).is_ok()
                     && send_line(&mut stream, &req).is_ok()
                 {
