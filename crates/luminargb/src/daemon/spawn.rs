@@ -21,7 +21,7 @@ pub fn detached(args: &[&str]) {
                 let _ = child.wait().await;
             });
         }
-        Err(e) => eprintln!("[spawn] no se pudo lanzar «{desc}»: {e}"),
+        Err(e) => tracing::error!("[spawn] no se pudo lanzar «{desc}»: {e}"),
     }
 }
 

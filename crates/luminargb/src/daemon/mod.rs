@@ -314,7 +314,7 @@ async fn saver(ctx: Arc<Ctx>) {
             .await
             .unwrap_or(Ok(()))
         {
-            eprintln!("[estado] no se pudo guardar: {e:#}");
+            tracing::warn!("[estado] no se pudo guardar: {e:#}");
         }
     }
 }
@@ -328,16 +328,35 @@ fn supervise(name: &'static str, ctx: Arc<Ctx>, make: fn(Arc<Ctx>) -> TaskFuture
             let res = tokio::spawn(make(ctx.clone())).await;
             match res {
                 Err(e) if e.is_panic() => {
-                    eprintln!("[{name}] la tarea falló (pánico); se relanza en 3 s")
+                    tracing::error!("[{name}] la tarea falló (pánico); se relanza en 3 s")
                 }
-                _ => eprintln!("[{name}] la tarea terminó; se relanza en 3 s"),
+                _ => tracing::warn!("[{name}] la tarea terminó; se relanza en 3 s"),
             }
             tokio::time::sleep(Duration::from_secs(3)).await;
         }
     });
 }
 
+/// Inicializa `tracing` usando `RUST_LOG` (por defecto `info`), sin hora (journald
+/// ya la añade) y sin colores cuando `stdout` no es una terminal.
+fn init_logging() {
+    use std::io::IsTerminal;
+    use tracing_subscriber::EnvFilter;
+
+    let filter = EnvFilter::builder()
+        .with_default_directive(tracing::level_filters::LevelFilter::INFO.into())
+        .from_env_lossy();
+
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .without_time()
+        .with_ansi(std::io::stdout().is_terminal())
+        .try_init();
+}
+
 pub async fn run() -> Result<()> {
+    init_logging();
+
     let dir = config_dir();
     let cfg = Config::load_or_create(&Config::path())
         .with_context(|| format!("config inválida en {}", Config::path().display()))?;
@@ -350,7 +369,7 @@ pub async fn run() -> Result<()> {
     let system = match zbus::Connection::system().await {
         Ok(c) => Some(c),
         Err(e) => {
-            eprintln!("[dbus] sin bus del sistema: {e}");
+            tracing::warn!("[dbus] sin bus del sistema: {e}");
             None
         }
     };
@@ -394,7 +413,7 @@ pub async fn run() -> Result<()> {
     let (tray_tx, mut tray_rx) = mpsc::unbounded_channel::<Request>();
 
     let listener = ipc::bind().context("no se pudo crear el socket IPC")?;
-    eprintln!(
+    tracing::info!(
         "[ipc] escuchando en {}",
         lumina_core::ipc::socket_path().display()
     );
@@ -416,7 +435,7 @@ pub async fn run() -> Result<()> {
             let ctx = ctx2.clone();
             tokio::spawn(async move {
                 if let Response::Error { message } = handle(&ctx, req).await {
-                    eprintln!("[bandeja] {message}");
+                    tracing::warn!("[bandeja] {message}");
                     spawn::notify("LuminaRGB", &message);
                 }
             });
@@ -431,6 +450,6 @@ pub async fn run() -> Result<()> {
     ctx.saved_state().save(&dir).ok();
     fans::on_shutdown(&ctx);
     ipc::cleanup();
-    eprintln!("[daemon] detenido");
+    tracing::info!("[daemon] detenido");
     Ok(())
 }

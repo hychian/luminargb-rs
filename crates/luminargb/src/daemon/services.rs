@@ -250,7 +250,7 @@ pub async fn run(ctx: Arc<Ctx>) {
     let mut jobs = match jobs {
         Ok(j) => Some(j),
         Err(e) => {
-            eprintln!("[servicios] sin señales de systemd ({e}); solo comprobación periódica");
+            tracing::warn!("[servicios] sin señales de systemd ({e}); solo comprobación periódica");
             None
         }
     };

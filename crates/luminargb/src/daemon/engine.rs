@@ -64,7 +64,7 @@ async fn restart_openrgb(ctx: &Ctx, restart: bool) {
             mgr.start_unit(unit, "replace").await
         };
         if let Err(e) = res {
-            eprintln!(
+            tracing::warn!(
                 "[openrgb] no se pudo {} {unit}: {e}",
                 if restart { "reiniciar" } else { "arrancar" }
             );
@@ -100,14 +100,14 @@ pub async fn run(ctx: Arc<Ctx>) {
                         empty_since = None;
                         let controllers: Vec<Controller> = group.into_iter().collect();
                         if let Err(e) = drive(&ctx, &client, controllers).await {
-                            eprintln!("[openrgb] conexión perdida: {e:#}");
+                            tracing::warn!("[openrgb] conexión perdida: {e:#}");
                         }
                     }
                     Ok(_) => {
                         // OpenRGB a veces arranca sin detectar los dispositivos I²C.
                         let since = *empty_since.get_or_insert_with(Instant::now);
                         if since.elapsed() > Duration::from_secs(20) {
-                            eprintln!(
+                            tracing::warn!(
                                 "[openrgb] sin dispositivos tras 20 s; reiniciando el servidor"
                             );
                             restart_openrgb(&ctx, true).await;
@@ -118,7 +118,7 @@ pub async fn run(ctx: Arc<Ctx>) {
                             tokio::time::sleep(Duration::from_secs(2)).await;
                         }
                     }
-                    Err(e) => eprintln!("[openrgb] no se pudo leer los dispositivos: {e}"),
+                    Err(e) => tracing::warn!("[openrgb] no se pudo leer los dispositivos: {e}"),
                 }
                 set_connected(&ctx, false, vec![]);
             }
@@ -162,7 +162,7 @@ async fn drive(ctx: &Arc<Ctx>, client: &OpenRgbClient, controllers: Vec<Controll
     let mut devices: Vec<Device> = Vec::with_capacity(controllers.len());
     for (i, c) in controllers.into_iter().enumerate() {
         if let Err(e) = c.set_controllable_mode().await {
-            eprintln!(
+            tracing::debug!(
                 "[openrgb] {}: sin modo Direct ({e}); se usará igualmente",
                 c.name()
             );
@@ -177,7 +177,7 @@ async fn drive(ctx: &Arc<Ctx>, client: &OpenRgbClient, controllers: Vec<Controll
     }
     let layouts: Vec<DeviceLayout> = devices.iter().map(|d| d.layout.clone()).collect();
     let total: usize = layouts.iter().map(|l| l.leds).sum();
-    eprintln!(
+    tracing::info!(
         "[openrgb] conectado: {} dispositivos, {total} LEDs",
         layouts.len()
     );

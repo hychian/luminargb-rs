@@ -389,7 +389,7 @@ pub async fn run(ctx: Arc<Ctx>, tx: UnboundedSender<Request>) {
         match tray.clone_for_retry().spawn().await {
             Ok(h) => break h,
             Err(e) => {
-                eprintln!("[bandeja] no disponible todavía: {e}; reintento en 5 s");
+                tracing::debug!("[bandeja] no disponible todavía: {e}; reintento en 5 s");
                 tokio::time::sleep(std::time::Duration::from_secs(5)).await;
             }
         }
