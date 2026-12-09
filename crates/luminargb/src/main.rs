@@ -173,8 +173,15 @@ fn print_status(s: &Snapshot) {
     let t = &s.telemetry;
     println!("\n{line}\n           LUMINARGB — ESTADO\n{line}");
     println!(
-        " CPU: {:.1} °C | carga {:.0}%   GPU: {:.1} °C   RAM: {:.1} °C | {}/{} GiB",
-        t.cpu_temp, t.cpu_load, t.gpu_temp, t.ram_temp, t.ram_used_gib, t.ram_total_gib
+        " CPU: {:.1} °C ({:.0}%, {:.0} W)  GPU: {:.1} °C ({:.0} W)  RAM: {:.1} °C ({}/{} GiB)",
+        t.cpu_temp,
+        t.cpu_load,
+        t.cpu_power_w,
+        t.gpu_temp,
+        t.gpu_power_w,
+        t.ram_temp,
+        t.ram_used_gib,
+        t.ram_total_gib
     );
     println!(" Modo de energía: {}", s.power.mode.label());
     println!("{}", "-".repeat(64));

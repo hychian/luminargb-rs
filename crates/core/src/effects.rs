@@ -337,6 +337,37 @@ pub struct Telemetry {
     pub core_loads: Vec<f64>,
     pub ram_used_gib: f64,
     pub ram_total_gib: f64,
+    #[serde(default)]
+    pub cpu_power_w: f64,
+    /// 0–100
+    #[serde(default)]
+    pub gpu_busy: f64,
+    #[serde(default)]
+    pub gpu_junction: f64,
+    #[serde(default)]
+    pub gpu_mem_temp: f64,
+    #[serde(default)]
+    pub gpu_power_w: f64,
+    #[serde(default)]
+    pub gpu_fan_rpm: u32,
+    #[serde(default)]
+    pub vram_used_gib: f64,
+    #[serde(default)]
+    pub vram_total_gib: f64,
+    #[serde(default)]
+    pub swap_used_gib: f64,
+    #[serde(default)]
+    pub net_rx_bps: f64,
+    #[serde(default)]
+    pub net_tx_bps: f64,
+    #[serde(default)]
+    pub disk_read_bps: f64,
+    #[serde(default)]
+    pub disk_write_bps: f64,
+    #[serde(default)]
+    pub uptime_secs: u64,
+    #[serde(default)]
+    pub load_avg: [f64; 3],
 }
 
 pub const AUDIO_BANDS: usize = 16;
@@ -1852,5 +1883,30 @@ kind = "load_reactive"
             );
             assert!(icon.is_ascii(), "{kind:?} no es ASCII: {icon:?}");
         }
+    }
+
+    #[test]
+    fn old_telemetry_json_parses() {
+        let old = r#"{
+            "cpu_temp": 52.5,
+            "gpu_temp": 44.0,
+            "ram_temp": 36.2,
+            "cpu_load": 18.0,
+            "core_loads": [10.0, 26.0],
+            "ram_used_gib": 16.4,
+            "ram_total_gib": 62.8
+        }"#;
+        let t: Telemetry = serde_json::from_str(old).unwrap();
+        assert_eq!(t.cpu_temp, 52.5);
+        assert_eq!(t.gpu_temp, 44.0);
+        assert_eq!(t.ram_temp, 36.2);
+        assert_eq!(t.cpu_load, 18.0);
+        assert_eq!(t.core_loads, vec![10.0, 26.0]);
+        assert_eq!(t.ram_used_gib, 16.4);
+        assert_eq!(t.ram_total_gib, 62.8);
+        assert_eq!(t.cpu_power_w, 0.0);
+        assert_eq!(t.gpu_fan_rpm, 0);
+        assert_eq!(t.uptime_secs, 0);
+        assert_eq!(t.load_avg, [0.0; 3]);
     }
 }
