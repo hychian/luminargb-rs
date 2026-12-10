@@ -93,6 +93,7 @@ pub async fn run(ctx: Arc<Ctx>) {
                     progress: Some(1.0),
                     state: EventState::Done,
                     label: t.label.clone(),
+                    test: false,
                 });
                 super::spawn::notify(
                     "LuminaRGB · Temporizador",
@@ -109,6 +110,7 @@ pub async fn run(ctx: Arc<Ctx>) {
                         progress: Some(p),
                         state: EventState::Running,
                         label: t.label.clone(),
+                        test: false,
                     });
                 }
             }
@@ -133,6 +135,7 @@ pub async fn run(ctx: Arc<Ctx>) {
                     progress: None,
                     state,
                     label: now.clone().or_else(|| android.clone()).unwrap_or_default(),
+                    test: false,
                 });
             }
             android = now;

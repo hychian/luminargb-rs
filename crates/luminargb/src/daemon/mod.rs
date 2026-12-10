@@ -506,6 +506,7 @@ pub async fn handle(ctx: &Arc<Ctx>, req: Request) -> Response {
                         progress: None,
                         state: EventState::Done,
                         label: String::new(),
+                        test: false,
                     });
                 }
                 Response::msg(if had {

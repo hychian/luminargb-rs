@@ -208,6 +208,9 @@ pub struct EventUpdate {
     /// Texto para mostrar (`[812/2040] CC drivers/gpu/…`).
     #[serde(default)]
     pub label: String,
+    /// Si es una prueba desde la UI: al terminar no emite destello.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub test: bool,
 }
 
 /// Evento en curso gestionado por [`EventManager`].
@@ -219,6 +222,8 @@ pub struct ActiveEvent {
     pub label: String,
     pub started: f64,
     pub updated: f64,
+    #[serde(default)]
+    pub test: bool,
 }
 
 /// Destello de aviso emitido al terminar un evento con [`OnEnd::Flash`].
@@ -275,6 +280,7 @@ impl EventManager {
                     ev.progress = u.progress;
                     ev.label = u.label;
                     ev.updated = now;
+                    ev.test = u.test;
                 } else {
                     self.active.push(ActiveEvent {
                         kind: u.kind,
@@ -283,12 +289,24 @@ impl EventManager {
                         label: u.label,
                         started: now,
                         updated: now,
+                        test: u.test,
                     });
                 }
                 None
             }
             EventState::Done | EventState::Failed => {
-                self.active.retain(|a| !(a.kind == u.kind && a.id == u.id));
+                let mut is_test = u.test;
+                self.active.retain(|a| {
+                    if a.kind == u.kind && a.id == u.id {
+                        is_test |= a.test;
+                        false
+                    } else {
+                        true
+                    }
+                });
+                if is_test {
+                    return None;
+                }
                 match cfg.on_end {
                     OnEnd::Restore => None,
                     OnEnd::Flash { ms } => Some(EventFlash {
@@ -448,6 +466,7 @@ mod tests {
             progress,
             state,
             label: String::new(),
+            test: false,
         }
     }
 
@@ -790,5 +809,52 @@ mod tests {
         }
         mgr.set_configs(cfgs);
         assert!(mgr.active().is_empty());
+    }
+
+    #[test]
+    fn test_done_does_not_flash() {
+        let mut mgr = EventManager::new(default_events());
+        // Build tiene OnEnd::Flash { ms: 1500 }.
+        let mut start = update_msg(EventKind::Build, "test-1", Some(0.5), EventState::Running);
+        start.test = true;
+        assert!(mgr.update(1.0, start).is_none());
+        assert_eq!(mgr.active().len(), 1);
+        assert!(mgr.active()[0].test);
+
+        let done_from_test = update_msg(EventKind::Build, "test-1", None, EventState::Done);
+        assert!(mgr.update(2.0, done_from_test).is_none());
+        assert!(mgr.active().is_empty());
+
+        // También sin Running previo si Done lleva test: true.
+        let mut direct_done = update_msg(EventKind::Build, "test-2", None, EventState::Failed);
+        direct_done.test = true;
+        assert!(mgr.update(3.0, direct_done).is_none());
+
+        // Con test: false sí emite el destello.
+        mgr.update(
+            4.0,
+            update_msg(EventKind::Build, "real", Some(0.5), EventState::Running),
+        );
+        let flash = mgr.update(
+            5.0,
+            update_msg(EventKind::Build, "real", None, EventState::Done),
+        );
+        assert!(flash.is_some());
+    }
+
+    #[test]
+    fn old_event_update_json_parses() {
+        let old_json =
+            r#"{"kind":"build","id":"b1","progress":0.5,"state":"running","label":"compilando"}"#;
+        let parsed: EventUpdate = serde_json::from_str(old_json).unwrap();
+        assert!(!parsed.test);
+
+        let serialized = serde_json::to_string(&parsed).unwrap();
+        assert!(!serialized.contains("\"test\""));
+
+        let mut with_test = parsed;
+        with_test.test = true;
+        let serialized_test = serde_json::to_string(&with_test).unwrap();
+        assert!(serialized_test.contains("\"test\":true"));
     }
 }
