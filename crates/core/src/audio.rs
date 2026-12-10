@@ -34,7 +34,13 @@ pub struct Analyzer {
     held: [[(f32, f32); AUDIO_BANDS]; 2],
     /// Ventanas seguidas por debajo de `SILENCE_DB`.
     quiet_windows: u32,
+    /// Niveles en dB mostrados: ataque inmediato, caída de `DB_FALL_PER_SEC`.
+    shown_db: [f32; AUDIO_BANDS],
+    shown_rms_db: f32,
 }
+
+/// Caída de los niveles en dB: lo bastante lenta para leerse, sin ocultar los golpes.
+const DB_FALL_PER_SEC: f32 = 20.0;
 
 /// Ventanas (de ~21 ms) por debajo de `SILENCE_DB` para declarar silencio: medio segundo.
 const SILENT_AFTER: u32 = (0.5 * RATE / WINDOW as f32) as u32 + 1;
@@ -82,6 +88,8 @@ impl Analyzer {
             held: [[(0.0, 0.0); AUDIO_BANDS]; 2],
             since_beat: f32::MAX,
             quiet_windows: 0,
+            shown_db: [DB_FLOOR; AUDIO_BANDS],
+            shown_rms_db: DB_FLOOR,
         }
     }
 
@@ -132,14 +140,27 @@ impl Analyzer {
         let (el, pl) = self.energies(left);
         let (er, pr) = self.energies(right);
         let energy = [el, er];
-        let db = std::array::from_fn(|b| Self::band_db(pl[b].max(pr[b])));
-        let rms_db = Self::rms_db(left).max(Self::rms_db(right));
-        if rms_db < SILENCE_DB {
+        let raw_db: [f32; AUDIO_BANDS] = std::array::from_fn(|b| Self::band_db(pl[b].max(pr[b])));
+        let raw_rms = Self::rms_db(left).max(Self::rms_db(right));
+        if raw_rms < SILENCE_DB {
             self.quiet_windows = self.quiet_windows.saturating_add(1);
         } else {
             self.quiet_windows = 0;
         }
         let is_silent = self.quiet_windows >= SILENT_AFTER;
+        let fall = DB_FALL_PER_SEC * WINDOW as f32 / RATE;
+        let follow = |shown: f32, raw: f32| {
+            if is_silent {
+                DB_FLOOR
+            } else {
+                raw.max(shown - fall)
+            }
+        };
+        for (b, raw) in raw_db.iter().enumerate() {
+            self.shown_db[b] = follow(self.shown_db[b], *raw);
+        }
+        self.shown_rms_db = follow(self.shown_rms_db, raw_rms);
+        let (db, rms_db) = (self.shown_db, self.shown_rms_db);
         let mut out = AudioLevels::default();
         for b in 0..AUDIO_BANDS {
             let e = energy[0][b].max(energy[1][b]);
@@ -277,6 +298,18 @@ mod tests {
     }
 
     #[test]
+    fn db_falls_smoothly() {
+        let mut a = Analyzer::new();
+        let loud = run(&mut a, 1_000.0, 0.5, 10).rms_db;
+        let next = run(&mut a, 1_000.0, 0.05, 1).rms_db;
+        assert!(loud - next <= 0.5, "{loud} → {next}");
+        // El ataque es inmediato.
+        let mut a = Analyzer::new();
+        run(&mut a, 1_000.0, 0.05, 10);
+        assert!(run(&mut a, 1_000.0, 0.5, 1).rms_db > -7.0);
+    }
+
+    #[test]
     fn silence_reads_as_silence() {
         let mut a = Analyzer::new();
         run(&mut a, 1_000.0, 0.5, 10);
@@ -290,9 +323,9 @@ mod tests {
 
     #[test]
     fn half_amplitude_is_minus_6_db() {
-        let mut a = Analyzer::new();
-        let loud = run(&mut a, 1_000.0, 0.5, 4).rms_db;
-        let quiet = run(&mut a, 1_000.0, 0.25, 4).rms_db;
+        // Analizadores separados: los dB caen despacio a propósito (`db_falls_smoothly`).
+        let loud = run(&mut Analyzer::new(), 1_000.0, 0.5, 4).rms_db;
+        let quiet = run(&mut Analyzer::new(), 1_000.0, 0.25, 4).rms_db;
         assert!((loud - quiet - 6.02).abs() < 0.5, "{loud} {quiet}");
         assert!((loud + 6.02).abs() < 0.5, "seno a 0,5 ≈ −6 dBFS: {loud}");
     }
@@ -361,10 +394,14 @@ mod tests {
         assert_eq!(l.left, l.right);
         let silence = vec![0.0; WINDOW];
         // Los niveles de los LED caen a cero al momento; `silent` espera medio segundo.
+        // (Los dB son para mostrar y caen despacio: no cuentan aquí.)
+        let l = a.process_stereo(&silence, &silence);
         assert_eq!(
-            a.process_stereo(&silence, &silence),
+            l,
             AudioLevels {
                 silent: false,
+                db: l.db,
+                rms_db: l.rms_db,
                 ..AudioLevels::default()
             }
         );
