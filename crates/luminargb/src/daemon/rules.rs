@@ -157,6 +157,12 @@ async fn poll_virsh() -> Vec<String> {
     }
 }
 
+/// El bucle puede descansar: ninguna regla encendida, ninguna prueba y ninguna regla
+/// mandando todavía (si la había, hay que pasar por el motor para devolver lo de antes).
+pub fn rules_idle(rules: &[Rule], testing: bool, active: Option<usize>) -> bool {
+    rules.iter().all(|r| !r.enabled) && !testing && active.is_none()
+}
+
 /// ¿Alguna regla habilitada necesita escuchar OutGauge?
 pub fn rules_want_outgauge(ctx: &Ctx) -> bool {
     ctx.lock()
@@ -179,7 +185,8 @@ pub async fn run(ctx: Arc<Ctx>) {
         tokio::time::sleep(EVERY).await;
         let now = started.elapsed().as_secs_f64();
         let rules = ctx.lock().cfg.rules.clone();
-        if rules.iter().all(|r| !r.enabled) && ctx.lock().rule_test.is_none() {
+        let testing = ctx.lock().rule_test.is_some();
+        if rules_idle(&rules, testing, engine.active_rule()) {
             let mut s = ctx.lock();
             s.rules_want_audio = false;
             s.rule_inputs = None;
@@ -380,6 +387,18 @@ mod tests {
             }
         );
         assert!(needs(&[rule(Trigger::AudioPlaying)]).audio);
+    }
+
+    #[test]
+    fn disabling_all_rules_still_restores() {
+        let mut off = rule(Trigger::CpuTempAbove(80));
+        off.enabled = false;
+        // Sin reglas activas ni prueba, el bucle descansa…
+        assert!(rules_idle(std::slice::from_ref(&off), false, None));
+        // …pero no si una regla seguía mandando: hay que devolver lo de antes.
+        assert!(!rules_idle(std::slice::from_ref(&off), false, Some(0)));
+        assert!(!rules_idle(std::slice::from_ref(&off), true, None));
+        assert!(!rules_idle(&[rule(Trigger::ScreenOff)], false, None));
     }
 
     #[test]
