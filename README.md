@@ -35,20 +35,14 @@ Eventos que vienen de serie (se cambian en `[[events]]` o en el panel Iluminaci�
 | Android | alfombrilla | 15 | sí |
 | pomodoro (`timer`) | RAM | 30 | sí |
 
-**Reglas** (`[[rules]]`): mientras se cumple la condición, se pone una escena. Condiciones:
-`process_running` (con `*` y `?`), `steam_game`, `outgauge_active` (BeamNG conduciendo), `idle`,
-`screen_off`, `power_mode` y `time_range` (`"23:00-07:00"`). Si se cumplen varias, gana la de prioridad
-más alta; al dejar de cumplirse vuelve la escena anterior.
-
-```toml
-[[rules]]
-when = { kind = "process_running", value = "BeamNG*" }
-scene = "BeamNG"
-priority = 10
-```
-
-`night_cap` limita el brillo por franja horaria, y `[calibration."<id>"]` corrige la gamma y el
-balance de blancos por dispositivo (`luminargb devices` da los id).
+**Reglas** (`[[rules]]`): mientras se cumple la condición, se pone una escena o se hace una acción
+(`action`: brillo, modo de energía o apagar LEDs); al dejar de cumplirse vuelve lo que había.
+Condiciones: proceso en marcha, juego de Steam, BeamNG (OutGauge), inactividad, pantallas apagadas,
+modo de energía, franja horaria, temperatura de CPU/GPU, carga sostenida de CPU, suena algo, una
+aplicación reproduce audio, días de la semana, tablet conectada, compilación en marcha y VM encendida;
+se combinan con `all`, `any` y `not`. Cada regla admite `delay_s` (espera antes de activarse),
+`hold_s` (sigue activa tras dejar de cumplirse, sin parpadeos), `priority` (empate: la primera) y
+`name`. Las entradas caras (adb, virsh, aplicaciones de audio) solo se leen si alguna regla las usa.
 
 ## CLI
 
