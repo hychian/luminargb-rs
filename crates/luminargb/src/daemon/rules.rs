@@ -143,6 +143,60 @@ async fn poll_virsh() -> Vec<String> {
     }
 }
 
+/// Últimos [`LOAD_WINDOW_S`] segundos de carga de CPU (una muestra por segundo).
+#[derive(Default)]
+pub struct LoadWindow(VecDeque<u8>);
+
+impl LoadWindow {
+    pub fn push_secs(&mut self, load: u8, secs: usize) {
+        for _ in 0..secs {
+            if self.0.len() >= LOAD_WINDOW_S as usize {
+                self.0.pop_front();
+            }
+            self.0.push_back(load);
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    pub fn samples(&self) -> Vec<u8> {
+        self.0.iter().copied().collect()
+    }
+}
+
+/// «Suena algo»: 2 s seguidos sin silencio. `since`: desde cuándo suena.
+pub fn audio_playing(since: &mut Option<Instant>, silent: bool, now: Instant) -> bool {
+    if silent {
+        *since = None;
+        return false;
+    }
+    let start = *since.get_or_insert(now);
+    now.saturating_duration_since(start) >= Duration::from_secs(2)
+}
+
+/// Hay una compilación de verdad (las de «Probar» en Eventos no cuentan).
+pub fn real_build_running(active: &[lumina_core::events::ActiveEvent]) -> bool {
+    active.iter().any(|e| e.kind == EventKind::Build && !e.test)
+}
+
+/// «Probar» una regla: índice válido, como mucho 10 min y el mensaje contando desde 1.
+pub fn test_rule_request(
+    index: usize,
+    secs: u32,
+    n_rules: usize,
+) -> Result<(usize, u32, String), String> {
+    if index >= n_rules {
+        return Err(format!("no existe la regla {}", index + 1));
+    }
+    Ok((
+        index,
+        secs.min(600),
+        format!("Probando la regla {}", index + 1),
+    ))
+}
+
 /// El bucle puede descansar: ninguna regla encendida, ninguna prueba y ninguna regla
 /// mandando todavía (si la había, hay que pasar por el motor para devolver lo de antes).
 pub fn rules_idle(rules: &[Rule], testing: bool, active: Option<usize>) -> bool {
@@ -163,8 +217,8 @@ pub async fn run(ctx: Arc<Ctx>) {
     let started = Instant::now();
     // Desde cuándo están apagadas todas las pantallas (cuenta como inactividad).
     let mut screens_off_since: Option<Instant> = None;
-    let window = LOAD_WINDOW_S as usize;
-    let mut cpu_load_recent: VecDeque<u8> = VecDeque::with_capacity(window);
+    let mut cpu_load_recent = LoadWindow::default();
+    let mut audio_since: Option<Instant> = None;
     let mut last_rules: Vec<Rule> = Vec::new();
     let mut virsh_cache: Option<(Instant, Vec<String>)> = None;
 
@@ -182,6 +236,9 @@ pub async fn run(ctx: Arc<Ctx>) {
             s.rules_want_audio = false;
             s.rule_inputs = None;
             s.rule_states.clear();
+            drop(s);
+            cpu_load_recent.clear();
+            audio_since = None;
             continue;
         }
 
@@ -217,17 +274,13 @@ pub async fn run(ctx: Arc<Ctx>) {
                 s.telemetry.cpu_temp.round().max(0.0) as u32,
                 s.telemetry.gpu_temp.round().max(0.0) as u32,
                 s.telemetry.cpu_load.round().clamp(0.0, 100.0) as u8,
-                s.events.active().iter().any(|e| e.kind == EventKind::Build),
+                real_build_running(s.events.active()),
             )
         };
-        for _ in 0..3 {
-            if cpu_load_recent.len() >= window {
-                cpu_load_recent.pop_front();
-            }
-            cpu_load_recent.push_back(cpu_load);
-        }
+        cpu_load_recent.push_secs(cpu_load, EVERY.as_secs() as usize);
 
-        let audio_playing = if n.audio { !ctx.audio().silent } else { false };
+        let audio_playing =
+            n.audio && audio_playing(&mut audio_since, ctx.audio().silent, Instant::now());
         let audio_apps = if n.audio_apps {
             super::audio::list_apps()
                 .await
@@ -269,7 +322,7 @@ pub async fn run(ctx: Arc<Ctx>) {
             minutes_of_day: super::proc::local_minutes_of_day() as u32,
             cpu_temp,
             gpu_temp,
-            cpu_load_recent: cpu_load_recent.iter().copied().collect(),
+            cpu_load_recent: cpu_load_recent.samples(),
             audio_playing,
             audio_apps,
             android,
@@ -389,6 +442,67 @@ mod tests {
         assert!(!rules_idle(std::slice::from_ref(&off), false, Some(0)));
         assert!(!rules_idle(std::slice::from_ref(&off), true, None));
         assert!(!rules_idle(&[rule(Trigger::ScreenOff)], false, None));
+    }
+
+    #[test]
+    fn load_history_cleared_when_idle() {
+        let mut w = LoadWindow::default();
+        w.push_secs(90, 3);
+        assert_eq!(w.samples(), vec![90, 90, 90]);
+        for _ in 0..200 {
+            w.push_secs(50, 3);
+        }
+        assert_eq!(w.samples().len(), LOAD_WINDOW_S as usize);
+        w.clear();
+        assert!(w.samples().is_empty());
+    }
+
+    #[test]
+    fn audio_playing_needs_two_seconds() {
+        let t0 = Instant::now();
+        let mut since = None;
+        assert!(!audio_playing(&mut since, false, t0));
+        assert!(!audio_playing(
+            &mut since,
+            false,
+            t0 + Duration::from_millis(1500)
+        ));
+        assert!(audio_playing(
+            &mut since,
+            false,
+            t0 + Duration::from_secs(2)
+        ));
+        assert!(!audio_playing(
+            &mut since,
+            true,
+            t0 + Duration::from_secs(3)
+        ));
+        assert!(since.is_none());
+    }
+
+    #[test]
+    fn test_build_event_does_not_trigger_rules() {
+        let ev = |test| lumina_core::events::ActiveEvent {
+            kind: EventKind::Build,
+            id: "b".into(),
+            progress: None,
+            label: String::new(),
+            started: 0.0,
+            updated: 0.0,
+            test,
+        };
+        assert!(!real_build_running(&[ev(true)]));
+        assert!(real_build_running(&[ev(true), ev(false)]));
+    }
+
+    #[test]
+    fn test_rule_rejects_bad_index() {
+        assert_eq!(
+            test_rule_request(0, 10, 2),
+            Ok((0, 10, "Probando la regla 1".to_string()))
+        );
+        assert_eq!(test_rule_request(1, 9999, 2).map(|r| r.1), Ok(600));
+        assert!(test_rule_request(2, 10, 2).is_err());
     }
 
     #[test]

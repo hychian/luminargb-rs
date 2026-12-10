@@ -382,6 +382,9 @@ fn validate_trigger(t: &Trigger) -> std::result::Result<(), String> {
         Trigger::TimeRange(range) if parse_time_range(range).is_none() => {
             Err(format!("«{range}» no es una franja HH:MM-HH:MM válida"))
         }
+        Trigger::AppPlayingAudio(name) | Trigger::VmRunning(name) if name.trim().is_empty() => {
+            Err("el nombre no puede estar vacío".into())
+        }
         Trigger::CpuLoadAbove { for_s, .. } if *for_s > LOAD_WINDOW_S => Err(format!(
             "la carga de CPU se mide como mucho {LOAD_WINDOW_S} s"
         )),
@@ -970,6 +973,18 @@ mod tests {
             e.step(&rules, &RuleInputs::default(), &now, 3.0),
             vec![RuleEffect::Power(PowerMode::Desktop)]
         );
+    }
+
+    #[test]
+    fn empty_names_rejected() {
+        let r = |when| Rule {
+            when,
+            scene: "X".into(),
+            ..Default::default()
+        };
+        assert!(validate_rules(&[r(Trigger::AppPlayingAudio(" ".into()))]).is_err());
+        assert!(validate_rules(&[r(Trigger::VmRunning(String::new()))]).is_err());
+        assert!(validate_rules(&[r(Trigger::VmRunning("win11".into()))]).is_ok());
     }
 
     #[test]

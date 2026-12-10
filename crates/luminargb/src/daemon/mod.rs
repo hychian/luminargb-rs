@@ -473,9 +473,14 @@ pub async fn handle(ctx: &Arc<Ctx>, req: Request) -> Response {
             }
         }
         Request::TestRule { index, secs } => {
-            // Una prueba dura como mucho 10 min.
-            ctx.lock().rule_test = Some((index, secs.min(600)));
-            Response::msg(format!("Probando la regla {index}"))
+            let n = ctx.lock().cfg.rules.len();
+            match rules::test_rule_request(index, secs, n) {
+                Ok((index, secs, msg)) => {
+                    ctx.lock().rule_test = Some((index, secs));
+                    Response::msg(msg)
+                }
+                Err(e) => Response::err(e),
+            }
         }
         Request::History => {
             let (minutes, hours) = ctx
