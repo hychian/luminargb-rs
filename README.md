@@ -42,7 +42,7 @@ modo de energía, franja horaria, temperatura de CPU/GPU, carga sostenida de CPU
 aplicación reproduce audio, días de la semana, tablet conectada, compilación en marcha y VM encendida;
 se combinan con `all`, `any` y `not`. Cada regla admite `delay_s` (espera antes de activarse),
 `hold_s` (sigue activa tras dejar de cumplirse, sin parpadeos), `priority` (empate: la primera) y
-`name`. Las entradas caras (adb, virsh, aplicaciones de audio) solo se leen si alguna regla las usa.
+`name`. Las entradas caras (virsh, aplicaciones de audio) solo se leen si alguna regla las usa.
 
 ## CLI
 

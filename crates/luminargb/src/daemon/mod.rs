@@ -62,6 +62,8 @@ pub struct Shared {
     pub timer: Option<events::Timer>,
     /// El usuario cambió la escena a mano (las reglas no la pisarán al terminar).
     pub user_scene_changed: bool,
+    /// El usuario cambió el brillo (CC, bandeja, CLI): las reglas no lo deshacen.
+    pub user_brightness_changed: bool,
     /// Últimas lecturas de los sensores de las reglas y la regla que se cumple.
     pub rule_inputs: Option<lumina_core::rules::RuleInputs>,
     pub active_rule: Option<usize>,
@@ -405,6 +407,7 @@ pub async fn handle(ctx: &Arc<Ctx>, req: Request) -> Response {
         },
         Request::SetBrightness { brightness } => {
             let b = ctx.set_brightness(brightness);
+            ctx.lock().user_brightness_changed = true;
             Response::msg(format!("Brillo: {b}%"))
         }
         Request::Off => match ctx.apply_profile(lumina_core::rules::OFF_SCENE) {
@@ -720,6 +723,7 @@ pub async fn run() -> Result<()> {
             events: EventManager::new(cfg_events),
             timer: None,
             user_scene_changed: false,
+            user_brightness_changed: false,
             rule_inputs: None,
             active_rule: None,
             rule_states: Vec::new(),

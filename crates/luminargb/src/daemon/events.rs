@@ -12,7 +12,7 @@ use super::Ctx;
 
 /// Fabricantes USB de los Android (Samsung y Google).
 const ANDROID_VENDORS: [&str; 2] = ["04e8", "18d1"];
-const USB_DEVICES: &str = "/sys/bus/usb/devices";
+pub const USB_DEVICES: &str = "/sys/bus/usb/devices";
 
 /// Primer dispositivo Android conectado por USB: su nombre (`product`).
 pub fn android_usb(dir: &Path) -> Option<String> {

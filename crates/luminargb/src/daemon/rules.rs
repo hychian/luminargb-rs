@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 
 use lumina_core::events::EventKind;
 use lumina_core::rules::{
-    Current, OFF_SCENE, Rule, RuleEffect, RuleEngine, RuleInputs, Trigger, all_screens_off,
-    steam_app_id,
+    Current, LOAD_WINDOW_S, OFF_SCENE, Rule, RuleEffect, RuleEngine, RuleInputs, Trigger,
+    all_screens_off, steam_app_id,
 };
 
 use super::Ctx;
@@ -123,11 +123,6 @@ pub fn needs(rules: &[Rule]) -> Needs {
     out
 }
 
-/// ¿`adb devices` muestra algún dispositivo conectado?
-pub fn adb_has_device(out: &str) -> bool {
-    out.lines().any(|l| l.contains("\tdevice"))
-}
-
 /// Nombres de dominio devueltos por `virsh list --name`.
 pub fn virsh_names(out: &str) -> Vec<String> {
     out.lines()
@@ -137,18 +132,9 @@ pub fn virsh_names(out: &str) -> Vec<String> {
         .collect()
 }
 
-async fn poll_adb() -> bool {
-    let fut = tokio::process::Command::new("adb").arg("devices").output();
-    match tokio::time::timeout(Duration::from_secs(3), fut).await {
-        Ok(Ok(out)) if out.status.success() => {
-            adb_has_device(&String::from_utf8_lossy(&out.stdout))
-        }
-        _ => false,
-    }
-}
-
 async fn poll_virsh() -> Vec<String> {
     let fut = tokio::process::Command::new("virsh")
+        .kill_on_drop(true)
         .args(["-c", "qemu:///system", "list", "--name"])
         .output();
     match tokio::time::timeout(Duration::from_secs(3), fut).await {
@@ -177,14 +163,19 @@ pub async fn run(ctx: Arc<Ctx>) {
     let started = Instant::now();
     // Desde cuándo están apagadas todas las pantallas (cuenta como inactividad).
     let mut screens_off_since: Option<Instant> = None;
-    let mut cpu_load_recent: VecDeque<u8> = VecDeque::with_capacity(300);
-    let mut adb_cache: Option<(Instant, bool)> = None;
+    let window = LOAD_WINDOW_S as usize;
+    let mut cpu_load_recent: VecDeque<u8> = VecDeque::with_capacity(window);
+    let mut last_rules: Vec<Rule> = Vec::new();
     let mut virsh_cache: Option<(Instant, Vec<String>)> = None;
 
     loop {
         tokio::time::sleep(EVERY).await;
         let now = started.elapsed().as_secs_f64();
         let rules = ctx.lock().cfg.rules.clone();
+        if rules != last_rules {
+            engine.rules_changed(&last_rules, &rules);
+            last_rules = rules.clone();
+        }
         let testing = ctx.lock().rule_test.is_some();
         if rules_idle(&rules, testing, engine.active_rule()) {
             let mut s = ctx.lock();
@@ -230,7 +221,7 @@ pub async fn run(ctx: Arc<Ctx>) {
             )
         };
         for _ in 0..3 {
-            if cpu_load_recent.len() >= 300 {
+            if cpu_load_recent.len() >= window {
                 cpu_load_recent.pop_front();
             }
             cpu_load_recent.push_back(cpu_load);
@@ -246,17 +237,13 @@ pub async fn run(ctx: Arc<Ctx>) {
         } else {
             Vec::new()
         };
-        let android = if n.android {
-            if adb_cache
-                .as_ref()
-                .is_none_or(|(t, _)| t.elapsed() >= Duration::from_secs(6))
-            {
-                adb_cache = Some((Instant::now(), poll_adb().await));
-            }
-            adb_cache.as_ref().is_some_and(|(_, v)| *v)
-        } else {
-            false
-        };
+        // Por USB (sysfs), como el evento Android: ve también fastboot y no lanza adb.
+        let android = n.android
+            && tokio::task::spawn_blocking(|| {
+                super::events::android_usb(Path::new(super::events::USB_DEVICES)).is_some()
+            })
+            .await
+            .unwrap_or(false);
         let vms = if n.vms {
             if virsh_cache
                 .as_ref()
@@ -305,6 +292,9 @@ pub async fn run(ctx: Arc<Ctx>) {
         };
         if manual {
             engine.user_changed_scene();
+        }
+        if std::mem::take(&mut ctx.lock().user_brightness_changed) {
+            engine.user_changed_brightness();
         }
         if let Some((idx, secs)) = test_req {
             engine.force(idx, now + f64::from(secs));
@@ -402,14 +392,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_adb_and_virsh() {
-        assert!(adb_has_device(
-            "List of devices attached\nR52W1234\tdevice\n\n"
-        ));
-        assert!(!adb_has_device("List of devices attached\n\n"));
-        assert!(!adb_has_device(
-            "List of devices attached\nR52W\tunauthorized\n"
-        ));
+    fn parses_virsh() {
         assert_eq!(virsh_names(" win11\n\n fedora \n"), vec!["win11", "fedora"]);
     }
 

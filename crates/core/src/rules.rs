@@ -371,19 +371,33 @@ pub fn trigger_matches(t: &Trigger, i: &RuleInputs) -> bool {
 }
 
 /// Valida todas las reglas de configuración indicando la posición en el error.
+/// Segundos de carga de CPU que recuerda el daemon: tope de «carga alta durante».
+pub const LOAD_WINDOW_S: u32 = 300;
+
+fn validate_trigger(t: &Trigger) -> std::result::Result<(), String> {
+    match t {
+        Trigger::ProcessRunning(pattern) if pattern.trim().is_empty() => {
+            Err("el patrón de proceso no puede estar vacío".into())
+        }
+        Trigger::TimeRange(range) if parse_time_range(range).is_none() => {
+            Err(format!("«{range}» no es una franja HH:MM-HH:MM válida"))
+        }
+        Trigger::CpuLoadAbove { for_s, .. } if *for_s > LOAD_WINDOW_S => Err(format!(
+            "la carga de CPU se mide como mucho {LOAD_WINDOW_S} s"
+        )),
+        Trigger::All(ts) | Trigger::Any(ts) => ts.iter().try_for_each(validate_trigger),
+        Trigger::Not(t) => validate_trigger(t),
+        _ => Ok(()),
+    }
+}
+
 pub fn validate_rules(rules: &[Rule]) -> Result<()> {
     for (idx, rule) in rules.iter().enumerate() {
         if rule.action.is_none() && rule.scene.trim().is_empty() {
             bail!("rules[{idx}].scene: el nombre de la escena no puede estar vacío");
         }
-        match &rule.when {
-            Trigger::ProcessRunning(pattern) if pattern.trim().is_empty() => {
-                bail!("rules[{idx}].when: el patrón de proceso no puede estar vacío");
-            }
-            Trigger::TimeRange(range) if parse_time_range(range).is_none() => {
-                bail!("rules[{idx}].when: «{range}» no es una franja HH:MM-HH:MM válida");
-            }
-            _ => {}
+        if let Err(e) = validate_trigger(&rule.when) {
+            bail!("rules[{idx}].when: {e}");
         }
     }
     Ok(())
@@ -445,8 +459,10 @@ struct Timer {
 struct State {
     /// `None`: el motor no toca la escena (el usuario la cambió a mano).
     scene: Option<String>,
-    brightness: u8,
-    power: PowerMode,
+    /// `None`: el usuario lo cambió a mano mientras mandaba una regla.
+    brightness: Option<u8>,
+    /// `None`: el usuario lo cambió a mano mientras mandaba una regla.
+    power: Option<PowerMode>,
     off: bool,
 }
 
@@ -464,6 +480,10 @@ pub struct RuleEngine {
     clock: f64,
     /// Prueba: esta regla manda hasta este instante (segundos de `step`).
     forced: Option<(usize, f64)>,
+    /// Escena que había al apagar los LEDs (si no hay escena a la que volver).
+    off_from: Option<String>,
+    /// Las reglas cambiaron: recalcular aunque mande la misma.
+    recompute: bool,
 }
 
 impl RuleEngine {
@@ -528,14 +548,24 @@ impl RuleEngine {
     ) -> Vec<RuleEffect> {
         self.tick_timers(rules, inputs, now);
         let next = self.winner(rules, now);
-        if next == self.active {
+        // Modo de energía cambiado por fuera (CC, bandeja, CLI): no se deshace al acabar.
+        if let Some(a) = &mut self.applied
+            && a.power.is_some_and(|p| p != current.power)
+        {
+            a.power = None;
+            if let Some(b) = &mut self.baseline {
+                b.power = None;
+            }
+        }
+        if next == self.active && !self.recompute {
             return Vec::new();
         }
-        if self.active.is_none() {
+        self.recompute = false;
+        if self.baseline.is_none() {
             let base = State {
                 scene: Some(current.scene.clone()),
-                brightness: current.brightness,
-                power: current.power,
+                brightness: Some(current.brightness),
+                power: Some(current.power),
                 off: false,
             };
             self.baseline = Some(base.clone());
@@ -549,34 +579,47 @@ impl RuleEngine {
             let rule = &rules[idx];
             match &rule.action {
                 None => target.scene = Some(rule.scene.clone()),
-                Some(RuleAction::Brightness(b)) => target.brightness = (*b).min(100),
-                Some(RuleAction::PowerMode(m)) => target.power = *m,
+                Some(RuleAction::Brightness(b)) => target.brightness = Some((*b).min(100)),
+                Some(RuleAction::PowerMode(m)) => target.power = Some(*m),
                 Some(RuleAction::Off) => target.off = true,
             }
         }
 
         let mut out = Vec::new();
-        if target.brightness != applied.brightness {
-            out.push(RuleEffect::Brightness(target.brightness));
+        if let Some(b) = target.brightness
+            && target.brightness != applied.brightness
+        {
+            out.push(RuleEffect::Brightness(b));
         }
-        if target.power != applied.power {
-            out.push(RuleEffect::Power(target.power));
+        if let Some(m) = target.power
+            && target.power != applied.power
+        {
+            out.push(RuleEffect::Power(m));
         }
         if target.off {
             if !applied.off {
                 out.push(RuleEffect::Off);
+                self.off_from = Some(current.scene.clone());
             }
-        } else if let Some(scene) = &target.scene
-            && (applied.off || target.scene != applied.scene)
-            && *scene != current.scene
-        {
-            out.push(RuleEffect::Scene(scene.clone()));
+        } else {
+            let scene = target
+                .scene
+                .clone()
+                .or_else(|| applied.off.then(|| self.off_from.clone()).flatten());
+            if let Some(scene) = scene
+                && (applied.off || target.scene != applied.scene)
+                && scene != current.scene
+            {
+                out.push(RuleEffect::Scene(scene));
+            }
+            self.off_from = None;
         }
 
         self.active = next;
         if next.is_none() {
             self.baseline = None;
             self.applied = None;
+            self.off_from = None;
         } else {
             self.applied = Some(target);
         }
@@ -644,6 +687,53 @@ impl RuleEngine {
         if let Some(a) = &mut self.applied {
             a.scene = None;
         }
+    }
+
+    /// El usuario cambió el brillo a mano: al acabar la regla no se le pisa.
+    pub fn user_changed_brightness(&mut self) {
+        if let Some(b) = &mut self.baseline {
+            b.brightness = None;
+        }
+        if let Some(a) = &mut self.applied {
+            a.brightness = None;
+        }
+    }
+
+    /// Se guardaron reglas nuevas: cada regla conserva su espera y su retención aunque
+    /// cambie de sitio (se buscan iguales; si no, la editada en el mismo sitio). Las
+    /// borradas dejan de mandar y se recalcula lo que hay que poner.
+    pub fn rules_changed(&mut self, old: &[Rule], new: &[Rule]) {
+        if old == new {
+            return;
+        }
+        let mut used = vec![false; old.len()];
+        let mut from: Vec<Option<usize>> = vec![None; new.len()];
+        for (i, r) in new.iter().enumerate() {
+            if let Some(j) = (0..old.len()).find(|&j| !used[j] && old[j] == *r) {
+                used[j] = true;
+                from[i] = Some(j);
+            }
+        }
+        for (i, f) in from.iter_mut().enumerate() {
+            if f.is_none() && i < old.len() && !used[i] {
+                used[i] = true;
+                *f = Some(i);
+            }
+        }
+        let timers = from
+            .iter()
+            .map(|f| {
+                f.and_then(|j| self.timers.get(j).cloned())
+                    .unwrap_or_default()
+            })
+            .collect();
+        self.timers = timers;
+        let remap = |old_idx: usize| from.iter().position(|f| *f == Some(old_idx));
+        self.active = self.active.and_then(remap);
+        self.forced = self
+            .forced
+            .and_then(|(idx, until)| remap(idx).map(|i| (i, until)));
+        self.recompute = true;
     }
 
     pub fn active_rule(&self) -> Option<usize> {
@@ -879,6 +969,184 @@ mod tests {
         assert_eq!(
             e.step(&rules, &RuleInputs::default(), &now, 3.0),
             vec![RuleEffect::Power(PowerMode::Desktop)]
+        );
+    }
+
+    #[test]
+    fn load_window_is_limited() {
+        let r = |for_s| Rule {
+            when: Trigger::CpuLoadAbove { percent: 80, for_s },
+            scene: "X".into(),
+            ..Default::default()
+        };
+        assert!(validate_rules(&[r(LOAD_WINDOW_S)]).is_ok());
+        assert!(validate_rules(&[r(LOAD_WINDOW_S + 1)]).is_err());
+        let nested = Rule {
+            when: Trigger::Not(Box::new(Trigger::Any(vec![Trigger::CpuLoadAbove {
+                percent: 80,
+                for_s: 3600,
+            }]))),
+            scene: "X".into(),
+            ..Default::default()
+        };
+        assert!(validate_rules(&[nested]).is_err());
+    }
+
+    #[test]
+    fn manual_power_change_is_not_undone() {
+        let rules = [Rule {
+            when: Trigger::CpuTempAbove(80),
+            action: Some(RuleAction::PowerMode(PowerMode::Performance)),
+            ..Default::default()
+        }];
+        let away = Current {
+            power: PowerMode::Server,
+            ..cur("Base")
+        };
+        let mut e = RuleEngine::new();
+        assert_eq!(
+            e.step(&rules, &hot(), &away, 0.0),
+            vec![RuleEffect::Power(PowerMode::Performance)]
+        );
+        // El usuario vuelve y pone Escritorio a mano mientras la regla manda.
+        let back = Current {
+            power: PowerMode::Desktop,
+            ..cur("Base")
+        };
+        assert!(e.step(&rules, &hot(), &back, 1.0).is_empty());
+        // Al acabar la regla no se vuelve a Servidor.
+        assert!(
+            e.step(&rules, &RuleInputs::default(), &back, 2.0)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn manual_brightness_change_is_not_undone() {
+        let rules = [Rule {
+            when: Trigger::CpuTempAbove(80),
+            action: Some(RuleAction::Brightness(20)),
+            ..Default::default()
+        }];
+        let mut e = RuleEngine::new();
+        assert_eq!(
+            e.step(&rules, &hot(), &cur("Base"), 0.0),
+            vec![RuleEffect::Brightness(20)]
+        );
+        e.user_changed_brightness();
+        assert!(
+            e.step(&rules, &RuleInputs::default(), &cur("Base"), 1.0)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn off_restores_scene_after_manual_change() {
+        let rules = [
+            Rule {
+                when: Trigger::CpuTempAbove(80),
+                scene: "Alerta".into(),
+                priority: 10,
+                ..Default::default()
+            },
+            Rule {
+                when: Trigger::ScreenOff,
+                action: Some(RuleAction::Off),
+                priority: 20,
+                ..Default::default()
+            },
+        ];
+        let mut e = RuleEngine::new();
+        assert_eq!(
+            e.step(&rules, &hot(), &cur("Base"), 0.0),
+            vec![RuleEffect::Scene("Alerta".into())]
+        );
+        e.user_changed_scene();
+        let off = RuleInputs {
+            screen_off: true,
+            ..hot()
+        };
+        assert_eq!(
+            e.step(&rules, &off, &cur("Fuego"), 1.0),
+            vec![RuleEffect::Off]
+        );
+        assert_eq!(
+            e.step(&rules, &RuleInputs::default(), &cur(OFF_SCENE), 2.0),
+            vec![RuleEffect::Scene("Fuego".into())]
+        );
+    }
+
+    #[test]
+    fn reordered_rules_keep_their_timers() {
+        let a = Rule {
+            when: Trigger::CpuTempAbove(80),
+            scene: "A".into(),
+            hold_s: 600,
+            ..Default::default()
+        };
+        let b = Rule {
+            when: Trigger::ScreenOff,
+            scene: "B".into(),
+            priority: 99,
+            ..Default::default()
+        };
+        let old = [a.clone(), b.clone()];
+        let mut e = RuleEngine::new();
+        assert_eq!(
+            e.step(&old, &hot(), &cur("Base"), 0.0),
+            vec![RuleEffect::Scene("A".into())]
+        );
+        // A se mantiene (hold) y el usuario guarda B por encima.
+        assert!(
+            e.step(&old, &RuleInputs::default(), &cur("A"), 1.0)
+                .is_empty()
+        );
+        let new = [b, a];
+        e.rules_changed(&old, &new);
+        assert!(
+            e.step(&new, &RuleInputs::default(), &cur("A"), 2.0)
+                .is_empty()
+        );
+        let st = e.states(&new, 2.0);
+        assert!(!st[0].active && st[1].winner);
+    }
+
+    #[test]
+    fn deleted_active_rule_restores() {
+        let a = Rule {
+            when: Trigger::CpuTempAbove(80),
+            scene: "A".into(),
+            ..Default::default()
+        };
+        let old = [a];
+        let mut e = RuleEngine::new();
+        e.step(&old, &hot(), &cur("Base"), 0.0);
+        e.rules_changed(&old, &[]);
+        assert_eq!(
+            e.step(&[], &hot(), &cur("A"), 1.0),
+            vec![RuleEffect::Scene("Base".into())]
+        );
+        assert_eq!(e.active_rule(), None);
+    }
+
+    #[test]
+    fn edited_active_rule_reapplies() {
+        let a = Rule {
+            when: Trigger::CpuTempAbove(80),
+            scene: "A".into(),
+            ..Default::default()
+        };
+        let old = [a.clone()];
+        let new = [Rule {
+            scene: "A2".into(),
+            ..a
+        }];
+        let mut e = RuleEngine::new();
+        e.step(&old, &hot(), &cur("Base"), 0.0);
+        e.rules_changed(&old, &new);
+        assert_eq!(
+            e.step(&new, &hot(), &cur("A"), 1.0),
+            vec![RuleEffect::Scene("A2".into())]
         );
     }
 
