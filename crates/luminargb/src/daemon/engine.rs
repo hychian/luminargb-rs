@@ -253,6 +253,28 @@ struct Device {
     fade_from: Option<Vec<Rgb>>,
 }
 
+/// Estado del fundido en `now`: `k` (0..1+), si sigue y si acaba de terminar.
+#[derive(Debug, Clone, Copy)]
+struct FadeStep {
+    k: Option<f64>,
+    fading: bool,
+    /// El fundido acaba de terminar: hay que enviar ya el fotograma final (si no, el
+    /// último enviado es uno intermedio y, con un efecto estático, se queda 30 s).
+    just_ended: bool,
+}
+
+fn fade_step(fade_start: Option<Instant>, transition_ms: u32, now: Instant) -> FadeStep {
+    let k = fade_start.map(|s| {
+        now.saturating_duration_since(s).as_secs_f64() / (f64::from(transition_ms.max(1)) / 1000.0)
+    });
+    let fading = k.is_some_and(|k| k < 1.0);
+    FadeStep {
+        k,
+        fading,
+        just_ended: fade_start.is_some() && !fading,
+    }
+}
+
 async fn send(dev: &mut Device, frame: Vec<Rgb>) -> Result<()> {
     if frame != dev.last_frame
         || dev
@@ -386,13 +408,17 @@ async fn drive(ctx: &Arc<Ctx>, client: &OpenRgbClient, controllers: Vec<Controll
                     d.last_frame.clear();
                 }
             }
-            let fade_k = fade_start
-                .map(|s| s.elapsed().as_secs_f64() / (f64::from(transition_ms.max(1)) / 1000.0));
-            let fading = fade_k.is_some_and(|k| k < 1.0);
-            if !fading && fade_start.is_some() {
+            let FadeStep {
+                k: fade_k,
+                fading,
+                just_ended,
+            } = fade_step(fade_start, transition_ms, Instant::now());
+            if just_ended {
                 fade_start = None;
                 for d in &mut devices {
                     d.fade_from = None;
+                    // Fotograma final ya, no al siguiente keepalive.
+                    d.last_frame.clear();
                 }
             }
 
@@ -545,4 +571,21 @@ async fn drive(ctx: &Arc<Ctx>, client: &OpenRgbClient, controllers: Vec<Controll
         }
     }
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fade_end_forces_final_frame() {
+        let start = Instant::now();
+        let mid = fade_step(Some(start), 300, start + Duration::from_millis(150));
+        assert!(mid.fading && !mid.just_ended);
+        assert!(mid.k.is_some_and(|k| (k - 0.5).abs() < 1e-6));
+        let end = fade_step(Some(start), 300, start + Duration::from_millis(310));
+        assert!(!end.fading && end.just_ended);
+        let after = fade_step(None, 300, start + Duration::from_millis(400));
+        assert!(!after.fading && !after.just_ended && after.k.is_none());
+    }
 }
