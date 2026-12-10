@@ -20,6 +20,9 @@ pub struct Analyzer {
     window: Vec<f32>,
     /// Límites (en bins) de cada banda, en escala logarítmica de 40 Hz a 16 kHz.
     edges: Vec<usize>,
+    /// Límites para los niveles en dB: como `edges`, pero sin bandas que compartan bins (en
+    /// graves la escala logarítmica cae varias veces en el mismo bin).
+    db_edges: Vec<usize>,
     smooth: [[f32; AUDIO_BANDS]; 2],
     /// Control automático de ganancia por banda (común a los dos canales).
     peak: [f32; AUDIO_BANDS],
@@ -56,16 +59,22 @@ impl Analyzer {
             .collect();
         let bin_hz = RATE / WINDOW as f32;
         let (lo, hi) = (40.0_f32, 16_000.0_f32);
-        let edges = (0..=AUDIO_BANDS)
+        let edges: Vec<usize> = (0..=AUDIO_BANDS)
             .map(|i| {
                 let f = lo * (hi / lo).powf(i as f32 / AUDIO_BANDS as f32);
                 ((f / bin_hz).round() as usize).clamp(1, WINDOW / 2 - 1)
             })
             .collect();
+        let mut db_edges: Vec<usize> = Vec::with_capacity(AUDIO_BANDS + 1);
+        for &e in &edges {
+            let next = db_edges.last().map_or(e, |&p: &usize| e.max(p + 1));
+            db_edges.push(next.min(WINDOW / 2));
+        }
         Self {
             fft,
             window,
             edges,
+            db_edges,
             smooth: [[0.0; AUDIO_BANDS]; 2],
             peak: [1e-3; AUDIO_BANDS],
             beat_detector: BeatDetector::new(),
@@ -90,7 +99,8 @@ impl Analyzer {
         for b in 0..AUDIO_BANDS {
             let (a, z) = (self.edges[b], self.edges[b + 1].max(self.edges[b] + 1));
             out[b] = data[a..z].iter().map(|c| c.norm()).fold(0.0_f32, f32::max);
-            power[b] = data[a..z].iter().map(|c| c.norm_sqr()).sum();
+            let (pa, pz) = (self.db_edges[b], self.db_edges[b + 1]);
+            power[b] = data[pa..pz].iter().map(|c| c.norm_sqr()).sum();
         }
         (out, power)
     }
@@ -285,6 +295,36 @@ mod tests {
         let quiet = run(&mut a, 1_000.0, 0.25, 4).rms_db;
         assert!((loud - quiet - 6.02).abs() < 0.5, "{loud} {quiet}");
         assert!((loud + 6.02).abs() < 0.5, "seno a 0,5 ≈ −6 dBFS: {loud}");
+    }
+
+    #[test]
+    fn db_bands_never_share_bins() {
+        let a = Analyzer::new();
+        assert!(
+            a.db_edges.windows(2).all(|w| w[0] < w[1]),
+            "{:?}",
+            a.db_edges
+        );
+    }
+
+    #[test]
+    fn low_tones_light_one_band() {
+        for hz in [100.0, 250.0] {
+            let mut a = Analyzer::new();
+            let l = run(&mut a, hz, 0.5, 4);
+            let top = (0..AUDIO_BANDS)
+                .max_by(|x, y| l.db[*x].total_cmp(&l.db[*y]))
+                .unwrap();
+            for b in 0..AUDIO_BANDS {
+                if b.abs_diff(top) > 1 {
+                    assert!(
+                        l.db[b] <= l.db[top] - 20.0,
+                        "{hz} Hz, banda {b}: {:?}",
+                        l.db
+                    );
+                }
+            }
+        }
     }
 
     #[test]
