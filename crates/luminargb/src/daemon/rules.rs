@@ -178,6 +178,51 @@ pub async fn run(ctx: Arc<Ctx>) {
 mod tests {
     use super::*;
 
+    use lumina_core::rules::Rule;
+
+    fn rule(when: Trigger) -> Rule {
+        Rule {
+            when,
+            scene: "X".into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn unused_inputs_not_polled() {
+        let n = needs(&[rule(Trigger::CpuTempAbove(80)), rule(Trigger::OutgaugeActive)]);
+        assert_eq!(n, Needs::default());
+        // Anidadas también cuentan; las desactivadas no.
+        let mut off = rule(Trigger::VmRunning("win11".into()));
+        off.enabled = false;
+        let n = needs(&[
+            off,
+            rule(Trigger::All(vec![
+                Trigger::Not(Box::new(Trigger::AndroidConnected)),
+                Trigger::Any(vec![Trigger::AppPlayingAudio("spot*".into()), Trigger::ProcessRunning("x".into())]),
+            ])),
+        ]);
+        assert_eq!(
+            n,
+            Needs {
+                procs: true,
+                audio: false,
+                audio_apps: true,
+                android: true,
+                vms: false,
+            }
+        );
+        assert!(needs(&[rule(Trigger::AudioPlaying)]).audio);
+    }
+
+    #[test]
+    fn parses_adb_and_virsh() {
+        assert!(adb_has_device("List of devices attached\nR52W1234\tdevice\n\n"));
+        assert!(!adb_has_device("List of devices attached\n\n"));
+        assert!(!adb_has_device("List of devices attached\nR52W\tunauthorized\n"));
+        assert_eq!(virsh_names(" win11\n\n fedora \n"), vec!["win11", "fedora"]);
+    }
+
     #[test]
     fn scans_fake_proc() {
         let dir = std::env::temp_dir().join(format!("lumina-rules-proc-{}", std::process::id()));
