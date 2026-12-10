@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use crate::power::PowerMode;
 
 /// Condición de una regla (`[[rules]]` en config.toml).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "kind", content = "value")]
 pub enum Trigger {
     /// Hay un proceso cuyo nombre casa con el patrón (`*` y `?`, sin distinguir mayúsculas):
@@ -22,6 +22,7 @@ pub enum Trigger {
     /// Un juego de Steam en marcha: su AppID, o cualquiera con `None`.
     SteamGame(Option<u32>),
     /// Llegan paquetes de OutGauge (BeamNG conduciendo).
+    #[default]
     OutgaugeActive,
     /// Sin usar la PC al menos estos segundos.
     Idle(u32),
@@ -31,6 +32,111 @@ pub enum Trigger {
     PowerMode(PowerMode),
     /// Franja horaria `"HH:MM-HH:MM"` (puede pasar de medianoche: `"23:00-07:00"`).
     TimeRange(String),
+    /// Temperatura de la CPU por encima de estos °C.
+    CpuTempAbove(u32),
+    /// Temperatura de la GPU por encima de estos °C.
+    GpuTempAbove(u32),
+    /// Carga de la CPU por encima de `percent` durante `for_s` segundos seguidos.
+    CpuLoadAbove { percent: u8, for_s: u32 },
+    /// Suena algo (no hay silencio).
+    AudioPlaying,
+    /// Una aplicación cuyo nombre casa con el patrón está reproduciendo audio.
+    AppPlayingAudio(String),
+    /// Días de la semana: 1 = lunes … 7 = domingo.
+    Weekdays(Vec<u8>),
+    /// Hay un dispositivo Android conectado (adb o fastboot).
+    AndroidConnected,
+    /// Hay una compilación en marcha (evento Build activo).
+    BuildRunning,
+    /// Una máquina virtual de libvirt en marcha, por nombre de dominio.
+    VmRunning(String),
+    /// Se cumplen todas.
+    All(Vec<Trigger>),
+    /// Se cumple alguna.
+    Any(Vec<Trigger>),
+    /// No se cumple.
+    Not(Box<Trigger>),
+}
+
+const WEEKDAYS: [&str; 7] = [
+    "lunes",
+    "martes",
+    "miércoles",
+    "jueves",
+    "viernes",
+    "sábado",
+    "domingo",
+];
+
+impl Trigger {
+    /// La condición en lenguaje llano, para la interfaz.
+    pub fn describe(&self) -> String {
+        match self {
+            Trigger::ProcessRunning(p) => format!("«{p}» en marcha"),
+            Trigger::SteamGame(None) => "un juego de Steam en marcha".into(),
+            Trigger::SteamGame(Some(id)) => format!("el juego de Steam {id} en marcha"),
+            Trigger::OutgaugeActive => "conduciendo en BeamNG".into(),
+            Trigger::Idle(s) => format!("sin usar la PC {s} s"),
+            Trigger::ScreenOff => "las pantallas apagadas".into(),
+            Trigger::PowerMode(m) => format!("en modo {}", m.label()),
+            Trigger::TimeRange(r) => match r.split_once('-') {
+                Some((a, b)) => format!("entre las {a} y las {b}"),
+                None => format!("en la franja {r}"),
+            },
+            Trigger::CpuTempAbove(c) => format!("CPU por encima de {c} °C"),
+            Trigger::GpuTempAbove(c) => format!("GPU por encima de {c} °C"),
+            Trigger::CpuLoadAbove { percent, for_s } => {
+                format!("CPU por encima del {percent} % durante {for_s} s")
+            }
+            Trigger::AudioPlaying => "suena algo".into(),
+            Trigger::AppPlayingAudio(p) => format!("«{p}» reproduce sonido"),
+            Trigger::Weekdays(days) => {
+                let names: Vec<&str> = days
+                    .iter()
+                    .filter_map(|d| WEEKDAYS.get((*d as usize).checked_sub(1)?).copied())
+                    .collect();
+                join_with(&names, " o ")
+            }
+            Trigger::AndroidConnected => "la tablet conectada".into(),
+            Trigger::BuildRunning => "una compilación en marcha".into(),
+            Trigger::VmRunning(n) => format!("la VM «{n}» encendida"),
+            Trigger::All(v) => {
+                join_with(&v.iter().map(Trigger::describe).collect::<Vec<_>>(), " y ")
+            }
+            Trigger::Any(v) => {
+                join_with(&v.iter().map(Trigger::describe).collect::<Vec<_>>(), " o ")
+            }
+            Trigger::Not(t) => format!("no: {}", t.describe()),
+        }
+    }
+}
+
+/// Une con comas y `last_sep` antes del último: «a, b y c».
+fn join_with<S: AsRef<str>>(items: &[S], last_sep: &str) -> String {
+    match items {
+        [] => String::new(),
+        [one] => one.as_ref().to_string(),
+        [rest @ .., last] => format!(
+            "{}{last_sep}{}",
+            rest.iter()
+                .map(AsRef::as_ref)
+                .collect::<Vec<_>>()
+                .join(", "),
+            last.as_ref()
+        ),
+    }
+}
+
+/// Lo que hace una regla, si no es poner su escena.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "kind", content = "value")]
+pub enum RuleAction {
+    /// Brillo (0–100) sobre la escena actual.
+    Brightness(u8),
+    /// Modo de energía; al acabar vuelve el anterior.
+    PowerMode(PowerMode),
+    /// Apagar los LEDs.
+    Off,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -43,6 +149,49 @@ pub struct Rule {
     pub priority: i32,
     #[serde(default = "yes")]
     pub enabled: bool,
+    /// Nombre para la interfaz; vacío = se describe la condición.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
+    /// Si está, se hace esto en vez de poner `scene`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<RuleAction>,
+    /// Segundos que la condición tiene que cumplirse antes de activarse.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub delay_s: u32,
+    /// Segundos que sigue activa después de dejar de cumplirse (evita parpadeos).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub hold_s: u32,
+}
+
+impl Default for Rule {
+    /// Regla nueva: encendida, sin escena (no valida hasta que tenga escena o acción).
+    fn default() -> Self {
+        Self {
+            when: Trigger::default(),
+            scene: String::new(),
+            priority: 0,
+            enabled: true,
+            name: String::new(),
+            action: None,
+            delay_s: 0,
+            hold_s: 0,
+        }
+    }
+}
+
+fn is_zero(v: &u32) -> bool {
+    *v == 0
+}
+
+impl Rule {
+    /// Nombre a mostrar: el puesto por el usuario o la condición descrita.
+    pub fn display_name(&self) -> String {
+        if self.name.trim().is_empty() {
+            self.when.describe()
+        } else {
+            self.name.clone()
+        }
+    }
 }
 
 fn yes() -> bool {
@@ -56,6 +205,7 @@ pub fn default_rules() -> Vec<Rule> {
         scene: "BeamNG".into(),
         priority: 50,
         enabled: true,
+        ..Default::default()
     }]
 }
 
@@ -73,6 +223,29 @@ pub struct RuleInputs {
     pub power_mode: Option<PowerMode>,
     /// Minutos desde medianoche, hora local.
     pub minutes_of_day: u32,
+    /// °C (0 = desconocida).
+    #[serde(default)]
+    pub cpu_temp: u32,
+    #[serde(default)]
+    pub gpu_temp: u32,
+    /// Carga de la CPU (0–100), una muestra por segundo, la más reciente al final.
+    #[serde(default)]
+    pub cpu_load_recent: Vec<u8>,
+    #[serde(default)]
+    pub audio_playing: bool,
+    /// Aplicaciones reproduciendo audio.
+    #[serde(default)]
+    pub audio_apps: Vec<String>,
+    #[serde(default)]
+    pub android: bool,
+    #[serde(default)]
+    pub build_running: bool,
+    /// Dominios de libvirt en marcha.
+    #[serde(default)]
+    pub vms: Vec<String>,
+    /// 1 = lunes … 7 = domingo (0 = desconocido).
+    #[serde(default)]
+    pub weekday: u8,
 }
 
 /// AppID del juego de Steam a partir de la línea de órdenes de un proceso
@@ -176,13 +349,31 @@ pub fn trigger_matches(t: &Trigger, i: &RuleInputs) -> bool {
         Trigger::ScreenOff => i.screen_off,
         Trigger::PowerMode(mode) => i.power_mode == Some(*mode),
         Trigger::TimeRange(range) => in_time_range(range, i.minutes_of_day),
+        Trigger::CpuTempAbove(c) => i.cpu_temp > *c,
+        Trigger::GpuTempAbove(c) => i.gpu_temp > *c,
+        Trigger::CpuLoadAbove { percent, for_s } => {
+            let n = (*for_s as usize).max(1);
+            i.cpu_load_recent.len() >= n
+                && i.cpu_load_recent[i.cpu_load_recent.len() - n..]
+                    .iter()
+                    .all(|l| l >= percent)
+        }
+        Trigger::AudioPlaying => i.audio_playing,
+        Trigger::AppPlayingAudio(p) => i.audio_apps.iter().any(|a| glob_match(p, a)),
+        Trigger::Weekdays(days) => i.weekday != 0 && days.contains(&i.weekday),
+        Trigger::AndroidConnected => i.android,
+        Trigger::BuildRunning => i.build_running,
+        Trigger::VmRunning(name) => i.vms.iter().any(|v| glob_match(name, v)),
+        Trigger::All(v) => v.iter().all(|t| trigger_matches(t, i)),
+        Trigger::Any(v) => v.iter().any(|t| trigger_matches(t, i)),
+        Trigger::Not(t) => !trigger_matches(t, i),
     }
 }
 
 /// Valida todas las reglas de configuración indicando la posición en el error.
 pub fn validate_rules(rules: &[Rule]) -> Result<()> {
     for (idx, rule) in rules.iter().enumerate() {
-        if rule.scene.trim().is_empty() {
+        if rule.action.is_none() && rule.scene.trim().is_empty() {
             bail!("rules[{idx}].scene: el nombre de la escena no puede estar vacío");
         }
         match &rule.when {
@@ -198,6 +389,42 @@ pub fn validate_rules(rules: &[Rule]) -> Result<()> {
     Ok(())
 }
 
+/// La escena que deja los LEDs apagados (lo que hace «Apagar LEDs»).
+pub const OFF_SCENE: &str = "Stealth Night";
+
+/// Lo que está puesto ahora y que una regla puede cambiar.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Current {
+    pub scene: String,
+    pub brightness: u8,
+    pub power: PowerMode,
+}
+
+/// Cambio que pide el motor de reglas.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RuleEffect {
+    Scene(String),
+    Brightness(u8),
+    Power(PowerMode),
+    /// Apagar los LEDs ([`OFF_SCENE`]).
+    Off,
+}
+
+/// Estado de una regla para la interfaz.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuleState {
+    /// La condición se cumple ahora.
+    pub matches: bool,
+    /// Activa (cumplida la espera, o retenida).
+    pub active: bool,
+    /// Es la que manda.
+    pub winner: bool,
+    /// Segundos que faltan para activarse.
+    pub pending_s: Option<u32>,
+    /// Segundos que le quedan retenida.
+    pub holding_s: Option<u32>,
+}
+
 /// Cambio de escena decidido por [`RuleEngine::evaluate`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SceneChange {
@@ -205,11 +432,38 @@ pub enum SceneChange {
     Restore(String),
 }
 
-/// Evaluador de reglas con prioridad y pila de restauración de la escena previa.
+#[derive(Clone, Debug, Default)]
+struct Timer {
+    matched: bool,
+    matched_since: Option<f64>,
+    unmatched_since: Option<f64>,
+    on: bool,
+}
+
+/// Lo que el motor ha dejado puesto (o lo que había antes de la primera regla).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct State {
+    /// `None`: el motor no toca la escena (el usuario la cambió a mano).
+    scene: Option<String>,
+    brightness: u8,
+    power: PowerMode,
+    off: bool,
+}
+
+/// Evaluador de reglas: espera (`delay_s`), retención (`hold_s`), prioridad (empate: la
+/// primera de la lista) y vuelta a lo que había antes al dejar de cumplirse.
 #[derive(Clone, Debug, Default)]
 pub struct RuleEngine {
+    timers: Vec<Timer>,
     active: Option<usize>,
-    restore_scene: Option<String>,
+    /// Lo que había antes de que mandara una regla.
+    baseline: Option<State>,
+    /// Lo que el motor ha puesto.
+    applied: Option<State>,
+    /// Reloj de [`Self::evaluate`] (segundos ficticios).
+    clock: f64,
+    /// Prueba: esta regla manda hasta este instante (segundos de `step`).
+    forced: Option<(usize, f64)>,
 }
 
 impl RuleEngine {
@@ -217,51 +471,179 @@ impl RuleEngine {
         Self::default()
     }
 
-    /// `current` = nombre de la escena puesta ahora. Devuelve un cambio solo cuando hace falta.
+    fn tick_timers(&mut self, rules: &[Rule], inputs: &RuleInputs, now: f64) {
+        self.timers.resize_with(rules.len(), Timer::default);
+        for (rule, t) in rules.iter().zip(&mut self.timers) {
+            let m = rule.enabled && trigger_matches(&rule.when, inputs);
+            t.matched = m;
+            if !rule.enabled {
+                *t = Timer::default();
+            } else if m {
+                t.unmatched_since = None;
+                let since = *t.matched_since.get_or_insert(now);
+                if !t.on && now - since >= f64::from(rule.delay_s) {
+                    t.on = true;
+                }
+            } else {
+                t.matched_since = None;
+                if t.on {
+                    let since = *t.unmatched_since.get_or_insert(now);
+                    if now - since >= f64::from(rule.hold_s) {
+                        t.on = false;
+                        t.unmatched_since = None;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Hace que la regla `idx` mande, como si se cumpliera, hasta `until` («Probar»).
+    pub fn force(&mut self, idx: usize, until: f64) {
+        self.forced = Some((idx, until));
+    }
+
+    fn winner(&mut self, rules: &[Rule], now: f64) -> Option<usize> {
+        if let Some((idx, until)) = self.forced {
+            if now < until && idx < rules.len() {
+                return Some(idx);
+            }
+            self.forced = None;
+        }
+        let mut best: Option<(usize, i32)> = None;
+        for (idx, (rule, t)) in rules.iter().zip(&self.timers).enumerate() {
+            if t.on && best.is_none_or(|(_, p)| rule.priority > p) {
+                best = Some((idx, rule.priority));
+            }
+        }
+        best.map(|(idx, _)| idx)
+    }
+
+    /// Avanza el reloj a `now` (segundos) y devuelve los cambios a aplicar, en orden.
+    pub fn step(
+        &mut self,
+        rules: &[Rule],
+        inputs: &RuleInputs,
+        current: &Current,
+        now: f64,
+    ) -> Vec<RuleEffect> {
+        self.tick_timers(rules, inputs, now);
+        let next = self.winner(rules, now);
+        if next == self.active {
+            return Vec::new();
+        }
+        if self.active.is_none() {
+            let base = State {
+                scene: Some(current.scene.clone()),
+                brightness: current.brightness,
+                power: current.power,
+                off: false,
+            };
+            self.baseline = Some(base.clone());
+            self.applied = Some(base);
+        }
+        let (Some(base), Some(applied)) = (self.baseline.clone(), self.applied.clone()) else {
+            return Vec::new();
+        };
+        let mut target = base.clone();
+        if let Some(idx) = next {
+            let rule = &rules[idx];
+            match &rule.action {
+                None => target.scene = Some(rule.scene.clone()),
+                Some(RuleAction::Brightness(b)) => target.brightness = (*b).min(100),
+                Some(RuleAction::PowerMode(m)) => target.power = *m,
+                Some(RuleAction::Off) => target.off = true,
+            }
+        }
+
+        let mut out = Vec::new();
+        if target.brightness != applied.brightness {
+            out.push(RuleEffect::Brightness(target.brightness));
+        }
+        if target.power != applied.power {
+            out.push(RuleEffect::Power(target.power));
+        }
+        if target.off {
+            if !applied.off {
+                out.push(RuleEffect::Off);
+            }
+        } else if let Some(scene) = &target.scene
+            && (applied.off || target.scene != applied.scene)
+            && *scene != current.scene
+        {
+            out.push(RuleEffect::Scene(scene.clone()));
+        }
+
+        self.active = next;
+        if next.is_none() {
+            self.baseline = None;
+            self.applied = None;
+        } else {
+            self.applied = Some(target);
+        }
+        out
+    }
+
+    /// Estado de cada regla en `now` (tras el último [`Self::step`]).
+    pub fn states(&self, rules: &[Rule], now: f64) -> Vec<RuleState> {
+        rules
+            .iter()
+            .enumerate()
+            .map(|(idx, rule)| {
+                let t = self.timers.get(idx).cloned().unwrap_or_default();
+                let left = |since: Option<f64>, total: u32| {
+                    since.map(|s| (f64::from(total) - (now - s)).max(0.0).ceil() as u32)
+                };
+                RuleState {
+                    matches: t.matched,
+                    active: t.on,
+                    winner: self.active == Some(idx),
+                    pending_s: if t.matched && !t.on {
+                        left(t.matched_since, rule.delay_s)
+                    } else {
+                        None
+                    },
+                    holding_s: if t.on && !t.matched {
+                        left(t.unmatched_since, rule.hold_s)
+                    } else {
+                        None
+                    },
+                }
+            })
+            .collect()
+    }
+
+    /// Versión solo de escenas (sin brillo ni energía), con un reloj que avanza 1 s por
+    /// llamada. `current` = nombre de la escena puesta ahora.
     pub fn evaluate(
         &mut self,
         rules: &[Rule],
         inputs: &RuleInputs,
         current: &str,
     ) -> Option<SceneChange> {
-        let mut winner: Option<(usize, i32)> = None;
-        for (idx, rule) in rules.iter().enumerate() {
-            if rule.enabled
-                && trigger_matches(&rule.when, inputs)
-                && winner.is_none_or(|(_, best_prio)| rule.priority > best_prio)
-            {
-                winner = Some((idx, rule.priority));
-            }
-        }
-        let next = winner.map(|(idx, _)| idx);
-
-        match (self.active, next) {
-            (None, None) => None,
-            (Some(_), None) => {
-                self.active = None;
-                self.restore_scene
-                    .take()
-                    .filter(|orig| orig != current)
-                    .map(SceneChange::Restore)
-            }
-            (None, Some(idx)) => {
-                self.active = Some(idx);
-                self.restore_scene = Some(current.to_string());
-                let target = &rules[idx].scene;
-                (target != current).then(|| SceneChange::Apply(target.clone()))
-            }
-            (Some(prev), Some(idx)) if prev == idx => None,
-            (Some(_), Some(idx)) => {
-                self.active = Some(idx);
-                let target = &rules[idx].scene;
-                (target != current).then(|| SceneChange::Apply(target.clone()))
-            }
-        }
+        self.clock += 1.0;
+        let cur = Current {
+            scene: current.to_string(),
+            brightness: 100,
+            power: PowerMode::Desktop,
+        };
+        let effects = self.step(rules, inputs, &cur, self.clock);
+        let restoring = self.active.is_none();
+        effects.into_iter().find_map(|e| match e {
+            RuleEffect::Scene(n) if restoring => Some(SceneChange::Restore(n)),
+            RuleEffect::Scene(n) => Some(SceneChange::Apply(n)),
+            RuleEffect::Off => Some(SceneChange::Apply(OFF_SCENE.to_string())),
+            _ => None,
+        })
     }
 
     /// El usuario eligió una escena a mano: se olvida la escena a la que volver (no se le pisa al acabar la regla).
     pub fn user_changed_scene(&mut self) {
-        self.restore_scene = None;
+        if let Some(b) = &mut self.baseline {
+            b.scene = None;
+        }
+        if let Some(a) = &mut self.applied {
+            a.scene = None;
+        }
     }
 
     pub fn active_rule(&self) -> Option<usize> {
@@ -273,6 +655,319 @@ impl RuleEngine {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    const V2_TOML: &str = "[[rules]]\nscene = \"BeamNG\"\npriority = 50\nenabled = true\n\n[rules.when]\nkind = \"outgauge_active\"\n\n[[rules]]\nscene = \"Stealth Night\"\npriority = 5\nenabled = true\n\n[rules.when]\nkind = \"time_range\"\nvalue = \"23:00-07:00\"\n\n[[rules]]\nscene = \"Juego\"\npriority = 20\nenabled = false\n\n[rules.when]\nkind = \"steam_game\"\n";
+
+    #[derive(Serialize, Deserialize, PartialEq, Debug)]
+    struct RulesFile {
+        rules: Vec<Rule>,
+    }
+
+    #[test]
+    fn v2_rules_roundtrip_unchanged() {
+        let f: RulesFile = toml::from_str(V2_TOML).unwrap();
+        assert_eq!(f.rules[0].hold_s, 0);
+        assert_eq!(f.rules[0].action, None);
+        assert_eq!(toml::to_string(&f).unwrap(), V2_TOML);
+    }
+
+    #[test]
+    fn new_fields_roundtrip() {
+        let f = RulesFile {
+            rules: vec![Rule {
+                name: "Calor".into(),
+                when: Trigger::All(vec![
+                    Trigger::CpuLoadAbove {
+                        percent: 80,
+                        for_s: 30,
+                    },
+                    Trigger::Not(Box::new(Trigger::Weekdays(vec![6, 7]))),
+                ]),
+                action: Some(RuleAction::Brightness(40)),
+                delay_s: 5,
+                hold_s: 60,
+                ..Default::default()
+            }],
+        };
+        let text = toml::to_string(&f).unwrap();
+        assert_eq!(toml::from_str::<RulesFile>(&text).unwrap(), f);
+    }
+
+    #[test]
+    fn new_triggers_match() {
+        let i = RuleInputs {
+            cpu_temp: 85,
+            gpu_temp: 60,
+            cpu_load_recent: vec![90; 40],
+            audio_playing: true,
+            audio_apps: vec!["Spotify".into()],
+            android: true,
+            build_running: true,
+            vms: vec!["win11".into()],
+            weekday: 3,
+            ..Default::default()
+        };
+        let yes = [
+            Trigger::CpuTempAbove(80),
+            Trigger::GpuTempAbove(55),
+            Trigger::CpuLoadAbove {
+                percent: 80,
+                for_s: 30,
+            },
+            Trigger::AudioPlaying,
+            Trigger::AppPlayingAudio("spot*".into()),
+            Trigger::Weekdays(vec![1, 2, 3]),
+            Trigger::AndroidConnected,
+            Trigger::BuildRunning,
+            Trigger::VmRunning("win11".into()),
+        ];
+        for t in &yes {
+            assert!(trigger_matches(t, &i), "{t:?}");
+        }
+        let no = [
+            Trigger::CpuTempAbove(90),
+            Trigger::GpuTempAbove(70),
+            Trigger::CpuLoadAbove {
+                percent: 80,
+                for_s: 60,
+            },
+            Trigger::CpuLoadAbove {
+                percent: 95,
+                for_s: 10,
+            },
+            Trigger::AppPlayingAudio("firefox".into()),
+            Trigger::Weekdays(vec![6, 7]),
+            Trigger::VmRunning("fedora".into()),
+        ];
+        for t in &no {
+            assert!(!trigger_matches(t, &i), "{t:?}");
+        }
+        assert!(!trigger_matches(
+            &Trigger::AudioPlaying,
+            &RuleInputs::default()
+        ));
+    }
+
+    #[test]
+    fn combinators_nest() {
+        let i = RuleInputs {
+            outgauge_active: true,
+            minutes_of_day: 23 * 60,
+            ..Default::default()
+        };
+        let night = Trigger::TimeRange("22:00-07:00".into());
+        let t = Trigger::All(vec![
+            Trigger::Any(vec![Trigger::OutgaugeActive, Trigger::BuildRunning]),
+            Trigger::Not(Box::new(Trigger::ScreenOff)),
+            night.clone(),
+        ]);
+        assert!(trigger_matches(&t, &i));
+        assert!(!trigger_matches(&Trigger::Not(Box::new(night)), &i));
+        // Vacías: All se cumple, Any no.
+        assert!(trigger_matches(&Trigger::All(vec![]), &i));
+        assert!(!trigger_matches(&Trigger::Any(vec![]), &i));
+    }
+
+    #[test]
+    fn action_rule_needs_no_scene() {
+        let r = Rule {
+            action: Some(RuleAction::Off),
+            ..Default::default()
+        };
+        assert!(validate_rules(&[r]).is_ok());
+        assert!(validate_rules(&[Rule::default()]).is_err());
+    }
+
+    fn cur(scene: &str) -> Current {
+        Current {
+            scene: scene.into(),
+            brightness: 80,
+            power: PowerMode::Desktop,
+        }
+    }
+
+    fn hot() -> RuleInputs {
+        RuleInputs {
+            cpu_temp: 90,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn rule_waits_delay() {
+        let rules = [Rule {
+            when: Trigger::CpuTempAbove(80),
+            scene: "Alerta".into(),
+            delay_s: 10,
+            ..Default::default()
+        }];
+        let mut e = RuleEngine::new();
+        assert!(e.step(&rules, &hot(), &cur("Base"), 0.0).is_empty());
+        assert_eq!(e.states(&rules, 5.0)[0].pending_s, Some(5));
+        assert!(e.step(&rules, &hot(), &cur("Base"), 9.0).is_empty());
+        assert_eq!(
+            e.step(&rules, &hot(), &cur("Base"), 10.0),
+            vec![RuleEffect::Scene("Alerta".into())]
+        );
+        // Si deja de cumplirse antes del plazo, el plazo vuelve a empezar.
+        let mut e = RuleEngine::new();
+        e.step(&rules, &hot(), &cur("Base"), 0.0);
+        e.step(&rules, &RuleInputs::default(), &cur("Base"), 6.0);
+        assert!(e.step(&rules, &hot(), &cur("Base"), 12.0).is_empty());
+    }
+
+    #[test]
+    fn rule_holds_after_condition_ends() {
+        let rules = [Rule {
+            when: Trigger::CpuTempAbove(80),
+            scene: "Alerta".into(),
+            hold_s: 30,
+            ..Default::default()
+        }];
+        let mut e = RuleEngine::new();
+        e.step(&rules, &hot(), &cur("Base"), 0.0);
+        let cool = RuleInputs::default();
+        // Rozando el umbral: entra y sale sin parpadear.
+        assert!(e.step(&rules, &cool, &cur("Alerta"), 3.0).is_empty());
+        assert!(e.step(&rules, &hot(), &cur("Alerta"), 6.0).is_empty());
+        assert!(e.step(&rules, &cool, &cur("Alerta"), 9.0).is_empty());
+        assert_eq!(e.states(&rules, 19.0)[0].holding_s, Some(20));
+        assert!(e.step(&rules, &cool, &cur("Alerta"), 38.0).is_empty());
+        assert_eq!(
+            e.step(&rules, &cool, &cur("Alerta"), 39.0),
+            vec![RuleEffect::Scene("Base".into())]
+        );
+    }
+
+    #[test]
+    fn tie_breaks_by_order() {
+        let r = |scene: &str| Rule {
+            when: Trigger::CpuTempAbove(80),
+            scene: scene.into(),
+            priority: 10,
+            ..Default::default()
+        };
+        let rules = [r("Primera"), r("Segunda")];
+        for _ in 0..3 {
+            let mut e = RuleEngine::new();
+            assert_eq!(
+                e.step(&rules, &hot(), &cur("Base"), 0.0),
+                vec![RuleEffect::Scene("Primera".into())]
+            );
+            let st = e.states(&rules, 0.0);
+            assert!(st[0].winner && st[0].active);
+            assert!(!st[1].winner && st[1].active);
+        }
+    }
+
+    #[test]
+    fn power_action_restores_previous_mode() {
+        let rules = [Rule {
+            when: Trigger::CpuTempAbove(80),
+            action: Some(RuleAction::PowerMode(PowerMode::Performance)),
+            ..Default::default()
+        }];
+        let mut e = RuleEngine::new();
+        assert_eq!(
+            e.step(&rules, &hot(), &cur("Base"), 0.0),
+            vec![RuleEffect::Power(PowerMode::Performance)]
+        );
+        let now = Current {
+            power: PowerMode::Performance,
+            ..cur("Base")
+        };
+        assert_eq!(
+            e.step(&rules, &RuleInputs::default(), &now, 3.0),
+            vec![RuleEffect::Power(PowerMode::Desktop)]
+        );
+    }
+
+    #[test]
+    fn brightness_and_off_actions_restore() {
+        let rules = [
+            Rule {
+                when: Trigger::CpuTempAbove(80),
+                action: Some(RuleAction::Brightness(20)),
+                ..Default::default()
+            },
+            Rule {
+                when: Trigger::ScreenOff,
+                action: Some(RuleAction::Off),
+                priority: 5,
+                ..Default::default()
+            },
+        ];
+        let mut e = RuleEngine::new();
+        assert_eq!(
+            e.step(&rules, &hot(), &cur("Base"), 0.0),
+            vec![RuleEffect::Brightness(20)]
+        );
+        let both = RuleInputs {
+            screen_off: true,
+            ..hot()
+        };
+        // Gana «apagar»: se apaga y el brillo vuelve al de antes.
+        assert_eq!(
+            e.step(&rules, &both, &cur("Base"), 1.0),
+            vec![RuleEffect::Brightness(80), RuleEffect::Off]
+        );
+        // Sin reglas: vuelve la escena de antes.
+        assert_eq!(
+            e.step(&rules, &RuleInputs::default(), &cur(OFF_SCENE), 2.0),
+            vec![RuleEffect::Scene("Base".into())]
+        );
+    }
+
+    #[test]
+    fn forced_rule_wins_until_expiry() {
+        let rules = [Rule {
+            when: Trigger::CpuTempAbove(80),
+            scene: "Alerta".into(),
+            ..Default::default()
+        }];
+        let mut e = RuleEngine::new();
+        e.force(0, 10.0);
+        let cool = RuleInputs::default();
+        assert_eq!(
+            e.step(&rules, &cool, &cur("Base"), 0.0),
+            vec![RuleEffect::Scene("Alerta".into())]
+        );
+        assert!(e.states(&rules, 1.0)[0].winner);
+        assert!(e.step(&rules, &cool, &cur("Alerta"), 9.0).is_empty());
+        assert_eq!(
+            e.step(&rules, &cool, &cur("Alerta"), 10.0),
+            vec![RuleEffect::Scene("Base".into())]
+        );
+        // Índice fuera de rango: se ignora.
+        let mut e = RuleEngine::new();
+        e.force(5, 10.0);
+        assert!(e.step(&rules, &cool, &cur("Base"), 0.0).is_empty());
+    }
+
+    #[test]
+    fn describe_reads_naturally() {
+        assert_eq!(
+            Trigger::CpuLoadAbove {
+                percent: 80,
+                for_s: 30
+            }
+            .describe(),
+            "CPU por encima del 80 % durante 30 s"
+        );
+        assert_eq!(
+            Trigger::All(vec![
+                Trigger::ProcessRunning("BeamNG*".into()),
+                Trigger::TimeRange("22:00-07:00".into()),
+            ])
+            .describe(),
+            "«BeamNG*» en marcha y entre las 22:00 y las 07:00"
+        );
+        assert_eq!(
+            Trigger::Not(Box::new(Trigger::AudioPlaying)).describe(),
+            "no: suena algo"
+        );
+        assert_eq!(Trigger::Weekdays(vec![6, 7]).describe(), "sábado o domingo");
+    }
 
     #[test]
     fn steam_app_from_cmdline() {
@@ -318,18 +1013,21 @@ mod tests {
                     scene: "BeamNG".into(),
                     priority: 50,
                     enabled: true,
+                    ..Default::default()
                 },
                 Rule {
                     when: Trigger::TimeRange("23:00-07:00".into()),
                     scene: "Stealth Night".into(),
                     priority: 5,
                     enabled: true,
+                    ..Default::default()
                 },
                 Rule {
                     when: Trigger::SteamGame(None),
                     scene: "Juego".into(),
                     priority: 20,
                     enabled: false,
+                    ..Default::default()
                 },
             ],
         };
@@ -424,12 +1122,14 @@ mod tests {
                 scene: "Noche".into(),
                 priority: 5,
                 enabled: true,
+                ..Default::default()
             },
             Rule {
                 when: Trigger::ProcessRunning("BeamNG*".into()),
                 scene: "BeamNG".into(),
                 priority: 50,
                 enabled: true,
+                ..Default::default()
             },
         ];
         validate_rules(&ok).unwrap();
@@ -442,6 +1142,7 @@ mod tests {
                 scene: "Noche".into(),
                 priority: 1,
                 enabled: true,
+                ..Default::default()
             },
         ];
         let err = validate_rules(&bad_time).unwrap_err().to_string();
@@ -454,6 +1155,7 @@ mod tests {
                 scene: "   ".into(),
                 priority: 1,
                 enabled: true,
+                ..Default::default()
             },
         ];
         let err = validate_rules(&bad_scene).unwrap_err().to_string();
@@ -467,6 +1169,7 @@ mod tests {
             scene: "Foco".into(),
             priority: 1,
             enabled: true,
+            ..Default::default()
         }];
         let err = validate_rules(&bad_glob).unwrap_err().to_string();
         assert!(err.starts_with("rules[0].when:"), "error inesperado: {err}");
@@ -480,12 +1183,14 @@ mod tests {
                 scene: "Noche".into(),
                 priority: 5,
                 enabled: true,
+                ..Default::default()
             },
             Rule {
                 when: Trigger::OutgaugeActive,
                 scene: "BeamNG".into(),
                 priority: 50,
                 enabled: true,
+                ..Default::default()
             },
         ];
 
@@ -546,6 +1251,7 @@ mod tests {
             scene: "BeamNG".into(),
             priority: 50,
             enabled: true,
+            ..Default::default()
         }];
         let active = RuleInputs {
             outgauge_active: true,
@@ -586,30 +1292,35 @@ mod tests {
                 scene: "Juego".into(),
                 priority: 10,
                 enabled: false,
+                ..Default::default()
             },
             Rule {
                 when: Trigger::SteamGame(Some(284160)),
                 scene: "Primero".into(),
                 priority: 20,
                 enabled: true,
+                ..Default::default()
             },
             Rule {
                 when: Trigger::Idle(60),
                 scene: "Segundo".into(),
                 priority: 20,
                 enabled: true,
+                ..Default::default()
             },
             Rule {
                 when: Trigger::PowerMode(PowerMode::Server),
                 scene: "Servidor".into(),
                 priority: 10,
                 enabled: true,
+                ..Default::default()
             },
             Rule {
                 when: Trigger::ScreenOff,
                 scene: "Apagado".into(),
                 priority: 5,
                 enabled: true,
+                ..Default::default()
             },
         ];
 

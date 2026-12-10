@@ -143,6 +143,8 @@ pub async fn run(ctx: Arc<Ctx>) {
             screen_off,
             power_mode: Some(ctx.lock().power.mode),
             minutes_of_day: super::proc::local_minutes_of_day() as u32,
+            // Las entradas nuevas se rellenan en el motor de la tarea 2.
+            ..Default::default()
         };
 
         let (current, manual) = {

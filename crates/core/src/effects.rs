@@ -445,10 +445,37 @@ pub struct AudioLevels {
     pub peak_left: [f32; AUDIO_BANDS],
     #[serde(default)]
     pub peak_right: [f32; AUDIO_BANDS],
+    /// Nivel absoluto por banda en dBFS (un seno a escala completa = 0 dB; tope inferior
+    /// [`DB_FLOOR`]). Sin ganancia automática: para mostrar el sonido tal cual.
+    #[serde(default = "quiet_bands")]
+    pub db: [f32; AUDIO_BANDS],
+    /// Nivel global en dBFS (RMS del canal más alto, referido a un seno a escala completa).
+    #[serde(default = "quiet_db")]
+    pub rms_db: f32,
+    /// Medio segundo seguido por debajo de [`SILENCE_DB`].
+    #[serde(default = "yes")]
+    pub silent: bool,
 }
+
+/// Lo más bajo que se informa, en dBFS.
+pub const DB_FLOOR: f32 = -90.0;
+/// Por debajo de esto (dBFS) cuenta como silencio.
+pub const SILENCE_DB: f32 = -70.0;
 
 fn no_beat_yet() -> f32 {
     f32::MAX
+}
+
+fn quiet_bands() -> [f32; AUDIO_BANDS] {
+    [DB_FLOOR; AUDIO_BANDS]
+}
+
+fn quiet_db() -> f32 {
+    DB_FLOOR
+}
+
+fn yes() -> bool {
+    true
 }
 
 impl Default for AudioLevels {
@@ -464,6 +491,9 @@ impl Default for AudioLevels {
             since_beat: no_beat_yet(),
             peak_left: [0.0; AUDIO_BANDS],
             peak_right: [0.0; AUDIO_BANDS],
+            db: quiet_bands(),
+            rms_db: quiet_db(),
+            silent: true,
         }
     }
 }

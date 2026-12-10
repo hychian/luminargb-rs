@@ -11,6 +11,48 @@ use lumina_core::effects::{AudioLevels, EffectKind};
 use tokio::io::AsyncReadExt;
 use tokio::process::{Child, Command};
 
+/// Sin datos de pw-record durante este tiempo (aplicación en pausa, flujo suspendido),
+/// los niveles pasan a silencio en vez de quedarse con la última ventana.
+const IDLE_AFTER: std::time::Duration = std::time::Duration::from_millis(300);
+
+/// Lee ventanas estéreo f32 de `reader`, las analiza y publica los niveles en `out`.
+/// Termina cuando se cierra la tubería.
+async fn pump<R: tokio::io::AsyncRead + Unpin>(
+    mut reader: R,
+    out: Arc<Mutex<AudioLevels>>,
+    idle: std::time::Duration,
+) {
+    let mut analyzer = Analyzer::new();
+    // WINDOW fotogramas estéreo: L y R intercalados, f32 cada uno.
+    let mut buf = vec![0u8; WINDOW * 2 * 4];
+    let mut filled = 0;
+    let publish = |l: AudioLevels| *out.lock().unwrap_or_else(|e| e.into_inner()) = l;
+    loop {
+        // `read` (no `read_exact`) es seguro de cancelar: no se pierden bytes a medias.
+        match tokio::time::timeout(idle, reader.read(&mut buf[filled..])).await {
+            Ok(Ok(0)) | Ok(Err(_)) => break,
+            Ok(Ok(n)) => {
+                filled += n;
+                if filled < buf.len() {
+                    continue;
+                }
+                filled = 0;
+                let samples: Vec<f32> = buf
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                    .collect();
+                publish(analyzer.process_interleaved(&samples));
+            }
+            Err(_) => {
+                analyzer = Analyzer::new();
+                publish(AudioLevels::default());
+            }
+        }
+    }
+}
+
 pub struct AudioCapture {
     child: Child,
     task: tokio::task::JoinHandle<()>,
@@ -30,26 +72,9 @@ impl AudioCapture {
             .stderr(Stdio::null())
             .kill_on_drop(true)
             .spawn()?;
-        let mut stdout = child.stdout.take().expect("stdout capturado");
+        let stdout = child.stdout.take().expect("stdout capturado");
         let out = levels.clone();
-        let task = tokio::spawn(async move {
-            let mut analyzer = Analyzer::new();
-            // WINDOW fotogramas estéreo: L y R intercalados, f32 cada uno.
-            let mut buf = vec![0u8; WINDOW * 2 * 4];
-            loop {
-                if stdout.read_exact(&mut buf).await.is_err() {
-                    break;
-                }
-                let samples: Vec<f32> = buf
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-                    .collect();
-                let l = analyzer.process_interleaved(&samples);
-                *out.lock().unwrap_or_else(|e| e.into_inner()) = l;
-            }
-        });
+        let task = tokio::spawn(pump(stdout, out, IDLE_AFTER));
         Ok(Self {
             child,
             task,
@@ -145,5 +170,43 @@ pub async fn manage(ctx: std::sync::Arc<super::Ctx>) {
             }
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+    use tokio::io::AsyncWriteExt;
+
+    fn window_bytes(amp: f32) -> Vec<u8> {
+        (0..WINDOW)
+            .flat_map(|i| {
+                let v = (2.0 * std::f32::consts::PI * 1_000.0 * i as f32 / 48_000.0).sin() * amp;
+                [v, v]
+            })
+            .flat_map(f32::to_le_bytes)
+            .collect()
+    }
+
+    /// Si la fuente deja de mandar audio (aplicación en pausa), los niveles vuelven a silencio
+    /// en vez de quedarse congelados con la última ventana.
+    #[tokio::test]
+    async fn stalled_stream_reads_as_silence() {
+        let (mut tx, rx) = tokio::io::duplex(1 << 20);
+        let levels = Arc::new(Mutex::new(AudioLevels::default()));
+        let task = tokio::spawn(pump(rx, levels.clone(), Duration::from_millis(100)));
+        for _ in 0..4 {
+            tx.write_all(&window_bytes(0.5)).await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(levels.lock().unwrap().rms_db > -10.0, "con sonido");
+        // Sin datos durante más de `idle`, con la tubería abierta.
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let l = *levels.lock().unwrap();
+        assert!(l.silent && l.rms_db <= -90.0, "{l:?}");
+        drop(tx);
+        task.await.unwrap();
     }
 }
