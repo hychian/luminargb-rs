@@ -344,6 +344,7 @@ fn run_cli(cmd: Cmd) -> Result<()> {
                     progress: progress.map(|p| p.clamp(0.0, 1.0)),
                     state,
                     label,
+                    test: false,
                 },
             })?)?
         }
