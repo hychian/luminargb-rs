@@ -17,7 +17,7 @@ use crate::events::{ActiveEvent, EventConfig, EventUpdate};
 use crate::fans::FansSnapshot;
 use crate::power::{PowerMode, PowerStatus};
 use crate::profiles::{Profile, ProfileInfo};
-use crate::rules::{Rule, RuleInputs};
+use crate::rules::{Rule, RuleInputs, RuleState};
 use crate::scene::{Layer, Target};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -148,6 +148,11 @@ pub enum Request {
     ListEvents,
     /// Reglas, cuál se cumple y lo que miden los sensores.
     RulesStatus,
+    /// Fuerza una regla durante `secs` segundos para probarla.
+    TestRule {
+        index: usize,
+        secs: u32,
+    },
     /// Temporizador (pomodoro): `secs = 0` lo cancela.
     Timer {
         secs: u32,
@@ -378,6 +383,8 @@ pub enum Response {
         rules: Vec<Rule>,
         active: Option<usize>,
         inputs: Option<RuleInputs>,
+        #[serde(default)]
+        states: Vec<RuleState>,
     },
     /// Respuesta a [`Request::History`]: 24 h por minuto y 7 días por hora.
     History {
@@ -556,5 +563,27 @@ mod tests {
         let u = updates_for(&Snapshot::default(), &[Topic::Frames, Topic::Config]);
         assert_eq!(u.len(), 1);
         assert_eq!(u[0].topic(), Topic::Config);
+    }
+
+    #[test]
+    fn test_rule_and_old_rules_response_roundtrip() {
+        let req = Request::TestRule { index: 2, secs: 15 };
+        let json = serde_json::to_string(&req).unwrap();
+        assert_eq!(json, r#"{"cmd":"test_rule","index":2,"secs":15}"#);
+        let back: Request = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, req);
+
+        // Respuesta Rules antigua sin el campo `states`.
+        let old = r#"{"type":"rules","rules":[],"active":null,"inputs":null}"#;
+        let resp: Response = serde_json::from_str(old).unwrap();
+        assert_eq!(
+            resp,
+            Response::Rules {
+                rules: Vec::new(),
+                active: None,
+                inputs: None,
+                states: Vec::new(),
+            }
+        );
     }
 }

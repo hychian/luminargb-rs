@@ -120,7 +120,9 @@ pub async fn manage(ctx: std::sync::Arc<super::Ctx>) {
         let (want, source) = {
             let s = ctx.lock();
             (
-                s.scene_uses(EffectKind::needs_audio) || s.audio_subscribers > 0,
+                s.scene_uses(EffectKind::needs_audio)
+                    || s.audio_subscribers > 0
+                    || s.rules_want_audio,
                 s.audio_source.clone(),
             )
         };

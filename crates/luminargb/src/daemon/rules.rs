@@ -2,13 +2,15 @@
 //! inactividad, pantallas, modo de energía, hora) y aplica o restaura escenas con
 //! `lumina_core::rules::RuleEngine`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use lumina_core::events::EventKind;
 use lumina_core::rules::{
-    RuleEngine, RuleInputs, SceneChange, Trigger, all_screens_off, steam_app_id,
+    Current, OFF_SCENE, Rule, RuleEffect, RuleEngine, RuleInputs, Trigger, all_screens_off,
+    steam_app_id,
 };
 
 use super::Ctx;
@@ -85,14 +87,77 @@ async fn screensaver_secs(session: &zbus::Connection) -> u32 {
     }
 }
 
-/// ¿Alguna regla habilitada necesita escuchar OutGauge?
-/// ¿Alguna regla activa necesita la lista de procesos o el juego de Steam?
-pub fn needs_process_scan(rules: &[lumina_core::rules::Rule]) -> bool {
-    rules
-        .iter()
-        .any(|r| r.enabled && matches!(r.when, Trigger::ProcessRunning(_) | Trigger::SteamGame(_)))
+/// Qué sensores pesados necesitan las reglas activas.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Needs {
+    pub procs: bool,
+    pub audio: bool,
+    pub audio_apps: bool,
+    pub android: bool,
+    pub vms: bool,
 }
 
+fn collect_needs(t: &Trigger, out: &mut Needs) {
+    match t {
+        Trigger::ProcessRunning(_) | Trigger::SteamGame(_) => out.procs = true,
+        Trigger::AudioPlaying => out.audio = true,
+        Trigger::AppPlayingAudio(_) => out.audio_apps = true,
+        Trigger::AndroidConnected => out.android = true,
+        Trigger::VmRunning(_) => out.vms = true,
+        Trigger::All(v) | Trigger::Any(v) => {
+            for sub in v {
+                collect_needs(sub, out);
+            }
+        }
+        Trigger::Not(sub) => collect_needs(sub, out),
+        _ => {}
+    }
+}
+
+/// Recorre las condiciones de las reglas activadas para saber qué sensores consultar.
+pub fn needs(rules: &[Rule]) -> Needs {
+    let mut out = Needs::default();
+    for r in rules.iter().filter(|r| r.enabled) {
+        collect_needs(&r.when, &mut out);
+    }
+    out
+}
+
+/// ¿`adb devices` muestra algún dispositivo conectado?
+pub fn adb_has_device(out: &str) -> bool {
+    out.lines().any(|l| l.contains("\tdevice"))
+}
+
+/// Nombres de dominio devueltos por `virsh list --name`.
+pub fn virsh_names(out: &str) -> Vec<String> {
+    out.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+async fn poll_adb() -> bool {
+    let fut = tokio::process::Command::new("adb").arg("devices").output();
+    match tokio::time::timeout(Duration::from_secs(3), fut).await {
+        Ok(Ok(out)) if out.status.success() => {
+            adb_has_device(&String::from_utf8_lossy(&out.stdout))
+        }
+        _ => false,
+    }
+}
+
+async fn poll_virsh() -> Vec<String> {
+    let fut = tokio::process::Command::new("virsh")
+        .args(["-c", "qemu:///system", "list", "--name"])
+        .output();
+    match tokio::time::timeout(Duration::from_secs(3), fut).await {
+        Ok(Ok(out)) if out.status.success() => virsh_names(&String::from_utf8_lossy(&out.stdout)),
+        _ => Vec::new(),
+    }
+}
+
+/// ¿Alguna regla habilitada necesita escuchar OutGauge?
 pub fn rules_want_outgauge(ctx: &Ctx) -> bool {
     ctx.lock()
         .cfg
@@ -103,18 +168,30 @@ pub fn rules_want_outgauge(ctx: &Ctx) -> bool {
 
 pub async fn run(ctx: Arc<Ctx>) {
     let mut engine = RuleEngine::new();
+    let started = Instant::now();
     // Desde cuándo están apagadas todas las pantallas (cuenta como inactividad).
     let mut screens_off_since: Option<Instant> = None;
+    let mut cpu_load_recent: VecDeque<u8> = VecDeque::with_capacity(300);
+    let mut adb_cache: Option<(Instant, bool)> = None;
+    let mut virsh_cache: Option<(Instant, Vec<String>)> = None;
+
     loop {
         tokio::time::sleep(EVERY).await;
+        let now = started.elapsed().as_secs_f64();
         let rules = ctx.lock().cfg.rules.clone();
-        if rules.iter().all(|r| !r.enabled) {
-            ctx.lock().rule_inputs = None;
+        if rules.iter().all(|r| !r.enabled) && ctx.lock().rule_test.is_none() {
+            let mut s = ctx.lock();
+            s.rules_want_audio = false;
+            s.rule_inputs = None;
+            s.rule_states.clear();
             continue;
         }
 
+        let n = needs(&rules);
+        ctx.lock().rules_want_audio = n.audio;
+
         // Recorrer /proc (cientos de lecturas) solo si alguna regla mira procesos o Steam.
-        let want_procs = needs_process_scan(&rules);
+        let want_procs = n.procs;
         let ((processes, steam_app), outputs) = tokio::task::spawn_blocking(move || {
             (
                 if want_procs {
@@ -135,6 +212,59 @@ pub async fn run(ctx: Arc<Ctx>) {
         };
         let saver = screensaver_secs(&ctx.session).await;
         let off_secs = screens_off_since.map_or(0, |t| t.elapsed().as_secs() as u32);
+
+        let (cpu_temp, gpu_temp, cpu_load, build_running) = {
+            let s = ctx.lock();
+            (
+                s.telemetry.cpu_temp.round().max(0.0) as u32,
+                s.telemetry.gpu_temp.round().max(0.0) as u32,
+                s.telemetry.cpu_load.round().clamp(0.0, 100.0) as u8,
+                s.events.active().iter().any(|e| e.kind == EventKind::Build),
+            )
+        };
+        for _ in 0..3 {
+            if cpu_load_recent.len() >= 300 {
+                cpu_load_recent.pop_front();
+            }
+            cpu_load_recent.push_back(cpu_load);
+        }
+
+        let audio_playing = if n.audio { !ctx.audio().silent } else { false };
+        let audio_apps = if n.audio_apps {
+            super::audio::list_apps()
+                .await
+                .into_iter()
+                .map(|a| a.name)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let android = if n.android {
+            if adb_cache
+                .as_ref()
+                .is_none_or(|(t, _)| t.elapsed() >= Duration::from_secs(6))
+            {
+                adb_cache = Some((Instant::now(), poll_adb().await));
+            }
+            adb_cache.as_ref().is_some_and(|(_, v)| *v)
+        } else {
+            false
+        };
+        let vms = if n.vms {
+            if virsh_cache
+                .as_ref()
+                .is_none_or(|(t, _)| t.elapsed() >= Duration::from_secs(10))
+            {
+                virsh_cache = Some((Instant::now(), poll_virsh().await));
+            }
+            virsh_cache
+                .as_ref()
+                .map(|(_, v)| v.clone())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
         let inputs = RuleInputs {
             processes,
             steam_app,
@@ -143,34 +273,63 @@ pub async fn run(ctx: Arc<Ctx>) {
             screen_off,
             power_mode: Some(ctx.lock().power.mode),
             minutes_of_day: super::proc::local_minutes_of_day() as u32,
-            // Las entradas nuevas se rellenan en el motor de la tarea 2.
-            ..Default::default()
+            cpu_temp,
+            gpu_temp,
+            cpu_load_recent: cpu_load_recent.iter().copied().collect(),
+            audio_playing,
+            audio_apps,
+            android,
+            build_running,
+            vms,
+            weekday: super::proc::local_weekday(),
         };
 
-        let (current, manual) = {
+        let (current, manual, test_req) = {
             let mut s = ctx.lock();
             (
-                s.profile_name.clone(),
+                Current {
+                    scene: s.profile_name.clone(),
+                    brightness: s.effect.brightness,
+                    power: s.power.mode,
+                },
                 std::mem::take(&mut s.user_scene_changed),
+                s.rule_test.take(),
             )
         };
         if manual {
             engine.user_changed_scene();
         }
-        let change = engine.evaluate(&rules, &inputs, &current);
+        if let Some((idx, secs)) = test_req {
+            engine.force(idx, now + f64::from(secs));
+        }
+        let effects = engine.step(&rules, &inputs, &current, now);
+        let states = engine.states(&rules, now);
         {
             let mut s = ctx.lock();
             s.rule_inputs = Some(inputs);
             s.active_rule = engine.active_rule();
+            s.rule_states = states;
         }
-        let name = match change {
-            Some(SceneChange::Apply(n)) => n,
-            Some(SceneChange::Restore(n)) => n,
-            None => continue,
-        };
-        match ctx.apply_profile(&name) {
-            Ok(n) => tracing::info!("[reglas] escena: {n}"),
-            Err(e) => tracing::warn!("[reglas] {e}"),
+        for eff in effects {
+            match eff {
+                RuleEffect::Scene(name) => match ctx.apply_profile(&name) {
+                    Ok(n) => tracing::info!("[reglas] escena: {n}"),
+                    Err(e) => tracing::warn!("[reglas] {e}"),
+                },
+                RuleEffect::Off => match ctx.apply_profile(OFF_SCENE) {
+                    Ok(n) => tracing::info!("[reglas] escena: {n}"),
+                    Err(e) => tracing::warn!("[reglas] {e}"),
+                },
+                RuleEffect::Brightness(b) => {
+                    let applied = ctx.set_brightness(b);
+                    tracing::info!("[reglas] brillo: {applied}%");
+                }
+                RuleEffect::Power(mode) => {
+                    if let Err(e) = super::power::set_mode(&ctx, mode).await {
+                        tracing::warn!("[reglas] modo de energía: {e:#}");
+                    }
+                }
+            }
         }
     }
 }
@@ -179,6 +338,61 @@ pub async fn run(ctx: Arc<Ctx>) {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    use lumina_core::rules::Rule;
+
+    fn rule(when: Trigger) -> Rule {
+        Rule {
+            when,
+            scene: "X".into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn unused_inputs_not_polled() {
+        let n = needs(&[
+            rule(Trigger::CpuTempAbove(80)),
+            rule(Trigger::OutgaugeActive),
+        ]);
+        assert_eq!(n, Needs::default());
+        // Anidadas también cuentan; las desactivadas no.
+        let mut off = rule(Trigger::VmRunning("win11".into()));
+        off.enabled = false;
+        let n = needs(&[
+            off,
+            rule(Trigger::All(vec![
+                Trigger::Not(Box::new(Trigger::AndroidConnected)),
+                Trigger::Any(vec![
+                    Trigger::AppPlayingAudio("spot*".into()),
+                    Trigger::ProcessRunning("x".into()),
+                ]),
+            ])),
+        ]);
+        assert_eq!(
+            n,
+            Needs {
+                procs: true,
+                audio: false,
+                audio_apps: true,
+                android: true,
+                vms: false,
+            }
+        );
+        assert!(needs(&[rule(Trigger::AudioPlaying)]).audio);
+    }
+
+    #[test]
+    fn parses_adb_and_virsh() {
+        assert!(adb_has_device(
+            "List of devices attached\nR52W1234\tdevice\n\n"
+        ));
+        assert!(!adb_has_device("List of devices attached\n\n"));
+        assert!(!adb_has_device(
+            "List of devices attached\nR52W\tunauthorized\n"
+        ));
+        assert_eq!(virsh_names(" win11\n\n fedora \n"), vec!["win11", "fedora"]);
+    }
 
     #[test]
     fn scans_fake_proc() {
