@@ -33,6 +33,18 @@ pub fn local_minutes_of_day() -> f64 {
     }
 }
 
+/// Día de la semana en hora local: 1 = lunes … 7 = domingo (0 = desconocido).
+pub fn local_weekday() -> u8 {
+    unsafe {
+        let now = libc::time(std::ptr::null_mut());
+        let mut tm: libc::tm = std::mem::zeroed();
+        if libc::localtime_r(&now, &mut tm).is_null() {
+            return 0;
+        }
+        if tm.tm_wday == 0 { 7 } else { tm.tm_wday as u8 }
+    }
+}
+
 /// Interfaz con la ruta por defecto (IPv4).
 fn default_route_iface() -> Option<String> {
     let text = std::fs::read_to_string("/proc/net/route").ok()?;

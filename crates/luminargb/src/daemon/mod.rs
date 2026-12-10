@@ -65,6 +65,9 @@ pub struct Shared {
     /// Últimas lecturas de los sensores de las reglas y la regla que se cumple.
     pub rule_inputs: Option<lumina_core::rules::RuleInputs>,
     pub active_rule: Option<usize>,
+    pub rule_states: Vec<lumina_core::rules::RuleState>,
+    pub rules_want_audio: bool,
+    pub rule_test: Option<(usize, u32)>,
     /// Fotogramas por segundo enviados a cada dispositivo (los mide el motor).
     pub device_fps: Vec<(lumina_core::device::DeviceId, f32)>,
 }
@@ -276,6 +279,28 @@ impl Ctx {
             None => Err(format!("no existe el perfil «{name}»")),
         }
     }
+
+    pub fn set_brightness(&self, brightness: u8) -> u8 {
+        let (mut effect, layers, transition, name) = {
+            let s = self.lock();
+            (
+                s.effect,
+                s.layers.clone(),
+                s.transition_ms,
+                s.profile_name.clone(),
+            )
+        };
+        effect.brightness = brightness.min(100);
+        let layers = layers
+            .into_iter()
+            .map(|mut l| {
+                l.effect.brightness = effect.brightness;
+                l
+            })
+            .collect();
+        self.apply_scene(effect, layers, transition, name);
+        effect.brightness
+    }
 }
 
 /// Nombres de color aceptados por `luminargb set`.
@@ -379,26 +404,10 @@ pub async fn handle(ctx: &Arc<Ctx>, req: Request) -> Response {
             None => Response::err(format!("color inválido: {color}")),
         },
         Request::SetBrightness { brightness } => {
-            let (mut effect, name) = {
-                let s = ctx.lock();
-                (s.effect, s.profile_name.clone())
-            };
-            effect.brightness = brightness.min(100);
-            let (layers, transition) = {
-                let s = ctx.lock();
-                (s.layers.clone(), s.transition_ms)
-            };
-            let layers = layers
-                .into_iter()
-                .map(|mut l| {
-                    l.effect.brightness = effect.brightness;
-                    l
-                })
-                .collect();
-            ctx.apply_scene(effect, layers, transition, name);
-            Response::msg(format!("Brillo: {}%", effect.brightness))
+            let b = ctx.set_brightness(brightness);
+            Response::msg(format!("Brillo: {b}%"))
         }
-        Request::Off => match ctx.apply_profile("Stealth Night") {
+        Request::Off => match ctx.apply_profile(lumina_core::rules::OFF_SCENE) {
             Ok(_) => Response::msg("LEDs apagados"),
             Err(e) => Response::err(e),
         },
@@ -457,7 +466,12 @@ pub async fn handle(ctx: &Arc<Ctx>, req: Request) -> Response {
                 rules: s.cfg.rules.clone(),
                 active: s.active_rule,
                 inputs: s.rule_inputs.clone(),
+                states: s.rule_states.clone(),
             }
+        }
+        Request::TestRule { index, secs } => {
+            ctx.lock().rule_test = Some((index, secs));
+            Response::msg(format!("Probando la regla {index}"))
         }
         Request::History => {
             let (minutes, hours) = ctx
@@ -706,6 +720,9 @@ pub async fn run() -> Result<()> {
             user_scene_changed: false,
             rule_inputs: None,
             active_rule: None,
+            rule_states: Vec::new(),
+            rules_want_audio: false,
+            rule_test: None,
             audio_source: saved.audio_source,
             profile_name: saved.profile_name,
             devices: vec![],

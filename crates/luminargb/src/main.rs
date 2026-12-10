@@ -355,6 +355,7 @@ fn run_cli(cmd: Cmd) -> Result<()> {
                 rules,
                 active,
                 inputs,
+                ..
             } => {
                 for (i, r) in rules.iter().enumerate() {
                     let mark = if active == Some(i) {
