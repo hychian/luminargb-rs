@@ -69,6 +69,20 @@ pub struct Shared {
     pub device_fps: Vec<(lumina_core::device::DeviceId, f32)>,
 }
 
+/// Ventiladores leídos hace poco, con la configuración con la que se leyeron.
+pub struct FansCache {
+    at: Instant,
+    key: (
+        String,
+        std::collections::BTreeMap<String, u8>,
+        Option<String>,
+    ),
+    snapshot: lumina_core::fans::FansSnapshot,
+}
+
+/// Cada cuánto se releen los ventiladores para el estado (las rpm no necesitan más).
+const FANS_CACHE_FOR: Duration = Duration::from_secs(5);
+
 pub struct Ctx {
     state: Mutex<Shared>,
     /// Cambia con cualquier modificación visible (bandeja, suscriptores).
@@ -94,6 +108,9 @@ pub struct Ctx {
     pub frames: tokio::sync::watch::Sender<Arc<Vec<DeviceFrame>>>,
     /// Suscritos a `Topic::Frames`: sin ninguno, el motor no prepara la vista previa.
     pub frame_subscribers: std::sync::atomic::AtomicUsize,
+    /// Última lectura de los ventiladores para el estado: leer el chip (nct6798) cuesta
+    /// ~100 ms de kernel cuando caduca su caché, y el estado se arma cada segundo por cliente.
+    pub fans_cache: Mutex<Option<FansCache>>,
 }
 
 impl Shared {
@@ -179,7 +196,23 @@ impl Ctx {
                 s.fan_notice.clone(),
             )
         };
-        let fans = fans::snapshot(&fan_cfg, &fan_profile, &fan_manual, fan_notice);
+        let key = (fan_profile.clone(), fan_manual.clone(), fan_notice.clone());
+        let cached = self
+            .fans_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .filter(|c| c.at.elapsed() < FANS_CACHE_FOR && c.key == key)
+            .map(|c| c.snapshot.clone());
+        let fans = cached.unwrap_or_else(|| {
+            let snap = fans::snapshot(&fan_cfg, &fan_profile, &fan_manual, fan_notice);
+            *self.fans_cache.lock().unwrap_or_else(|e| e.into_inner()) = Some(FansCache {
+                at: Instant::now(),
+                key,
+                snapshot: snap.clone(),
+            });
+            snap
+        });
         let s = self.lock();
         Snapshot {
             fans,
@@ -700,6 +733,7 @@ pub async fn run() -> Result<()> {
         frames: tokio::sync::watch::channel(Arc::new(Vec::new())).0,
         history: Mutex::new(lumina_core::history::History::load()),
         frame_subscribers: std::sync::atomic::AtomicUsize::new(0),
+        fans_cache: Mutex::new(None),
     });
 
     power::init(&ctx).await;

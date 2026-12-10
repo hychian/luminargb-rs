@@ -14,17 +14,20 @@ pub async fn run(ctx: Arc<Ctx>) {
     let mut ticks: u64 = 0;
     let mut last_history_save = Instant::now();
     loop {
-        let (fast, subscribed) = {
+        let (effect_fast, subscribed) = {
             let s = ctx.lock();
             (
-                s.effect.kind.needs_telemetry()
-                    || s.subscribers > 0
-                    || s.fan_profile == lumina_core::fans::MANUAL,
+                s.effect.kind.needs_telemetry() || s.fan_profile == lumina_core::fans::MANUAL,
                 s.subscribers > 0,
             )
         };
-        let period = if fast {
+        let fast = effect_fast || subscribed;
+        // Los efectos de sensores y el modo manual de ventiladores, a 2 Hz; los clientes
+        // reciben el estado cada segundo, así que medir más a menudo para ellos sobra.
+        let period = if effect_fast {
             Duration::from_millis(500)
+        } else if subscribed {
+            Duration::from_secs(1)
         } else {
             Duration::from_secs(10)
         };
