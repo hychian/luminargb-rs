@@ -64,6 +64,19 @@ impl SceneMeta {
         self.modified = false;
     }
 
+    /// Un cambio del usuario que no es `SetEffect`: con escena nueva (`renamed`) deja de
+    /// estar ajustada; si no (brillo global, apagar una capa…), solo cambia el origen.
+    pub fn on_user_change(&mut self, renamed: bool, now: u64) {
+        if renamed {
+            self.on_scene(OriginKind::Manual, now);
+        } else {
+            self.origin = SceneOrigin {
+                kind: OriginKind::Manual,
+                at: now,
+            };
+        }
+    }
+
     pub fn on_save(&mut self) {
         self.modified = false;
     }
@@ -97,6 +110,22 @@ impl SceneMeta {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tweak_keeps_modified_but_new_scene_clears() {
+        let mut m = SceneMeta::new(0);
+        m.on_set_effect(Some("Tesla"), 10);
+        assert!(m.modified);
+        m.on_user_change(false, 20);
+        assert!(
+            m.modified,
+            "brillo global sobre una escena ajustada: sigue ajustada"
+        );
+        assert_eq!(m.origin.at, 20);
+        assert_eq!(m.origin.kind, OriginKind::Manual);
+        m.on_user_change(true, 30);
+        assert!(!m.modified, "otra escena: ya no está ajustada");
+    }
 
     #[test]
     fn set_effect_with_name_keeps_it_and_marks_modified() {

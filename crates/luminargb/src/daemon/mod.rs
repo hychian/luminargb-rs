@@ -384,12 +384,16 @@ pub async fn handle(ctx: &Arc<Ctx>, req: Request) -> Response {
         (s.profile_name.clone(), s.effect, s.layers.clone())
     };
     let explicit = matches!(req, Request::SetEffect { .. } | Request::SaveProfile { .. });
+    let load = matches!(req, Request::LoadProfile { .. });
     let before = scene_of(ctx);
     let resp = handle_inner(ctx, req).await;
-    if !explicit && scene_of(ctx) != before {
+    let after = scene_of(ctx);
+    if !explicit && after != before {
+        // Cargar una escena (aunque sea la misma) o cambiar de nombre la deja «sin ajustar».
+        let renamed = load || after.0 != before.0;
         ctx.lock()
             .scene_meta
-            .on_scene(lumina_core::ipc::OriginKind::Manual, scene_meta::now_unix());
+            .on_user_change(renamed, scene_meta::now_unix());
         ctx.bump();
     }
     resp
