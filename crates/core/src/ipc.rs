@@ -72,6 +72,41 @@ pub struct Snapshot {
     /// Brillo propio de los dispositivos conectados que no están al 100 %.
     #[serde(default)]
     pub device_brightness: Vec<(crate::device::DeviceId, u8)>,
+    /// La escena se ha retocado (ajuste rápido) desde que se aplicó o se guardó.
+    #[serde(default)]
+    pub scene_modified: bool,
+    /// Quién puso la escena que se ve y cuándo.
+    #[serde(default)]
+    pub scene_origin: Option<SceneOrigin>,
+    /// Últimos avisos de luz, el más nuevo primero (máximo 5).
+    #[serde(default)]
+    pub recent_flashes: Vec<RecentFlash>,
+}
+
+/// Quién puso la escena.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OriginKind {
+    Manual,
+    Rule(String),
+    Event(String),
+    Timer,
+    Startup,
+}
+
+/// Origen de la escena: quién y cuándo (segundos Unix).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SceneOrigin {
+    pub kind: OriginKind,
+    pub at: u64,
+}
+
+/// Un aviso de luz reciente (segundos Unix).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RecentFlash {
+    pub color: crate::Rgb,
+    pub source: String,
+    pub at: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -91,6 +126,9 @@ pub enum Request {
     },
     SetEffect {
         effect: EffectConfig,
+        /// Nombre de la escena resultante (ajuste rápido de la actual); sin él, «Personalizado».
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
     },
     SetColor {
         color: String,
@@ -137,6 +175,9 @@ pub enum Request {
         /// Dónde se muestra (por defecto, en todo).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         target: Option<Target>,
+        /// Quién avisa («Cuota de Claude»…), para la lista de avisos recientes.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<String>,
     },
     /// Cambia de dónde se captura el audio (se guarda).
     SetAudioSource {
@@ -463,6 +504,25 @@ pub fn socket_path() -> PathBuf {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn set_effect_without_name_parses() {
+        let fx = serde_json::to_value(EffectConfig::default()).unwrap();
+        let r: Request =
+            serde_json::from_value(serde_json::json!({"cmd": "set_effect", "effect": fx})).unwrap();
+        assert!(matches!(r, Request::SetEffect { name: None, .. }));
+        let r: Request =
+            serde_json::from_str(r#"{"cmd":"flash","color":"red","millis":500}"#).unwrap();
+        assert!(matches!(r, Request::Flash { source: None, .. }));
+        let mut v = serde_json::to_value(Snapshot::default()).unwrap();
+        for k in ["scene_modified", "scene_origin", "recent_flashes"] {
+            v.as_object_mut().unwrap().remove(k);
+        }
+        let back: Snapshot = serde_json::from_value(v).unwrap();
+        assert!(
+            !back.scene_modified && back.scene_origin.is_none() && back.recent_flashes.is_empty()
+        );
+    }
 
     #[test]
     fn snapshot_without_device_fields_parses() {

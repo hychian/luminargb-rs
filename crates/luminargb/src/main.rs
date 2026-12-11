@@ -315,6 +315,7 @@ fn run_cli(cmd: Cmd) -> Result<()> {
         Cmd::Flash { color, ms, target } => {
             let target = target.as_deref().map(parse_target).transpose()?;
             expect_ok(request(&Request::Flash {
+                source: None,
                 color,
                 millis: ms,
                 target,

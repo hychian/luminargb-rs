@@ -10,6 +10,7 @@ mod ipc;
 mod power;
 mod proc;
 mod rules;
+mod scene_meta;
 mod spawn;
 mod telemetry;
 mod tray;
@@ -76,6 +77,8 @@ pub struct Shared {
     /// Dispositivos apagados y brillo propio (id estable), guardados en `state.toml`.
     pub disabled_devices: std::collections::BTreeSet<String>,
     pub device_brightness: BTreeMap<String, u8>,
+    /// Origen de la escena, si está retocada y avisos recientes.
+    pub scene_meta: scene_meta::SceneMeta,
 }
 
 /// Ventiladores leídos hace poco, con la configuración con la que se leyeron.
@@ -145,7 +148,13 @@ impl Ctx {
         let changed = {
             let mut s = self.lock();
             let before = s.events.active().to_vec();
+            let kind_label = u.kind.label();
             if let Some(f) = s.events.update(now, u) {
+                s.scene_meta.push_flash(
+                    f.color,
+                    Some(kind_label.to_string()),
+                    scene_meta::now_unix(),
+                );
                 s.flash = Some((
                     f.color,
                     Instant::now() + Duration::from_millis(f.ms.into()),
@@ -253,6 +262,18 @@ impl Ctx {
                     (b < 100).then(|| (d.id.clone(), b))
                 })
                 .collect(),
+            scene_modified: s.scene_meta.modified,
+            scene_origin: Some(
+                s.scene_meta.shown(
+                    s.timer.is_some(),
+                    s.events
+                        .active()
+                        .iter()
+                        .find(|e| !e.test)
+                        .map(|e| e.kind.label()),
+                ),
+            ),
+            recent_flashes: s.scene_meta.flashes.iter().cloned().collect(),
         }
     }
 
@@ -343,6 +364,25 @@ pub fn parse_color(s: &str) -> Option<Rgb> {
 }
 
 pub async fn handle(ctx: &Arc<Ctx>, req: Request) -> Response {
+    // Cualquier petición del usuario que cambie la escena (perfil, color, capas, apagar,
+    // modo de energía…) deja el origen en «Tú». `SetEffect` lo marca él mismo.
+    let scene_of = |ctx: &Ctx| {
+        let s = ctx.lock();
+        (s.profile_name.clone(), s.effect, s.layers.clone())
+    };
+    let explicit = matches!(req, Request::SetEffect { .. } | Request::SaveProfile { .. });
+    let before = scene_of(ctx);
+    let resp = handle_inner(ctx, req).await;
+    if !explicit && scene_of(ctx) != before {
+        ctx.lock()
+            .scene_meta
+            .on_scene(lumina_core::ipc::OriginKind::Manual, scene_meta::now_unix());
+        ctx.bump();
+    }
+    resp
+}
+
+async fn handle_inner(ctx: &Arc<Ctx>, req: Request) -> Response {
     // Un cambio de escena a mano: las reglas no deben devolver la anterior al terminar.
     if matches!(
         req,
@@ -389,7 +429,11 @@ pub async fn handle(ctx: &Arc<Ctx>, req: Request) -> Response {
             let res = ctx.lock().profiles.save(profile);
             match res {
                 Ok(()) => {
-                    ctx.lock().profile_name = name.trim().to_string();
+                    {
+                        let mut s = ctx.lock();
+                        s.profile_name = name.trim().to_string();
+                        s.scene_meta.on_save();
+                    }
                     ctx.bump();
                     Response::msg(format!("Perfil guardado: {}", name.trim()))
                 }
@@ -406,8 +450,12 @@ pub async fn handle(ctx: &Arc<Ctx>, req: Request) -> Response {
                 Err(e) => Response::err(e.to_string()),
             }
         }
-        Request::SetEffect { effect } => {
-            ctx.apply_effect(effect, "Personalizado");
+        Request::SetEffect { effect, name } => {
+            let name = ctx
+                .lock()
+                .scene_meta
+                .on_set_effect(name.as_deref(), scene_meta::now_unix());
+            ctx.apply_effect(effect, name);
             Response::ok()
         }
         Request::SetColor { color, brightness } => match parse_color(&color) {
@@ -616,10 +664,16 @@ pub async fn handle(ctx: &Arc<Ctx>, req: Request) -> Response {
             color,
             millis,
             target,
+            source,
         } => match parse_color(&color) {
             Some(c) => {
                 let ms = millis.clamp(100, 10_000) as u64;
-                ctx.lock().flash = Some((c, Instant::now() + Duration::from_millis(ms), target));
+                {
+                    let mut s = ctx.lock();
+                    s.scene_meta.push_flash(c, source, scene_meta::now_unix());
+                    s.flash = Some((c, Instant::now() + Duration::from_millis(ms), target));
+                }
+                ctx.bump();
                 ctx.effect_changed.notify_one();
                 Response::ok()
             }
@@ -805,6 +859,7 @@ pub async fn run() -> Result<()> {
             audio_source: saved.audio_source,
             disabled_devices: saved.disabled_devices,
             device_brightness: saved.device_brightness,
+            scene_meta: scene_meta::SceneMeta::new(scene_meta::now_unix()),
             profile_name: saved.profile_name,
             devices: vec![],
             openrgb_connected: false,

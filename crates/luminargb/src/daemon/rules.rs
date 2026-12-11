@@ -360,14 +360,21 @@ pub async fn run(ctx: Arc<Ctx>) {
             s.active_rule = engine.active_rule();
             s.rule_states = states;
         }
+        let origin = rule_origin(&rules, engine.active_rule());
         for eff in effects {
             match eff {
                 RuleEffect::Scene(name) => match ctx.apply_profile(&name) {
-                    Ok(n) => tracing::info!("[reglas] escena: {n}"),
+                    Ok(n) => {
+                        mark_origin(&ctx, origin.clone());
+                        tracing::info!("[reglas] escena: {n}")
+                    }
                     Err(e) => tracing::warn!("[reglas] {e}"),
                 },
                 RuleEffect::Off => match ctx.apply_profile(OFF_SCENE) {
-                    Ok(n) => tracing::info!("[reglas] escena: {n}"),
+                    Ok(n) => {
+                        mark_origin(&ctx, origin.clone());
+                        tracing::info!("[reglas] escena: {n}")
+                    }
                     Err(e) => tracing::warn!("[reglas] {e}"),
                 },
                 RuleEffect::Brightness(b) => {
@@ -384,9 +391,50 @@ pub async fn run(ctx: Arc<Ctx>) {
     }
 }
 
+/// Origen de una escena que ponen las reglas: la regla activa por su nombre (o su escena);
+/// sin regla activa es la vuelta a la escena que tenía el usuario.
+pub fn rule_origin(
+    rules: &[lumina_core::rules::Rule],
+    active: Option<usize>,
+) -> lumina_core::ipc::OriginKind {
+    use lumina_core::ipc::OriginKind;
+    match active.and_then(|i| rules.get(i)) {
+        Some(r) if !r.name.trim().is_empty() => OriginKind::Rule(r.name.clone()),
+        Some(r) => OriginKind::Rule(r.scene.clone()),
+        None => OriginKind::Manual,
+    }
+}
+
+fn mark_origin(ctx: &super::Ctx, kind: lumina_core::ipc::OriginKind) {
+    ctx.lock()
+        .scene_meta
+        .on_scene(kind, super::scene_meta::now_unix());
+    ctx.bump();
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+    #[test]
+    fn rule_origin_names() {
+        use lumina_core::ipc::OriginKind;
+        let mut r = lumina_core::rules::Rule {
+            scene: "Juego".into(),
+            ..Default::default()
+        };
+        r.name = String::new();
+        assert_eq!(
+            rule_origin(std::slice::from_ref(&r), Some(0)),
+            OriginKind::Rule("Juego".into())
+        );
+        r.name = "Jugando".into();
+        assert_eq!(
+            rule_origin(std::slice::from_ref(&r), Some(0)),
+            OriginKind::Rule("Jugando".into())
+        );
+        assert_eq!(rule_origin(&[r], None), OriginKind::Manual);
+    }
+
     use super::*;
 
     use lumina_core::rules::Rule;
