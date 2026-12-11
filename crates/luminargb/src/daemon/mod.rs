@@ -389,7 +389,7 @@ pub async fn handle(ctx: &Arc<Ctx>, req: Request) -> Response {
     let resp = handle_inner(ctx, req).await;
     let after = scene_of(ctx);
     if !explicit && after != before {
-        // Cargar una escena (aunque sea la misma) o cambiar de nombre la deja «sin ajustar».
+        // Cargar otra escena o cambiar de nombre la deja «sin ajustar».
         let renamed = load || after.0 != before.0;
         ctx.lock()
             .scene_meta

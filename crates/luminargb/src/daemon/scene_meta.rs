@@ -65,10 +65,13 @@ impl SceneMeta {
     }
 
     /// Un cambio del usuario que no es `SetEffect`: con escena nueva (`renamed`) deja de
-    /// estar ajustada; si no (brillo global, apagar una capa…), solo cambia el origen.
+    /// estar ajustada; si no (brillo global, apagar una capa…), el origen pasa a «Tú» salvo
+    /// durante una regla.
     pub fn on_user_change(&mut self, renamed: bool, now: u64) {
         if renamed {
             self.on_scene(OriginKind::Manual, now);
+        } else if matches!(self.origin.kind, OriginKind::Rule(_)) {
+            // Retocar el brillo durante una regla no la quita: sigue mandando la regla.
         } else {
             self.origin = SceneOrigin {
                 kind: OriginKind::Manual,
@@ -110,6 +113,20 @@ impl SceneMeta {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tweak_during_rule_keeps_rule_origin() {
+        let mut m = SceneMeta::new(0);
+        m.on_scene(OriginKind::Rule("Noche".into()), 10);
+        m.on_user_change(false, 20);
+        assert_eq!(
+            m.origin.kind,
+            OriginKind::Rule("Noche".into()),
+            "el brillo no quita la regla"
+        );
+        m.on_user_change(true, 30);
+        assert_eq!(m.origin.kind, OriginKind::Manual);
+    }
 
     #[test]
     fn tweak_keeps_modified_but_new_scene_clears() {
