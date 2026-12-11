@@ -251,6 +251,29 @@ struct Device {
     sent: u32,
     /// Lo que se veía al cambiar de escena (origen del fundido).
     fade_from: Option<Vec<Rgb>>,
+    /// Cambió una superposición: recomponer en cuanto lo permita su ritmo (si el
+    /// fotograma sale igual, `send` no escribe nada).
+    dirty: bool,
+}
+
+/// ¿Toca componer este dispositivo? Sin fotograma previo, siempre; con una superposición
+/// cambiada, enseguida salvo SMBus (a su límite de fps); si no, al vencer su periodo.
+fn is_due(
+    no_frame: bool,
+    dirty: bool,
+    smbus: bool,
+    since_sent: Option<Duration>,
+    dev_period: Duration,
+    smbus_fps: f64,
+) -> bool {
+    if no_frame {
+        return true;
+    }
+    let past = |p: Duration| since_sent.is_none_or(|e| e >= p.mul_f64(0.9));
+    if dirty {
+        return !smbus || past(Duration::from_secs_f64(1.0 / smbus_fps.clamp(1.0, 60.0)));
+    }
+    past(dev_period)
 }
 
 /// Estado del fundido en `now`: `k` (0..1+), si sigue y si acaba de terminar.
@@ -331,6 +354,7 @@ async fn drive(ctx: &Arc<Ctx>, client: &OpenRgbClient, controllers: Vec<Controll
             layout,
             last_sent: None,
             last_frame: vec![],
+            dirty: false,
             sent: 0,
             fade_from: None,
         });
@@ -404,7 +428,7 @@ async fn drive(ctx: &Arc<Ctx>, client: &OpenRgbClient, controllers: Vec<Controll
             if overlay_gen != last_overlay_gen {
                 last_overlay_gen = overlay_gen;
                 for d in &mut devices {
-                    d.last_frame.clear();
+                    d.dirty = true;
                 }
             }
             let overlay_layers = lumina_core::scene::overlay_effect_layers(&overlays);
@@ -546,12 +570,22 @@ async fn drive(ctx: &Arc<Ctx>, client: &OpenRgbClient, controllers: Vec<Controll
                 period = period.min(dev_period);
                 // Margen del 10 %: el envío anterior acabó un poco después de empezar su
                 // fotograma, y sin margen se saltaría uno de cada dos.
-                let due = d.last_frame.is_empty()
-                    || d.last_sent
-                        .is_none_or(|s| s.elapsed() >= dev_period.mul_f64(0.9));
+                let due = is_due(
+                    d.last_frame.is_empty(),
+                    d.dirty,
+                    d.layout.kind.is_smbus(),
+                    d.last_sent.map(|s| s.elapsed()),
+                    dev_period,
+                    smbus_fps,
+                );
                 if !due {
+                    if d.dirty && d.layout.kind.is_smbus() {
+                        period =
+                            period.min(Duration::from_secs_f64(1.0 / smbus_fps.clamp(1.0, 60.0)));
+                    }
                     continue;
                 }
+                d.dirty = false;
                 let fade = match (&d.fade_from, fade_k) {
                     (Some(from), Some(k)) if fading => Some((from.as_slice(), k)),
                     _ => None,
@@ -641,6 +675,22 @@ async fn drive(ctx: &Arc<Ctx>, client: &OpenRgbClient, controllers: Vec<Controll
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overlay_change_respects_smbus_rate() {
+        let ms = Duration::from_millis;
+        let slow = STATIC_KEEPALIVE;
+        // Superposición cambiada: un dispositivo SMBus espera su ritmo (10 fps).
+        assert!(!is_due(false, true, true, Some(ms(20)), slow, 10.0));
+        assert!(is_due(false, true, true, Some(ms(95)), slow, 10.0));
+        // Uno USB va enseguida.
+        assert!(is_due(false, true, false, Some(ms(1)), slow, 10.0));
+        // Sin cambios ni fotograma vencido: nada.
+        assert!(!is_due(false, false, false, Some(ms(1)), slow, 10.0));
+        // Sin fotograma previo: siempre.
+        assert!(is_due(true, false, true, Some(ms(1)), slow, 10.0));
+        assert!(is_due(false, false, true, Some(ms(950)), ms(1000), 10.0));
+    }
 
     #[test]
     fn device_finish_scales_and_masks() {
