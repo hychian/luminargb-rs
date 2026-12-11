@@ -81,6 +81,12 @@ pub struct Snapshot {
     /// Últimos avisos de luz, el más nuevo primero (máximo 5).
     #[serde(default)]
     pub recent_flashes: Vec<RecentFlash>,
+    /// Nombres de las superposiciones activas.
+    #[serde(default)]
+    pub overlays: Vec<String>,
+    /// Orden físico de los LEDs de los dispositivos conectados que lo tienen configurado.
+    #[serde(default)]
+    pub led_layout: std::collections::BTreeMap<String, crate::config::LedLayout>,
 }
 
 /// Quién puso la escena.
@@ -136,6 +142,18 @@ pub enum Request {
     },
     SetBrightness {
         brightness: u8,
+    },
+    /// Superposición efímera con nombre encima de la escena (no se guarda, no cambia la
+    /// escena ni cuenta como cambio manual); caduca a los `ttl_ms` (máx. 300 000) si no se renueva.
+    SetOverlay {
+        name: String,
+        ttl_ms: u32,
+        #[serde(default)]
+        priority: u8,
+        content: crate::scene::OverlayContent,
+    },
+    ClearOverlay {
+        name: String,
     },
     /// Enciende o apaga un dispositivo concreto (se guarda; apagado = negro).
     SetDeviceEnabled {

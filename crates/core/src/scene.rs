@@ -234,6 +234,69 @@ fn part_kind_slice(target: &Target, dev: &DeviceLayout) -> Option<(usize, usize)
     Some((local_index, matching.len()))
 }
 
+/// Colores exactos para unos LEDs de un dispositivo (índice, color).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DevicePaint {
+    pub id: DeviceId,
+    pub leds: Vec<(usize, Rgb)>,
+}
+
+/// Qué pinta una superposición: colores por LED o un efecto sobre un objetivo.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OverlayContent {
+    Paint(Vec<DevicePaint>),
+    Layer(Layer),
+}
+
+/// Superposición activa: `seq` crece con cada `set` (a igual prioridad, gana la más nueva).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ActiveOverlay {
+    pub name: String,
+    pub priority: u8,
+    pub seq: u64,
+    pub content: OverlayContent,
+}
+
+/// Pinta las superposiciones encima de `frame`, de menor a mayor prioridad (y antigüedad).
+pub fn apply_overlays(
+    frame: &mut [Rgb],
+    dev: &DeviceLayout,
+    overlays: &[ActiveOverlay],
+    t: f64,
+    inputs: &Inputs,
+) {
+    let mut ordered: Vec<&ActiveOverlay> = overlays.iter().collect();
+    ordered.sort_by_key(|o| (o.priority, o.seq));
+    for o in ordered {
+        match &o.content {
+            OverlayContent::Paint(paints) => {
+                for p in paints.iter().filter(|p| p.id == dev.id) {
+                    for &(i, c) in &p.leds {
+                        if let Some(slot) = frame.get_mut(i) {
+                            *slot = c;
+                        }
+                    }
+                }
+            }
+            OverlayContent::Layer(l) => {
+                overlay_layers(frame, std::slice::from_ref(l), dev, t, inputs)
+            }
+        }
+    }
+}
+
+/// Capas de efecto de las superposiciones (para saber a qué ritmo hay que repintar).
+pub fn overlay_effect_layers(overlays: &[ActiveOverlay]) -> Vec<Layer> {
+    overlays
+        .iter()
+        .filter_map(|o| match &o.content {
+            OverlayContent::Layer(l) => Some(l.clone()),
+            OverlayContent::Paint(_) => None,
+        })
+        .collect()
+}
+
 /// Pinta cada capa en orden encima de `frame`, solo en su `target_range`, sin mirar especificidad.
 pub fn overlay_layers(
     frame: &mut [Rgb],
@@ -289,12 +352,16 @@ pub fn compose_frame(
     t: f64,
     inputs: &Inputs,
     fade: Option<(&[Rgb], f64)>,
+    overlays: &[ActiveOverlay],
     events: &[Layer],
     flash: Option<(Rgb, &Target)>,
 ) -> Vec<Rgb> {
     let mut frame = render_scene(base, layers, dev, t, inputs);
     if let Some((from, k)) = fade {
         frame = crossfade(from, &frame, k);
+    }
+    if !overlays.is_empty() {
+        apply_overlays(&mut frame, dev, overlays, t, inputs);
     }
     if !events.is_empty() {
         overlay_layers(&mut frame, events, dev, t, inputs);
@@ -338,6 +405,124 @@ pub fn frame_period_for(
 mod tests {
     use super::*;
     use crate::effects::{EffectKind, ZoneLayout};
+
+    fn ov(name: &str, priority: u8, seq: u64, content: OverlayContent) -> ActiveOverlay {
+        ActiveOverlay {
+            name: name.into(),
+            priority,
+            seq,
+            content,
+        }
+    }
+
+    fn paint(id: &str, leds: Vec<(usize, Rgb)>) -> OverlayContent {
+        OverlayContent::Paint(vec![DevicePaint {
+            id: DeviceId(id.into()),
+            leds,
+        }])
+    }
+
+    #[test]
+    fn overlay_paint_replaces_leds() {
+        let d = dev("mat:test:0", DeviceKind::Mousemat, 4, vec![]);
+        let mut f = vec![Rgb::BLACK; 4];
+        let red = Rgb::new(255, 0, 0);
+        apply_overlays(
+            &mut f,
+            &d,
+            &[ov("a", 0, 0, paint("mat:test:0", vec![(1, red), (3, red)]))],
+            0.0,
+            &Inputs::default(),
+        );
+        assert_eq!(f, vec![Rgb::BLACK, red, Rgb::BLACK, red]);
+        // Pintura para otro dispositivo: no toca este.
+        let mut g = vec![Rgb::BLACK; 4];
+        apply_overlays(
+            &mut g,
+            &d,
+            &[ov("a", 0, 0, paint("kb:test:0", vec![(0, red)]))],
+            0.0,
+            &Inputs::default(),
+        );
+        assert!(g.iter().all(|c| *c == Rgb::BLACK));
+    }
+
+    #[test]
+    fn overlay_layer_renders_effect_on_target() {
+        let d = dev("kb:test:0", DeviceKind::Keyboard, 3, vec![]);
+        let blue = Rgb::new(0, 0, 255);
+        let layer = Layer {
+            target: Target::Kind {
+                kind: DeviceKind::Keyboard,
+            },
+            effect: fx_static(blue),
+        };
+        let mut f = vec![Rgb::BLACK; 3];
+        apply_overlays(
+            &mut f,
+            &d,
+            &[ov("l", 0, 0, OverlayContent::Layer(layer))],
+            0.0,
+            &Inputs::default(),
+        );
+        assert!(f.iter().all(|c| *c == blue), "{f:?}");
+        let other = Layer {
+            target: Target::Kind {
+                kind: DeviceKind::Dram,
+            },
+            effect: fx_static(blue),
+        };
+        let mut g = vec![Rgb::BLACK; 3];
+        apply_overlays(
+            &mut g,
+            &d,
+            &[ov("l", 0, 0, OverlayContent::Layer(other))],
+            0.0,
+            &Inputs::default(),
+        );
+        assert!(g.iter().all(|c| *c == Rgb::BLACK));
+    }
+
+    #[test]
+    fn overlay_priority_then_age() {
+        let d = dev("mat:test:0", DeviceKind::Mousemat, 1, vec![]);
+        let (r, g, b) = (
+            Rgb::new(255, 0, 0),
+            Rgb::new(0, 255, 0),
+            Rgb::new(0, 0, 255),
+        );
+        // Prioridad alta gana aunque llegue antes; a igual prioridad, la más nueva.
+        let list = [
+            ov("hi", 9, 1, paint("mat:test:0", vec![(0, r)])),
+            ov("old", 1, 2, paint("mat:test:0", vec![(0, g)])),
+            ov("new", 1, 3, paint("mat:test:0", vec![(0, b)])),
+        ];
+        let mut f = vec![Rgb::BLACK; 1];
+        apply_overlays(&mut f, &d, &list, 0.0, &Inputs::default());
+        assert_eq!(f[0], r);
+        let mut f = vec![Rgb::BLACK; 1];
+        apply_overlays(&mut f, &d, &list[1..], 0.0, &Inputs::default());
+        assert_eq!(f[0], b);
+    }
+
+    #[test]
+    fn overlay_out_of_range_led_ignored() {
+        let d = dev("mat:test:0", DeviceKind::Mousemat, 2, vec![]);
+        let mut f = vec![Rgb::BLACK; 2];
+        apply_overlays(
+            &mut f,
+            &d,
+            &[ov(
+                "a",
+                0,
+                0,
+                paint("mat:test:0", vec![(5, Rgb::new(1, 1, 1))]),
+            )],
+            0.0,
+            &Inputs::default(),
+        );
+        assert!(f.iter().all(|c| *c == Rgb::BLACK));
+    }
 
     fn fx_static(c: Rgb) -> EffectConfig {
         EffectConfig {
@@ -699,6 +884,7 @@ mod tests {
             &inputs,
             None,
             &[],
+            &[],
             Some((white, &target)),
         );
         let r = compose_frame(
@@ -708,6 +894,7 @@ mod tests {
             0.0,
             &inputs,
             None,
+            &[],
             &[],
             Some((white, &target)),
         );
@@ -730,6 +917,7 @@ mod tests {
             &inputs,
             Some((&from, 0.5)),
             &[],
+            &[],
             None,
         );
         for (m, t) in mid.iter().zip(&to) {
@@ -746,6 +934,7 @@ mod tests {
             0.0,
             &inputs,
             Some((&from, 0.5)),
+            &[],
             &[],
             Some((blue, &Target::All)),
         );
@@ -834,6 +1023,7 @@ mod tests {
             0.0,
             &Inputs::default(),
             Some((&from, 0.5)),
+            &[],
             &events,
             Some((BLUE, &flash_target)),
         );

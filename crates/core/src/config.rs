@@ -234,6 +234,39 @@ pub struct Remote {
     pub ssh_user: String,
 }
 
+/// Cómo están colocados los LEDs de un dispositivo: dónde empieza el LED 0, si van al revés
+/// y, en un marco (alfombrilla), cuántos hay en cada lado `[abajo, izquierda, arriba, derecha]`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LedLayout {
+    pub start: usize,
+    pub reverse: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sides: Option<[usize; 4]>,
+}
+
+impl LedLayout {
+    /// Comprueba que encaja con un dispositivo de `leds` LEDs.
+    pub fn check(&self, id: &str, leds: usize) -> Result<(), String> {
+        if leds > 0 && self.start >= leds {
+            return Err(format!(
+                "layout.\"{id}\": start {} fuera de 0–{}",
+                self.start,
+                leds - 1
+            ));
+        }
+        if let Some(s) = self.sides
+            && s.iter().sum::<usize>() != leds
+        {
+            return Err(format!(
+                "layout.\"{id}\": los lados suman {} y el dispositivo tiene {leds} LEDs",
+                s.iter().sum::<usize>()
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -244,6 +277,9 @@ pub struct Config {
     pub fans: FanConfig,
     #[serde(default)]
     pub calibration: BTreeMap<String, Calibration>,
+    /// Orden físico de los LEDs por dispositivo (id estable), para dibujarlos y pintarlos.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub layout: BTreeMap<String, LedLayout>,
     /// Efectos de evento (build, IA, Android, pomodoro, avisos).
     #[serde(default = "crate::events::default_events")]
     pub events: Vec<crate::events::EventConfig>,
@@ -673,6 +709,24 @@ mod tests {
         assert!(!text.contains("Se lee al arrancar"));
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn layout_config_validates_sides_sum() {
+        let cfg: Config = toml::from_str(
+            "[layout.\"mat:test:0\"]\nstart = 2\nreverse = true\nsides = [6, 3, 6, 4]\n",
+        )
+        .unwrap();
+        let l = &cfg.layout["mat:test:0"];
+        assert_eq!((l.start, l.reverse, l.sides), (2, true, Some([6, 3, 6, 4])));
+        assert!(l.check("mat:test:0", 19).is_ok());
+        let e = l.check("mat:test:0", 20).unwrap_err();
+        assert!(e.contains("mat:test:0"), "{e}");
+        let bad = crate::config::LedLayout {
+            start: 25,
+            ..Default::default()
+        };
+        assert!(bad.check("x", 19).is_err(), "start fuera de rango");
     }
 
     #[test]

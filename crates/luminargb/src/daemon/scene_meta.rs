@@ -5,6 +5,19 @@ use std::collections::VecDeque;
 use lumina_core::Rgb;
 use lumina_core::ipc::{OriginKind, RecentFlash, SceneOrigin};
 
+/// Peticiones que cambian la escena a mano (las reglas no la pisarán al terminar).
+pub fn is_user_scene_change(req: &lumina_core::ipc::Request) -> bool {
+    use lumina_core::ipc::Request;
+    matches!(
+        req,
+        Request::LoadProfile { .. }
+            | Request::SetEffect { .. }
+            | Request::SetColor { .. }
+            | Request::SetLayers { .. }
+            | Request::Off
+    )
+}
+
 /// Cuántos avisos recientes se recuerdan.
 const RECENT: usize = 5;
 
@@ -143,6 +156,22 @@ mod tests {
         let mut m = SceneMeta::new(0);
         m.push_flash(Rgb::new(1, 2, 3), None, 5);
         assert_eq!(m.flashes[0].source, "aviso");
+    }
+
+    #[test]
+    fn overlay_does_not_rename_or_count_manual() {
+        use lumina_core::ipc::Request;
+        let r = Request::SetOverlay {
+            name: "cuota".into(),
+            ttl_ms: 1000,
+            priority: 0,
+            content: lumina_core::scene::OverlayContent::Paint(Vec::new()),
+        };
+        assert!(!is_user_scene_change(&r));
+        assert!(!is_user_scene_change(&Request::ClearOverlay {
+            name: "cuota".into()
+        }));
+        assert!(is_user_scene_change(&Request::Off));
     }
 
     #[test]

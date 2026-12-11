@@ -352,6 +352,7 @@ async fn drive(ctx: &Arc<Ctx>, client: &OpenRgbClient, controllers: Vec<Controll
     let mut flash_was_active = false;
     let mut last_events: Vec<Layer> = Vec::new();
     let mut last_night = 1.0_f64;
+    let mut last_overlay_gen = 0u64;
     let mut last_mask: (
         std::collections::BTreeSet<String>,
         std::collections::BTreeMap<String, u8>,
@@ -375,8 +376,10 @@ async fn drive(ctx: &Arc<Ctx>, client: &OpenRgbClient, controllers: Vec<Controll
                 events,
                 night_cap,
                 dev_mask,
+                (overlays, overlay_gen, overlay_expiry),
             ) = {
-                let s = ctx.lock();
+                let mut s = ctx.lock();
+                s.overlays.purge(Instant::now());
                 (
                     s.effect,
                     s.layers.clone(),
@@ -390,8 +393,21 @@ async fn drive(ctx: &Arc<Ctx>, client: &OpenRgbClient, controllers: Vec<Controll
                         .layers(s.effect.kind == EffectKind::Off && s.layers.is_empty()),
                     s.cfg.lighting.night_cap.clone(),
                     (s.disabled_devices.clone(), s.device_brightness.clone()),
+                    (
+                        s.overlays.active(),
+                        s.overlays.generation,
+                        s.overlays.next_expiry(),
+                    ),
                 )
             };
+            // Superposición nueva, renovada con otros colores o caducada: reenvío sin fundido.
+            if overlay_gen != last_overlay_gen {
+                last_overlay_gen = overlay_gen;
+                for d in &mut devices {
+                    d.last_frame.clear();
+                }
+            }
+            let overlay_layers = lumina_core::scene::overlay_effect_layers(&overlays);
             // Si se apaga un dispositivo o cambia su brillo, reenvío sin fundido.
             if dev_mask != last_mask {
                 last_mask = dev_mask.clone();
@@ -506,6 +522,16 @@ async fn drive(ctx: &Arc<Ctx>, client: &OpenRgbClient, controllers: Vec<Controll
                 {
                     secs = Some(secs.map_or(e, |p| p.min(e)));
                 }
+                if !overlay_layers.is_empty()
+                    && let Some(e) = frame_period_for(
+                        &EffectConfig::default(),
+                        &overlay_layers,
+                        &d.layout,
+                        smbus_fps,
+                    )
+                {
+                    secs = Some(secs.map_or(e, |p| p.min(e)));
+                }
                 if fading {
                     // Durante el fundido, a 30 fps (o al límite SMBus).
                     secs = Some(if d.layout.kind.is_smbus() {
@@ -540,6 +566,7 @@ async fn drive(ctx: &Arc<Ctx>, client: &OpenRgbClient, controllers: Vec<Controll
                     t,
                     &inputs,
                     fade,
+                    &overlays,
                     &events,
                     flash_target.as_ref().map(|(c, tg)| (*c, tg)),
                 );
@@ -596,6 +623,11 @@ async fn drive(ctx: &Arc<Ctx>, client: &OpenRgbClient, controllers: Vec<Controll
             if let Some((_, left, _)) = &flash {
                 // Despierta justo al terminar el aviso para restaurar el efecto.
                 wait = wait.min(*left + Duration::from_millis(10));
+            }
+            if let Some(at) = overlay_expiry {
+                // Y al caducar una superposición, para volver a la escena.
+                wait = wait
+                    .min(at.saturating_duration_since(Instant::now()) + Duration::from_millis(5));
             }
             tokio::select! {
                 _ = tokio::time::sleep(wait) => {},

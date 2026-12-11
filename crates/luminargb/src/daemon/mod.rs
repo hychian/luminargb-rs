@@ -7,6 +7,7 @@ mod engine;
 pub mod events;
 mod fans;
 mod ipc;
+mod overlays;
 mod power;
 mod proc;
 mod rules;
@@ -79,6 +80,8 @@ pub struct Shared {
     pub device_brightness: BTreeMap<String, u8>,
     /// Origen de la escena, si está retocada y avisos recientes.
     pub scene_meta: scene_meta::SceneMeta,
+    /// Superposiciones efímeras de los clientes.
+    pub overlays: overlays::OverlayStore,
 }
 
 /// Ventiladores leídos hace poco, con la configuración con la que se leyeron.
@@ -274,6 +277,16 @@ impl Ctx {
                 ),
             ),
             recent_flashes: s.scene_meta.flashes.iter().cloned().collect(),
+            overlays: s.overlays.names(),
+            led_layout: s
+                .devices
+                .iter()
+                .filter_map(|d| {
+                    let l = s.cfg.layout.get(d.id.as_str())?;
+                    l.check(d.id.as_str(), d.leds).ok()?;
+                    Some((d.id.as_str().to_string(), *l))
+                })
+                .collect(),
         }
     }
 
@@ -384,14 +397,7 @@ pub async fn handle(ctx: &Arc<Ctx>, req: Request) -> Response {
 
 async fn handle_inner(ctx: &Arc<Ctx>, req: Request) -> Response {
     // Un cambio de escena a mano: las reglas no deben devolver la anterior al terminar.
-    if matches!(
-        req,
-        Request::LoadProfile { .. }
-            | Request::SetEffect { .. }
-            | Request::SetColor { .. }
-            | Request::SetLayers { .. }
-            | Request::Off
-    ) {
+    if scene_meta::is_user_scene_change(&req) {
         ctx.lock().user_scene_changed = true;
     }
     match req {
@@ -477,6 +483,27 @@ async fn handle_inner(ctx: &Arc<Ctx>, req: Request) -> Response {
             let b = ctx.set_brightness(brightness);
             ctx.lock().user_brightness_changed = true;
             Response::msg(format!("Brillo: {b}%"))
+        }
+        Request::SetOverlay {
+            name,
+            ttl_ms,
+            priority,
+            content,
+        } => {
+            if name.trim().is_empty() {
+                return Response::err("la superposición necesita nombre");
+            }
+            ctx.lock()
+                .overlays
+                .set(name, ttl_ms, priority, content, Instant::now());
+            ctx.effect_changed.notify_one();
+            Response::ok()
+        }
+        Request::ClearOverlay { name } => {
+            if ctx.lock().overlays.clear(&name) {
+                ctx.effect_changed.notify_one();
+            }
+            Response::ok()
         }
         Request::SetDeviceEnabled { id, enabled } => {
             let name = {
@@ -860,6 +887,7 @@ pub async fn run() -> Result<()> {
             disabled_devices: saved.disabled_devices,
             device_brightness: saved.device_brightness,
             scene_meta: scene_meta::SceneMeta::new(scene_meta::now_unix()),
+            overlays: Default::default(),
             profile_name: saved.profile_name,
             devices: vec![],
             openrgb_connected: false,
