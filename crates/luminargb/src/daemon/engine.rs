@@ -263,6 +263,18 @@ struct FadeStep {
     just_ended: bool,
 }
 
+/// Brillo propio del dispositivo y apagado, después del factor nocturno.
+pub fn device_finish(frame: &mut [Rgb], brightness: u8, enabled: bool) {
+    if !enabled {
+        frame.fill(Rgb::BLACK);
+    } else if brightness < 100 {
+        let k = f64::from(brightness) / 100.0;
+        for c in frame.iter_mut() {
+            *c = c.scale(k);
+        }
+    }
+}
+
 fn fade_step(fade_start: Option<Instant>, transition_ms: u32, now: Instant) -> FadeStep {
     let k = fade_start.map(|s| {
         now.saturating_duration_since(s).as_secs_f64() / (f64::from(transition_ms.max(1)) / 1000.0)
@@ -340,6 +352,10 @@ async fn drive(ctx: &Arc<Ctx>, client: &OpenRgbClient, controllers: Vec<Controll
     let mut flash_was_active = false;
     let mut last_events: Vec<Layer> = Vec::new();
     let mut last_night = 1.0_f64;
+    let mut last_mask: (
+        std::collections::BTreeSet<String>,
+        std::collections::BTreeMap<String, u8>,
+    ) = Default::default();
     // Vista previa (Topic::Frames): último fotograma por dispositivo, a ≤ 15 fps.
     let mut preview: Vec<Option<DeviceFrame>> = vec![None; devices.len()];
     let mut preview_dirty = false;
@@ -358,6 +374,7 @@ async fn drive(ctx: &Arc<Ctx>, client: &OpenRgbClient, controllers: Vec<Controll
                 calibration,
                 events,
                 night_cap,
+                dev_mask,
             ) = {
                 let s = ctx.lock();
                 (
@@ -372,8 +389,16 @@ async fn drive(ctx: &Arc<Ctx>, client: &OpenRgbClient, controllers: Vec<Controll
                     s.events
                         .layers(s.effect.kind == EffectKind::Off && s.layers.is_empty()),
                     s.cfg.lighting.night_cap.clone(),
+                    (s.disabled_devices.clone(), s.device_brightness.clone()),
                 )
             };
+            // Si se apaga un dispositivo o cambia su brillo, reenvío sin fundido.
+            if dev_mask != last_mask {
+                last_mask = dev_mask.clone();
+                for d in &mut devices {
+                    d.last_frame.clear();
+                }
+            }
             // Si cambian los eventos (empieza uno, avanza una build), reenvío sin fundido.
             if events != last_events {
                 last_events = events.clone();
@@ -523,6 +548,14 @@ async fn drive(ctx: &Arc<Ctx>, client: &OpenRgbClient, controllers: Vec<Controll
                         *c = c.scale(night);
                     }
                 }
+                {
+                    let id = d.layout.id.as_str();
+                    device_finish(
+                        &mut frame,
+                        dev_mask.1.get(id).copied().unwrap_or(100),
+                        !dev_mask.0.contains(id),
+                    );
+                }
                 if want_preview && let Some(slot) = preview.get_mut(idx) {
                     *slot = Some(DeviceFrame::new(d.layout.id.clone(), &frame));
                     preview_dirty = true;
@@ -576,6 +609,32 @@ async fn drive(ctx: &Arc<Ctx>, client: &OpenRgbClient, controllers: Vec<Controll
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn device_finish_scales_and_masks() {
+        let mut f = vec![Rgb::new(200, 100, 50); 3];
+        device_finish(&mut f, 50, true);
+        assert_eq!(f[0], Rgb::new(100, 50, 25));
+        device_finish(&mut f, 100, false);
+        assert!(f.iter().all(|c| *c == Rgb::BLACK));
+    }
+
+    #[test]
+    fn disabled_device_stays_black_through_fade() {
+        let start = Instant::now();
+        // A mitad de fundido y justo al terminarlo: un dispositivo apagado sigue en negro.
+        for at in [150u64, 300, 31_000] {
+            let step = fade_step(Some(start), 300, start + Duration::from_millis(at));
+            let mut f = vec![Rgb::new(255, 255, 255); 4];
+            if step.fading {
+                for c in &mut f {
+                    *c = c.scale(step.k.unwrap_or(1.0));
+                }
+            }
+            device_finish(&mut f, 100, false);
+            assert!(f.iter().all(|c| *c == Rgb::BLACK), "at {at} ms");
+        }
+    }
 
     #[test]
     fn fade_end_forces_final_frame() {

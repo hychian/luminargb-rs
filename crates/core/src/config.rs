@@ -449,6 +449,12 @@ pub struct SavedState {
     /// De dónde se captura el audio.
     #[serde(default)]
     pub audio_source: crate::audio_source::AudioSource,
+    /// Dispositivos apagados (id estable). Se conservan aunque no estén conectados.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub disabled_devices: std::collections::BTreeSet<String>,
+    /// Brillo propio por dispositivo (id estable → 0–100).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub device_brightness: std::collections::BTreeMap<String, u8>,
 }
 
 impl Default for SavedState {
@@ -474,6 +480,8 @@ impl SavedState {
             fan_profile: None,
             fan_manual: Default::default(),
             audio_source: Default::default(),
+            disabled_devices: Default::default(),
+            device_brightness: Default::default(),
         }
     }
 
@@ -665,6 +673,24 @@ mod tests {
         assert!(!text.contains("Se lee al arrancar"));
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn state_without_device_fields_loads() {
+        let state: SavedState =
+            toml::from_str("profile_name = \"X\"\n[effect]\nkind = \"static\"\nprimary = \"#ffffff\"\nsecondary = \"#000000\"\nspeed = 50\nbrightness = 100\nsensitivity = 50\n").unwrap();
+        assert!(state.disabled_devices.is_empty());
+        assert!(state.device_brightness.is_empty());
+    }
+
+    #[test]
+    fn unknown_disabled_id_is_kept_and_ignored() {
+        let mut st = SavedState::default();
+        st.disabled_devices.insert("mat:gone:0".into());
+        st.device_brightness.insert("mat:gone:0".into(), 30);
+        let back: SavedState = toml::from_str(&toml::to_string(&st).unwrap()).unwrap();
+        assert!(back.disabled_devices.contains("mat:gone:0"));
+        assert_eq!(back.device_brightness.get("mat:gone:0"), Some(&30));
     }
 
     #[test]

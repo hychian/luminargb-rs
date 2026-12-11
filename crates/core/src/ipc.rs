@@ -66,6 +66,12 @@ pub struct Snapshot {
     /// Eventos en curso.
     #[serde(default)]
     pub events: Vec<ActiveEvent>,
+    /// Dispositivos conectados que están apagados.
+    #[serde(default)]
+    pub disabled_devices: Vec<crate::device::DeviceId>,
+    /// Brillo propio de los dispositivos conectados que no están al 100 %.
+    #[serde(default)]
+    pub device_brightness: Vec<(crate::device::DeviceId, u8)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -91,6 +97,16 @@ pub enum Request {
         brightness: Option<u8>,
     },
     SetBrightness {
+        brightness: u8,
+    },
+    /// Enciende o apaga un dispositivo concreto (se guarda; apagado = negro).
+    SetDeviceEnabled {
+        id: crate::device::DeviceId,
+        enabled: bool,
+    },
+    /// Brillo propio de un dispositivo, 0–100 (se guarda; se aplica encima del de la escena).
+    SetDeviceBrightness {
+        id: crate::device::DeviceId,
         brightness: u8,
     },
     Off,
@@ -447,6 +463,36 @@ pub fn socket_path() -> PathBuf {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snapshot_without_device_fields_parses() {
+        let mut v = serde_json::to_value(Snapshot::default()).unwrap();
+        let o = v.as_object_mut().unwrap();
+        o.remove("disabled_devices");
+        o.remove("device_brightness");
+        let back: Snapshot = serde_json::from_value(v).unwrap();
+        assert!(back.disabled_devices.is_empty());
+        assert!(back.device_brightness.is_empty());
+        let r: Request = serde_json::from_str(
+            r#"{"cmd":"set_device_enabled","id":"kb:test:0","enabled":false}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            r,
+            Request::SetDeviceEnabled {
+                id: crate::device::DeviceId("kb:test:0".into()),
+                enabled: false
+            }
+        );
+        let r: Request = serde_json::from_str(
+            r#"{"cmd":"set_device_brightness","id":"kb:test:0","brightness":30}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            r,
+            Request::SetDeviceBrightness { brightness: 30, .. }
+        ));
+    }
 
     #[test]
     fn request_json_shape() {

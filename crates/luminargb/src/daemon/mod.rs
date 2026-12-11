@@ -2,6 +2,7 @@
 
 mod audio;
 mod beamng;
+mod devices;
 mod engine;
 pub mod events;
 mod fans;
@@ -72,6 +73,9 @@ pub struct Shared {
     pub rule_test: Option<(usize, u32)>,
     /// Fotogramas por segundo enviados a cada dispositivo (los mide el motor).
     pub device_fps: Vec<(lumina_core::device::DeviceId, f32)>,
+    /// Dispositivos apagados y brillo propio (id estable), guardados en `state.toml`.
+    pub disabled_devices: std::collections::BTreeSet<String>,
+    pub device_brightness: BTreeMap<String, u8>,
 }
 
 /// Ventiladores leídos hace poco, con la configuración con la que se leyeron.
@@ -188,6 +192,8 @@ impl Ctx {
             fan_profile: (!s.fan_profile.is_empty()).then(|| s.fan_profile.clone()),
             fan_manual: s.fan_manual.clone(),
             audio_source: s.audio_source.clone(),
+            disabled_devices: s.disabled_devices.clone(),
+            device_brightness: s.device_brightness.clone(),
         }
     }
 
@@ -233,6 +239,20 @@ impl Ctx {
             events: s.events.active().to_vec(),
             layers: s.layers.clone(),
             audio_source: s.audio_source.clone(),
+            disabled_devices: s
+                .devices
+                .iter()
+                .filter(|d| s.disabled_devices.contains(d.id.as_str()))
+                .map(|d| d.id.clone())
+                .collect(),
+            device_brightness: s
+                .devices
+                .iter()
+                .filter_map(|d| {
+                    let b = *s.device_brightness.get(d.id.as_str())?;
+                    (b < 100).then(|| (d.id.clone(), b))
+                })
+                .collect(),
         }
     }
 
@@ -409,6 +429,54 @@ pub async fn handle(ctx: &Arc<Ctx>, req: Request) -> Response {
             let b = ctx.set_brightness(brightness);
             ctx.lock().user_brightness_changed = true;
             Response::msg(format!("Brillo: {b}%"))
+        }
+        Request::SetDeviceEnabled { id, enabled } => {
+            let name = {
+                let mut s = ctx.lock();
+                if let Err(e) = devices::check_device(&s.devices, &id) {
+                    return Response::err(e);
+                }
+                if enabled {
+                    s.disabled_devices.remove(id.as_str());
+                } else {
+                    s.disabled_devices.insert(id.as_str().to_string());
+                }
+                s.devices
+                    .iter()
+                    .find(|d| d.id == id)
+                    .map(|d| d.name.clone())
+                    .unwrap_or_default()
+            };
+            ctx.request_save();
+            ctx.effect_changed.notify_one();
+            ctx.bump();
+            Response::msg(format!(
+                "{name}: {}",
+                if enabled { "encendido" } else { "apagado" }
+            ))
+        }
+        Request::SetDeviceBrightness { id, brightness } => {
+            let b = brightness.min(100);
+            let name = {
+                let mut s = ctx.lock();
+                if let Err(e) = devices::check_device(&s.devices, &id) {
+                    return Response::err(e);
+                }
+                if b == 100 {
+                    s.device_brightness.remove(id.as_str());
+                } else {
+                    s.device_brightness.insert(id.as_str().to_string(), b);
+                }
+                s.devices
+                    .iter()
+                    .find(|d| d.id == id)
+                    .map(|d| d.name.clone())
+                    .unwrap_or_default()
+            };
+            ctx.request_save();
+            ctx.effect_changed.notify_one();
+            ctx.bump();
+            Response::msg(format!("{name}: brillo {b}%"))
         }
         Request::Off => match ctx.apply_profile(lumina_core::rules::OFF_SCENE) {
             Ok(_) => Response::msg("LEDs apagados"),
@@ -735,6 +803,8 @@ pub async fn run() -> Result<()> {
             rules_want_audio: false,
             rule_test: None,
             audio_source: saved.audio_source,
+            disabled_devices: saved.disabled_devices,
+            device_brightness: saved.device_brightness,
             profile_name: saved.profile_name,
             devices: vec![],
             openrgb_connected: false,

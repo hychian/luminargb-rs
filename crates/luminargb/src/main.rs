@@ -93,6 +93,14 @@ enum Cmd {
     Timer { args: Vec<String> },
     /// Lista los dispositivos con su id estable (para `--target device:<id>` y `[calibration]`)
     Devices,
+    /// Un dispositivo concreto: `device <id> on`, `device <id> off`, `device <id> brightness 30`
+    Device {
+        id: String,
+        /// on, off o brightness
+        action: String,
+        /// 0–100, con `brightness`
+        value: Option<u8>,
+    },
     /// Abre Control Center: la ventana rápida, o el dashboard con `--dashboard` (funciona sin daemon)
     Gui {
         /// El dashboard en lugar de la ventana rápida
@@ -290,6 +298,17 @@ fn run_cli(cmd: Cmd) -> Result<()> {
             expect_ok(request(&Request::SetColor { color, brightness })?)?
         }
         Cmd::Off => expect_ok(request(&Request::Off)?)?,
+        Cmd::Device { id, action, value } => {
+            let id = lumina_core::device::DeviceId(id);
+            let req = match (action.as_str(), value) {
+                ("on", _) => Request::SetDeviceEnabled { id, enabled: true },
+                ("off", _) => Request::SetDeviceEnabled { id, enabled: false },
+                ("brightness", Some(b)) => Request::SetDeviceBrightness { id, brightness: b },
+                ("brightness", None) => bail!("falta el brillo: `device <id> brightness 30`"),
+                (other, _) => bail!("acción desconocida «{other}» (on, off, brightness)"),
+            };
+            expect_ok(request(&req)?)?
+        }
         Cmd::Brightness { value } => {
             expect_ok(request(&Request::SetBrightness { brightness: value })?)?
         }
