@@ -123,6 +123,8 @@ pub struct Ctx {
     pub frames: tokio::sync::watch::Sender<Arc<Vec<DeviceFrame>>>,
     /// Suscritos a `Topic::Frames`: sin ninguno, el motor no prepara la vista previa.
     pub frame_subscribers: std::sync::atomic::AtomicUsize,
+    /// Suscritos a `Topic::Car`: con alguno se escucha OutGauge aunque la escena no lo use.
+    pub car_subscribers: std::sync::atomic::AtomicUsize,
     /// Última lectura de los ventiladores para el estado: leer el chip (nct6798) cuesta
     /// ~100 ms de kernel cuando caduca su caché, y el estado se arma cada segundo por cliente.
     pub fans_cache: Mutex<Option<FansCache>>,
@@ -918,6 +920,7 @@ pub async fn run() -> Result<()> {
         frames: tokio::sync::watch::channel(Arc::new(Vec::new())).0,
         history: Mutex::new(lumina_core::history::History::load()),
         frame_subscribers: std::sync::atomic::AtomicUsize::new(0),
+        car_subscribers: std::sync::atomic::AtomicUsize::new(0),
         fans_cache: Mutex::new(None),
     });
 

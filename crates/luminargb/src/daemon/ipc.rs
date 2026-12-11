@@ -154,6 +154,13 @@ async fn subscribe_audio(
     result
 }
 
+/// `Update::Car` mientras hay coche, y uno último (en reposo) cuando deja de haberlo.
+fn car_update(was_live: &mut bool, car: lumina_core::outgauge::CarState) -> Option<Update> {
+    let send = car.live || *was_live;
+    *was_live = car.live;
+    send.then_some(Update::Car { car })
+}
+
 /// Envía solo los temas pedidos, y solo cuando cambian. La telemetría cambia en cada lectura,
 /// así que como mucho llega una vez por segundo (el ritmo del sondeo).
 async fn subscribe_topics(
@@ -177,6 +184,13 @@ async fn subscribe_topics(
     if want_frames {
         ctx.frame_subscribers.fetch_add(1, Ordering::Relaxed);
     }
+    let want_car = topics.contains(&Topic::Car);
+    if want_car {
+        ctx.car_subscribers.fetch_add(1, Ordering::Relaxed);
+    }
+    let mut car_tick = tokio::time::interval(Duration::from_millis(100));
+    car_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut car_live = false;
     let result = async {
         loop {
             let snap = ctx.snapshot();
@@ -197,6 +211,11 @@ async fn subscribe_topics(
                     let update = Box::new(Update::Frames { frames });
                     write_line(&mut w, &Response::Update { update }).await?;
                 },
+                _ = car_tick.tick(), if want_car => {
+                    if let Some(update) = car_update(&mut car_live, ctx.car()) {
+                        write_line(&mut w, &Response::Update { update: Box::new(update) }).await?;
+                    }
+                },
                 _ = tick.tick() => {},
                 l = lines.next_line() => match l? {
                     Some(line) => {
@@ -216,6 +235,39 @@ async fn subscribe_topics(
     if want_frames {
         ctx.frame_subscribers.fetch_sub(1, Ordering::Relaxed);
     }
+    if want_car {
+        ctx.car_subscribers.fetch_sub(1, Ordering::Relaxed);
+    }
     ctx.lock().subscribers -= 1;
     result
+}
+
+#[cfg(test)]
+mod car_tests {
+    use super::*;
+    use lumina_core::outgauge::CarState;
+
+    #[test]
+    fn car_topic_only_when_active() {
+        let mut was = false;
+        assert!(
+            car_update(&mut was, CarState::default()).is_none(),
+            "sin coche, nada"
+        );
+        let live = CarState {
+            live: true,
+            rpm: 3000.0,
+            ..Default::default()
+        };
+        assert!(matches!(car_update(&mut was, live), Some(Update::Car { car }) if car.live));
+        assert!(
+            car_update(&mut was, live).is_some(),
+            "a 10 Hz mientras está activo"
+        );
+        assert!(
+            matches!(car_update(&mut was, CarState::default()), Some(Update::Car { car }) if !car.live),
+            "un último aviso al parar"
+        );
+        assert!(car_update(&mut was, CarState::default()).is_none());
+    }
 }

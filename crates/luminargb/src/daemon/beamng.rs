@@ -53,8 +53,12 @@ pub async fn manage(ctx: Arc<super::Ctx>) {
     let mut task: Option<tokio::task::JoinHandle<()>> = None;
     let mut failed_at: Option<Instant> = None;
     loop {
-        let want =
-            ctx.lock().scene_uses(EffectKind::needs_car) || super::rules::rules_want_outgauge(&ctx);
+        let want = ctx.lock().scene_uses(EffectKind::needs_car)
+            || super::rules::rules_want_outgauge(&ctx)
+            || ctx
+                .car_subscribers
+                .load(std::sync::atomic::Ordering::Relaxed)
+                > 0;
         match (want, task.is_some()) {
             (true, false) if failed_at.is_none_or(|t| t.elapsed() >= RETRY) => {
                 match UdpSocket::bind(ADDR).await {

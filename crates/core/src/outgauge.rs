@@ -13,6 +13,8 @@ pub const DL_ABS: u32 = 1 << 10;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Packet {
     pub rpm: f32,
+    /// Velocidad en m/s.
+    pub speed: f32,
     pub gear: u8,
     pub throttle: f32,
     pub brake: f32,
@@ -50,6 +52,7 @@ pub fn parse(buf: &[u8]) -> Option<Packet> {
     let show = u32_at(buf, 44);
     Some(Packet {
         rpm: f32_at(buf, 16).max(0.0),
+        speed: f32_at(buf, 12).max(0.0),
         gear: buf[10],
         throttle: f32_at(buf, 48).clamp(0.0, 1.0),
         brake: f32_at(buf, 52).clamp(0.0, 1.0),
@@ -62,10 +65,14 @@ pub fn parse(buf: &[u8]) -> Option<Packet> {
     })
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct CarState {
     pub live: bool,
+    pub rpm: f32,
     pub rpm_frac: f32,
+    pub speed_kmh: f32,
+    pub throttle: f32,
     /// Marcha según OutGauge: 0 = R, 1 = N, 2 = 1.ª…
     pub gear: u8,
     pub shift: bool,
@@ -112,7 +119,10 @@ impl CarTracker {
         match self.last {
             Some((p, at)) if now.saturating_duration_since(at) < LIVE_TIMEOUT => CarState {
                 live: true,
+                rpm: p.rpm,
                 rpm_frac: (p.rpm / self.max_rpm).clamp(0.0, 1.0),
+                speed_kmh: p.speed * 3.6,
+                throttle: p.throttle,
                 gear: p.gear,
                 shift: p.shift,
                 brake: p.brake,
@@ -141,7 +151,19 @@ mod tests {
         b[44..48].copy_from_slice(&show_lights.to_le_bytes());
         b[48..52].copy_from_slice(&0.8f32.to_le_bytes());
         b[52..56].copy_from_slice(&brake.to_le_bytes());
+        b[12..16].copy_from_slice(&25.0f32.to_le_bytes());
         b
+    }
+
+    #[test]
+    fn state_carries_rpm_speed_throttle() {
+        let t0 = Instant::now();
+        let mut t = CarTracker::new();
+        t.feed(&parse(&packet(4200.0, 0.0, 0)).unwrap(), t0);
+        let s = t.state(t0);
+        assert_eq!(s.rpm, 4200.0);
+        assert_eq!(s.speed_kmh, 90.0, "25 m/s");
+        assert_eq!(s.throttle, 0.8);
     }
 
     fn feed(t: &mut CarTracker, rpm: f32, at: Instant) {

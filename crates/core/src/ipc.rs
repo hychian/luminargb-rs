@@ -266,6 +266,8 @@ pub enum Topic {
     Config,
     /// Los colores que el motor manda a cada dispositivo (≤ 15 fps; vista previa).
     Frames,
+    /// Estado del coche de BeamNG (OutGauge) a 10 Hz mientras llega telemetría.
+    Car,
 }
 
 /// Fotograma de un dispositivo: un color por LED, en hexadecimal seguido (`rrggbbrrggbb…`),
@@ -330,6 +332,9 @@ pub enum Update {
     Frames {
         frames: Vec<DeviceFrame>,
     },
+    Car {
+        car: crate::outgauge::CarState,
+    },
 }
 
 impl Update {
@@ -341,6 +346,7 @@ impl Update {
             Update::Telemetry { .. } => Topic::Telemetry,
             Update::Config { .. } => Topic::Config,
             Update::Frames { .. } => Topic::Frames,
+            Update::Car { .. } => Topic::Car,
         }
     }
 }
@@ -373,7 +379,7 @@ pub fn updates_for(snap: &Snapshot, topics: &[Topic]) -> Vec<Update> {
                 Topic::Config => Update::Config {
                     error: snap.config_error.clone(),
                 },
-                Topic::Frames => return None,
+                Topic::Frames | Topic::Car => return None,
             })
         })
         .collect()
@@ -680,6 +686,39 @@ mod tests {
             colors: "zz0000ff".into(),
         };
         assert!(bad.rgb().is_empty());
+    }
+
+    #[test]
+    fn car_update_roundtrip() {
+        let car = crate::outgauge::CarState {
+            live: true,
+            rpm: 4200.0,
+            rpm_frac: 0.6,
+            gear: 4,
+            speed_kmh: 87.0,
+            throttle: 0.5,
+            brake: 0.25,
+            ..Default::default()
+        };
+        let u = Update::Car { car };
+        assert_eq!(u.topic(), Topic::Car);
+        let json = serde_json::to_string(&Response::Update {
+            update: Box::new(u.clone()),
+        })
+        .unwrap();
+        let back: Response = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            back,
+            Response::Update {
+                update: Box::new(u)
+            }
+        );
+        let t: Topic = serde_json::from_str("\"car\"").unwrap();
+        assert_eq!(t, Topic::Car);
+        assert!(
+            updates_for(&Snapshot::default(), &[Topic::Car]).is_empty(),
+            "no sale del Snapshot"
+        );
     }
 
     #[test]

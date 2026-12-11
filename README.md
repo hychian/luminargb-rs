@@ -26,6 +26,17 @@ Lo que se ve en los LEDs sale de tres capas, de abajo arriba:
    alfombrilla… En el mismo destino gana la prioridad más alta.
 3. **Destellos** (`flash`): un color unos milisegundos, encima de todo.
 
+Encima de los eventos van las **superposiciones** (`set_overlay`/`clear_overlay`): pintura o capa
+efímera con nombre, `ttl_ms` (≤ 300 000) y prioridad, que los clientes renuevan mientras la quieren
+(Control Center las usa para identificar, comprobar el orden de LEDs, música, informadores, atajos,
+ambilight y el ratón). El estado incluye `scene_origin` (quién puso la escena) y `led_layout`
+(`[layout]` de cada dispositivo).
+
+Temas de suscripción (`subscribe_topics`): `lighting`, `power`, `fans`, `telemetry`, `config`,
+`frames` (colores de cada LED, ≤ 15 fps) y `car` (estado de BeamNG por OutGauge a 10 Hz, solo
+mientras llega telemetría; con algún suscrito se escucha en 127.0.0.1:4444 aunque la escena no
+lo use).
+
 Eventos que vienen de serie (se cambian en `[[events]]` o en el panel Iluminación):
 
 | Evento | Destino | Prioridad | Activo |
