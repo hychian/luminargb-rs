@@ -1,97 +1,95 @@
 # LuminaRGB 2 (Rust)
 
-Motor de iluminación RGB (OpenRGB), modos de energía y ventiladores de la PC. No tiene ventana
-propia: funciona como daemon con bandeja de KDE y CLI, y la interfaz es **Control Center**
-(repositorio aparte), que se abre desde la bandeja, con `luminargb gui` o con Meta+C.
+RGB lighting engine (OpenRGB), power modes and fan control for my Linux PC. It has no window of its
+own: it runs as a daemon with a KDE tray icon and a CLI. The user interface is **Control Center**
+(a separate repository), opened from the tray, with `luminargb gui` or with Meta+C.
 
-## Piezas
+## Parts
 
-| Pieza | Qué hace |
+| Part | What it does |
 |---|---|
-| `luminargb daemon` | Motor RGB, eventos, reglas, sensores, historial, ventiladores, modos de energía, bandeja y socket local. Lo arranca `luminargb.service`. |
-| `luminargb …` | CLI: habla con el daemon por `$XDG_RUNTIME_DIR/luminargb.sock`. |
-| `lumina-core` | La biblioteca compartida (`crates/core`): protocolo IPC, cliente, configuración, sensores, escenas. Control Center la usa. |
-| Control Center | La única interfaz: editor de escenas, eventos y reglas, vista previa de los LEDs, sensores, servicios… |
+| `luminargb daemon` | RGB engine, events, rules, sensors, history, fans, power modes, tray and local socket. Started by `luminargb.service`. |
+| `luminargb …` | CLI: talks to the daemon over `$XDG_RUNTIME_DIR/luminargb.sock`. |
+| `lumina-core` | The shared library (`crates/core`): IPC protocol, client, configuration, sensors, scenes. Control Center uses it. |
+| Control Center | The only interface: scene, event and rule editor, LED preview, sensors, services… |
 
-Sin puertos de red: el control remoto se hace por SSH con la CLI.
+No network ports: remote control goes over SSH with the CLI.
 
-## Escenas, eventos y destellos
+## Scenes, events and flashes
 
-Lo que se ve en los LEDs sale de tres capas, de abajo arriba:
+What the LEDs show comes from three layers, bottom to top:
 
-1. **Escena** (perfil): un efecto de fondo y, si se quiere, capas por destino (`kind:ram`,
-   `device:<id>`…), con fundido al cambiar. La eligen el usuario o las **reglas**.
-2. **Eventos**: avisos con duración que tapan la escena solo en su destino. Una build llena la RAM
-   según su progreso `[n/m]`, el pomodoro cuenta en la RAM, una tablet conectada se ve en la
-   alfombrilla… En el mismo destino gana la prioridad más alta.
-3. **Destellos** (`flash`): un color unos milisegundos, encima de todo.
+1. **Scene** (profile): a background effect and, optionally, layers per target (`kind:ram`,
+   `device:<id>`…), with a fade on change. Chosen by the user or by **rules**.
+2. **Events**: timed notices that cover the scene only on their target. A build fills the RAM sticks
+   with its `[n/m]` progress, the pomodoro counts down on the RAM, a connected tablet shows on the
+   mouse pad… On the same target, the highest priority wins.
+3. **Flashes** (`flash`): a color for a few milliseconds, on top of everything.
 
-Encima de los eventos van las **superposiciones** (`set_overlay`/`clear_overlay`): pintura o capa
-efímera con nombre, `ttl_ms` (≤ 300 000) y prioridad, que los clientes renuevan mientras la quieren
-(Control Center las usa para identificar, comprobar el orden de LEDs, música, informadores, atajos,
-ambilight y el ratón). El estado incluye `scene_origin` (quién puso la escena) y `led_layout`
-(`[layout]` de cada dispositivo).
+Above events sit **overlays** (`set_overlay` / `clear_overlay`): a named, short-lived paint or layer
+with `ttl_ms` (≤ 300,000) and a priority, which clients renew while they need it (Control Center uses
+them to identify devices, check LED order, music, info displays, shortcuts, ambilight and the mouse).
+The state includes `scene_origin` (who set the scene) and `led_layout` (each device's `[layout]`).
 
-Temas de suscripción (`subscribe_topics`): `lighting`, `power`, `fans`, `telemetry`, `config`,
-`frames` (colores de cada LED, ≤ 15 fps) y `car` (estado de BeamNG por OutGauge a 10 Hz, solo
-mientras llega telemetría; con algún suscrito se escucha en 127.0.0.1:4444 aunque la escena no
-lo use).
+Subscription topics (`subscribe_topics`): `lighting`, `power`, `fans`, `telemetry`, `config`,
+`frames` (per-LED colors, ≤ 15 fps) and `car` (BeamNG state over OutGauge at 10 Hz, only while
+telemetry arrives; with any subscriber it listens on 127.0.0.1:4444 even if the scene doesn't use it).
 
-Eventos que vienen de serie (se cambian en `[[events]]` o en el panel Iluminación):
+Built-in events (change them in `[[events]]` or in the Lighting panel):
 
-| Evento | Destino | Prioridad | Activo |
+| Event | Target | Priority | Enabled |
 |---|---|---|---|
-| build (`cc-build`) | RAM | 20 | sí |
-| uso de IA | RAM | 10 | no |
-| Android | alfombrilla | 15 | sí |
-| pomodoro (`timer`) | RAM | 30 | sí |
+| build (`cc-build`) | RAM | 20 | yes |
+| AI usage | RAM | 10 | no |
+| Android | mouse pad | 15 | yes |
+| pomodoro (`timer`) | RAM | 30 | yes |
 
-**Reglas** (`[[rules]]`): mientras se cumple la condición, se pone una escena o se hace una acción
-(`action`: brillo, modo de energía o apagar LEDs); al dejar de cumplirse vuelve lo que había.
-Condiciones: proceso en marcha, juego de Steam, BeamNG (OutGauge), inactividad, pantallas apagadas,
-modo de energía, franja horaria, temperatura de CPU/GPU, carga sostenida de CPU, suena algo, una
-aplicación reproduce audio, días de la semana, tablet conectada, compilación en marcha y VM encendida;
-se combinan con `all`, `any` y `not`. Cada regla admite `delay_s` (espera antes de activarse),
-`hold_s` (sigue activa tras dejar de cumplirse, sin parpadeos), `priority` (empate: la primera) y
-`name`. Las entradas caras (virsh, aplicaciones de audio) solo se leen si alguna regla las usa.
+**Rules** (`[[rules]]`): while the condition holds, a scene is set or an action runs (`action`:
+brightness, power mode or LEDs off); when it stops holding, the previous state returns.
+Conditions: process running, Steam game, BeamNG (OutGauge), idle, screens off, power mode, time
+window, CPU/GPU temperature, sustained CPU load, audio playing, an app playing audio, weekdays,
+tablet connected, build running and VM running; combine them with `all`, `any` and `not`. Each rule
+takes `delay_s` (wait before activating), `hold_s` (stay active after the condition ends, no
+flicker), `priority` (ties: the first one) and `name`. Expensive inputs (virsh, audio apps) are only
+read if some rule uses them.
 
 ## CLI
 
 ```bash
-luminargb status                 # dispositivos, escena y sensores
-luminargb --version              # versión y commit: «2.0.0 (v2, abc1234)»
-luminargb gui [--dashboard]      # Control Center: ventana rápida o dashboard (también sin daemon)
+luminargb status                 # devices, scene and sensors
+luminargb --version              # version and commit: "2.0.0 (v2, abc1234)"
+luminargb gui [--dashboard]      # Control Center: quick window or dashboard (works without the daemon)
 luminargb profiles | profile Magma Core
-luminargb set cyan -b 60         # color fijo (#hex o nombre)
+luminargb set cyan -b 60         # solid color (#hex or name)
 luminargb brightness 40
 luminargb off
 luminargb flash red --ms 800 --target kind:keyboard
-luminargb event build --id kernel --progress 0.4     # lo usa cc-build
+luminargb event build --id kernel --progress 0.4     # used by cc-build
 luminargb events | rules | devices
-luminargb timer 25m              # pomodoro en los LEDs; `timer stop`
-luminargb audio source sistema|mic|app:<nombre>
+luminargb timer 25m              # pomodoro on the LEDs; `timer stop`
+luminargb audio source sistema|mic|app:<name>
 luminargb power status|server|desktop|performance|dpms
-luminargb fans [perfil]
+luminargb fans [profile]
 ```
 
-Los servicios con puerto en escucha ya no están en el daemon: los muestra Control Center (panel
-Servicios), y el elemento «Servicios…» de la bandeja abre ese panel.
+Services with a listening port are no longer in the daemon: Control Center shows them (Services
+panel), and the tray's "Services…" item opens that panel.
 
-## Configuración
+## Configuration
 
-`~/.config/luminargb/config.toml` se crea al primer arranque y se recarga sola (unos 2 s) al guardarla: si tiene un
-error, se sigue usando la anterior y el error se ve en `luminargb status`. Antes de cada cambio desde
-Control Center se guarda una copia `config.toml.bak`; los comentarios se conservan.
+`~/.config/luminargb/config.toml` is created on first start and reloads by itself (about 2 s) when
+saved. If it has an error, the previous one stays in use and the error shows in `luminargb status`.
+Before each change from Control Center a `config.toml.bak` copy is saved; comments are kept.
 
-- **Modos de energía:** escena, unidades que se paran, perfil de TuneD, pantalla y suspensión.
-- **Bandeja:** escenas favoritas y colores rápidos.
-- **Dispositivos:** fps máximos por dispositivo y calibración.
-- **Eventos y reglas:** ver arriba.
+- **Power modes:** scene, units to stop, TuneD profile, display and suspend.
+- **Tray:** favorite scenes and quick colors.
+- **Devices:** max fps per device and calibration.
+- **Events and rules:** see above.
 
-Las escenas propias se guardan en `profiles.toml`; la última, en `state.toml`. El historial de
-sensores (24 h por minuto, 7 días por hora) está en `~/.local/state/luminargb/history.json`.
+Custom scenes are saved in `profiles.toml`, the last one in `state.toml`. Sensor history (24 h per
+minute, 7 days per hour) is in `~/.local/state/luminargb/history.json`.
 
-## Compilar e instalar
+## Build and install
 
 ```bash
 cd ~/luminargb-rs
@@ -101,46 +99,46 @@ install -m755 target/release/luminargb ~/.local/bin/
 systemctl --user restart luminargb
 ```
 
-Rust está instalado en `~/.cargo` (rustup, a nivel de usuario).
+Rust is installed in `~/.cargo` (rustup, per user).
 
-## Volver a la versión anterior
+## Going back to the previous version
 
-Cada versión publicada lleva sus binarios en
-[Releases](https://github.com/hychian/luminargb-rs/releases). La v2 lee la configuración y los perfiles de la
-v1 tal cual (lo nuevo toma valores por defecto). Antes de volver, guarda una copia de
-`~/.config/luminargb/`. Para volver a `v1`:
+Each published version has its binaries in
+[Releases](https://github.com/hychian/luminargb-rs/releases). v2 reads v1's configuration and
+profiles as they are (new settings take defaults). Back up `~/.config/luminargb/` before going back.
+To return to `v1`:
 
 ```bash
 tar xzf luminargb-v1-linux-x86_64.tar.gz -C ~/.local/bin
 systemctl --user restart luminargb
 ```
 
-## Ventiladores
+## Fans
 
-Perfiles: **Silencioso**, **Equilibrado**, **Rendimiento**, **Máximo** y **Manual**.
+Profiles: **Silencioso** (quiet), **Equilibrado** (balanced), **Rendimiento** (performance), **Máximo** (max) and **Manual**.
 
-| Perfil | Curva (°C → %) |
+| Profile | Curve (°C → %) |
 |---|---|
 | Silencioso | 35→20 · 50→30 · 65→50 · 75→75 · 85→100 |
 | Equilibrado | 30→30 · 45→40 · 60→60 · 72→85 · 82→100 |
 | Rendimiento | 30→45 · 45→60 · 60→80 · 70→100 · 80→100 |
-| Máximo | 100 % fijo |
-| Manual | % fijo por ventilador |
+| Máximo | fixed 100 % |
+| Manual | fixed % per fan |
 
-- **Las curvas las ejecuta el chip** (NCT6798, SmartFan IV): el daemon las escribe una vez y no gasta CPU. Cada ventilador sigue su sensor de siempre (CPU o placa).
-- **Mínimos por canal:** `fan5` nunca baja del 60 %, por si es la bomba de la AIO. Las curvas propias deben ser crecientes y terminar en ≥ 80 %.
-- **Manual:** si la CPU llega a 85 °C, pasa solo a «Máximo» y avisa. Al cerrar el daemon deja una curva en el chip, para que no se quede a velocidad fija sin vigilancia.
-- **Modos de energía:** Servidor → Silencioso, Escritorio → Equilibrado, Performance → Rendimiento. Se cambia en `[fans.modes]`.
+- **The chip runs the curves** (NCT6798, SmartFan IV): the daemon writes them once and uses no CPU. Each fan follows its usual sensor (CPU or board).
+- **Per-channel minimums:** `fan5` never drops below 60 %, in case it is the AIO pump. Custom curves must rise and end at ≥ 80 %.
+- **Manual:** if the CPU reaches 85 °C, it switches to "Máximo" by itself and warns. When the daemon exits it leaves a curve on the chip, so fans are never left at a fixed speed unwatched.
+- **Power modes:** Server → Silencioso, Desktop → Equilibrado, Performance → Rendimiento. Change it in `[fans.modes]`.
 
 ```bash
-luminargb fans                         # estado, rpm y perfil
+luminargb fans                         # status, rpm and profile
 luminargb fans equilibrado
 luminargb fans manual fan2=40 fan5=70
 ```
 
-En `config.toml` → `[fans]`: canales, nombres, mínimos, valores manuales y perfiles propios (`[[fans.profiles]]`).
+In `config.toml` → `[fans]`: channels, names, minimums, manual values and custom profiles (`[[fans.profiles]]`).
 
-### Permisos (una sola vez, requiere sudo)
+### Permissions (once, needs sudo)
 
 ```bash
 sudo install -m644 ~/luminargb-rs/extras/90-luminargb-fans.rules /etc/udev/rules.d/
@@ -149,5 +147,5 @@ sudo install -m755 ~/luminargb-rs/extras/low-power-idle.sh /etc/systemd/scripts/
 systemctl --user restart luminargb
 ```
 
-- **Regla udev:** da escritura en `pwm*` del NCT6798 solo al grupo `wheel`.
-- **Script de arranque corregido:** detecta el `hwmonN`, aplica «Equilibrado» desde el encendido y ya no hace `chmod 0666`.
+- **udev rule:** gives write access to the NCT6798's `pwm*` only to the `wheel` group.
+- **Fixed boot script:** finds the `hwmonN`, applies "Equilibrado" from power-on and no longer runs `chmod 0666`.
