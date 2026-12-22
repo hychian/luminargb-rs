@@ -54,6 +54,47 @@ fn scene_kinds(scene: &(EffectConfig, Vec<Layer>)) -> Vec<EffectKind> {
         .collect()
 }
 
+/// Qué hacer cuando la escena deja de ser la última pintada.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SceneStep {
+    Same,
+    /// Solo cambió el brillo: se ve al momento, sin fundido (y sin cortar uno en curso).
+    Brightness,
+    /// Escena nueva: con fundido si la transición no es 0.
+    New {
+        fade: bool,
+    },
+}
+
+fn scene_step(
+    last: Option<&(EffectConfig, Vec<Layer>)>,
+    next: &(EffectConfig, Vec<Layer>),
+    transition_ms: u32,
+) -> SceneStep {
+    let Some(last) = last else {
+        return SceneStep::New { fade: false };
+    };
+    if last == next {
+        return SceneStep::Same;
+    }
+    // El resto de la escena, con el brillo igualado.
+    let plain = |(base, layers): &(EffectConfig, Vec<Layer>)| {
+        let mut scene = (*base, layers.clone());
+        scene.0.brightness = 0;
+        for l in &mut scene.1 {
+            l.effect.brightness = 0;
+        }
+        scene
+    };
+    if plain(last) == plain(next) {
+        SceneStep::Brightness
+    } else {
+        SceneStep::New {
+            fade: transition_ms > 0,
+        }
+    }
+}
+
 /// Dispositivos con su id estable (ver `lumina_core::device`).
 fn layouts(controllers: &[Controller]) -> Vec<DeviceLayout> {
     let ids = assign_ids(controllers.iter().map(|c| {
@@ -251,13 +292,13 @@ struct Device {
     sent: u32,
     /// Lo que se veía al cambiar de escena (origen del fundido).
     fade_from: Option<Vec<Rgb>>,
-    /// Cambió una superposición: recomponer en cuanto lo permita su ritmo (si el
-    /// fotograma sale igual, `send` no escribe nada).
+    /// Cambió una superposición, el brillo o la calibración: recomponer en cuanto lo permita
+    /// su ritmo (si el fotograma sale igual, `send` no escribe nada).
     dirty: bool,
 }
 
-/// ¿Toca componer este dispositivo? Sin fotograma previo, siempre; con una superposición
-/// cambiada, enseguida salvo SMBus (a su límite de fps); si no, al vencer su periodo.
+/// ¿Toca componer este dispositivo? Sin fotograma previo, siempre; si está `dirty`, enseguida
+/// salvo SMBus (a su límite de fps); si no, al vencer su periodo.
 fn is_due(
     no_frame: bool,
     dirty: bool,
@@ -377,6 +418,10 @@ async fn drive(ctx: &Arc<Ctx>, client: &OpenRgbClient, controllers: Vec<Controll
     let mut last_events: Vec<Layer> = Vec::new();
     let mut last_night = 1.0_f64;
     let mut last_overlay_gen = 0u64;
+    let mut last_output_cfg = {
+        let s = ctx.lock();
+        (s.cfg.calibration.clone(), s.cfg.lighting.gpu_zones.clone())
+    };
     let mut last_mask: (
         std::collections::BTreeSet<String>,
         std::collections::BTreeMap<String, u8>,
@@ -432,6 +477,14 @@ async fn drive(ctx: &Arc<Ctx>, client: &OpenRgbClient, controllers: Vec<Controll
                 }
             }
             let overlay_layers = lumina_core::scene::overlay_effect_layers(&overlays);
+            // Calibración o zonas de GPU recargadas de `config.toml`: también con un efecto
+            // estático se ven ya, no al siguiente keepalive.
+            if last_output_cfg.0 != calibration || last_output_cfg.1 != gpu_zones {
+                last_output_cfg = (calibration.clone(), gpu_zones.clone());
+                for d in &mut devices {
+                    d.dirty = true;
+                }
+            }
             // Si se apaga un dispositivo o cambia su brillo, reenvío sin fundido.
             if dev_mask != last_mask {
                 last_mask = dev_mask.clone();
@@ -452,11 +505,16 @@ async fn drive(ctx: &Arc<Ctx>, client: &OpenRgbClient, controllers: Vec<Controll
             // Si cambió la escena: fundido desde lo que se ve ahora, reenvío forzado y, si
             // cambió algún tipo de efecto, la animación vuelve a empezar.
             let scene = (cfg, layers);
-            if last_scene.as_ref() != Some(&scene) {
+            let step = scene_step(last_scene.as_ref(), &scene, transition_ms);
+            if step == SceneStep::Brightness {
+                for d in &mut devices {
+                    d.dirty = true;
+                }
+                last_scene = Some(scene.clone());
+            } else if let SceneStep::New { fade } = step {
                 if last_scene.as_ref().map(scene_kinds) != Some(scene_kinds(&scene)) {
                     started = Instant::now();
                 }
-                let fade = last_scene.is_some() && transition_ms > 0;
                 fade_start = fade.then(Instant::now);
                 for d in &mut devices {
                     d.fade_from = (fade && !d.last_frame.is_empty())
@@ -690,6 +748,46 @@ mod tests {
         // Sin fotograma previo: siempre.
         assert!(is_due(true, false, true, Some(ms(1)), slow, 10.0));
         assert!(is_due(false, false, true, Some(ms(950)), ms(1000), 10.0));
+    }
+
+    fn scene(kind: EffectKind, brightness: u8) -> (EffectConfig, Vec<Layer>) {
+        let effect = EffectConfig {
+            kind,
+            brightness,
+            ..Default::default()
+        };
+        let layer = Layer {
+            target: Target::All,
+            effect,
+        };
+        (effect, vec![layer])
+    }
+
+    #[test]
+    fn brightness_change_does_not_trigger_fade() {
+        let a = scene(EffectKind::Static, 100);
+        assert_eq!(scene_step(Some(&a), &a, 300), SceneStep::Same);
+        let b = scene(EffectKind::Static, 40);
+        assert_eq!(scene_step(Some(&a), &b, 300), SceneStep::Brightness);
+        // Solo el brillo de una capa.
+        let mut c = a.clone();
+        c.1[0].effect.brightness = 10;
+        assert_eq!(scene_step(Some(&a), &c, 300), SceneStep::Brightness);
+    }
+
+    #[test]
+    fn effect_change_still_fades_after_brightness_change() {
+        let dim = scene(EffectKind::Static, 40);
+        let other = scene(EffectKind::HyperRainbow, 100);
+        let fade = SceneStep::New { fade: true };
+        assert_eq!(scene_step(Some(&dim), &other, 300), fade);
+        // Quitar una capa también es otra escena.
+        let bare = (dim.0, Vec::new());
+        assert_eq!(scene_step(Some(&dim), &bare, 300), fade);
+        // Sin transición, o en el primer fotograma, no hay fundido.
+        let cut = SceneStep::New { fade: false };
+        assert_eq!(scene_step(Some(&dim), &other, 0), cut);
+        assert_eq!(scene_step(None, &other, 300), cut);
     }
 
     #[test]
