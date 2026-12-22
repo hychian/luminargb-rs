@@ -11,7 +11,7 @@ fn speed_frac(speed: u8) -> f64 {
     (f64::from(speed.clamp(1, 100)) - 1.0) / 99.0
 }
 
-/// Estrobo: destellos secos `primary` (35 % del periodo) sobre `secondary` tenue (15 %), de 2 a
+/// Estrobo: destellos secos `primary` (al menos el 35 % del periodo) sobre `secondary` tenue (15 %), de 2 a
 /// 12 destellos por segundo (en SMBus, tope de 4/s). Todo el dispositivo a la vez.
 pub(super) fn strobe(cfg: &EffectConfig, dev: &DeviceLayout, t: f64) -> Vec<Rgb> {
     let placement = geom::place(cfg, dev);
@@ -22,8 +22,12 @@ pub(super) fn strobe(cfg: &EffectConfig, dev: &DeviceLayout, t: f64) -> Vec<Rgb>
     if dev.kind.is_smbus() {
         hz = hz.min(4.0);
     }
+    // Que cada destello dure al menos un fotograma (30 fps por USB, 10 por SMBus): si no,
+    // se perdería alguno.
+    let frame = if dev.kind.is_smbus() { 0.105 } else { 0.036 };
+    let duty = (hz * frame).max(0.35);
     let phase = (t.max(0.0) * hz).rem_euclid(1.0);
-    let raw = if phase < 0.35 {
+    let raw = if phase < duty {
         cfg.primary
     } else {
         cfg.secondary.scale(0.15)
