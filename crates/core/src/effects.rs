@@ -10,6 +10,7 @@ use crate::outgauge::CarState;
 
 mod calm;
 mod catalog;
+mod field;
 mod fx2;
 #[allow(dead_code)] // hasta que lo usen los lotes A–E
 mod geom;
@@ -679,8 +680,8 @@ pub fn render_device(cfg: &EffectConfig, dev: &DeviceLayout, t: f64, inputs: &In
         EffectKind::Snow => calm::snow(cfg, dev, t.max(0.0)),
         EffectKind::Candle => calm::candle(cfg, dev, t.max(0.0)),
         EffectKind::Heartbeat => calm::heartbeat(cfg, dev, t.max(0.0)),
-        // Sin dibujar todavía (ver `tests::PENDING`): lote C y E del plan.
-        EffectKind::Plasma | EffectKind::Ripple => vec![Rgb::BLACK; n],
+        EffectKind::Plasma => field::plasma(cfg, dev, t.max(0.0)),
+        EffectKind::Ripple => field::ripple(cfg, dev, t.max(0.0)),
         EffectKind::AudioRipple => reactive::audio_ripple(cfg, dev, &inputs.audio),
         EffectKind::AudioVu => {
             let clockwise = inputs
@@ -689,6 +690,7 @@ pub fn render_device(cfg: &EffectConfig, dev: &DeviceLayout, t: f64, inputs: &In
             reactive::audio_vu(cfg, dev, &inputs.audio, clockwise)
         }
         EffectKind::Gauges => reactive::gauges(cfg, dev, &inputs.telemetry),
+        // Sin dibujar todavía (ver `tests::PENDING`): lote E del plan.
         EffectKind::Strobe | EffectKind::Siren | EffectKind::Glitch | EffectKind::AudioStrobe => {
             vec![Rgb::BLACK; n]
         }
@@ -2336,8 +2338,6 @@ mod tests {
 
     /// Efectos declarados que aún no se dibujan. Cada lote quita los suyos; al acabar, vacía.
     const PENDING: &[EffectKind] = &[
-        EffectKind::Plasma,
-        EffectKind::Ripple,
         EffectKind::Strobe,
         EffectKind::Siren,
         EffectKind::Glitch,
