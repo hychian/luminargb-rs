@@ -23,17 +23,35 @@ pub mod services;
 
 pub use color::Rgb;
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Escribe un archivo de forma atómica (temporal + rename).
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn unique_temp_path(path: &Path) -> PathBuf {
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let mut name = path
+        .file_name()
+        .map(OsStr::to_os_string)
+        .unwrap_or_else(|| OsString::from("file"));
+    name.push(format!(".tmp.{pid}.{seq}"));
+    path.with_file_name(name)
+}
+
+/// Escribe un archivo de forma atómica (temporal único + rename).
 pub fn write_atomic(path: &Path, contents: &str) -> anyhow::Result<()> {
-    if let Some(dir) = path.parent() {
+    if let Some(dir) = path.parent()
+        && !dir.as_os_str().is_empty()
+    {
         std::fs::create_dir_all(dir)?;
     }
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, contents)?;
-    std::fs::rename(&tmp, path)?;
+    let tmp = unique_temp_path(path);
+    if let Err(e) = std::fs::write(&tmp, contents).and_then(|()| std::fs::rename(&tmp, path)) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.into());
+    }
     Ok(())
 }
 
@@ -85,6 +103,91 @@ mod tests {
         write_atomic_with_backup(&path, "tres\n").unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "tres\n");
         assert_eq!(std::fs::read_to_string(&bak).unwrap(), "dos\n");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn unique_temp_path_includes_full_name_pid_and_counter() {
+        let dir = Path::new("/tmp/lumina-test");
+        let a = unique_temp_path(&dir.join("config.toml"));
+        let b = unique_temp_path(&dir.join("config.toml"));
+        assert_ne!(a, b);
+        assert_eq!(a.parent(), Some(dir));
+        let pid = std::process::id().to_string();
+        let name_a = a.file_name().unwrap().to_str().unwrap();
+        assert!(name_a.starts_with(&format!("config.toml.tmp.{pid}.")));
+    }
+
+    #[test]
+    fn concurrent_write_atomic_succeeds_without_leftover_temps() {
+        let dir = std::env::temp_dir().join(format!("lumina-atomic-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("config.toml");
+
+        let payloads: Vec<String> = (0..8)
+            .map(|t| format!("hilo-{t:02}:{}", "x".repeat(4096)))
+            .collect();
+
+        let results: Vec<anyhow::Result<()>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = payloads
+                .iter()
+                .map(|payload| {
+                    let target = &target;
+                    scope.spawn(move || {
+                        for _ in 0..25 {
+                            write_atomic(target, payload)?;
+                        }
+                        Ok(())
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        for r in results {
+            r.unwrap();
+        }
+
+        let final_content = std::fs::read_to_string(&target).unwrap();
+        assert!(payloads.contains(&final_content));
+
+        let entries: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(entries, vec![OsString::from("config.toml")]);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let plain = dir.join("plain.toml");
+            std::fs::write(&plain, "a").unwrap();
+            assert_eq!(
+                std::fs::metadata(&target).unwrap().permissions().mode(),
+                std::fs::metadata(&plain).unwrap().permissions().mode(),
+            );
+        }
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn write_atomic_rename_failure_cleans_temp() {
+        let dir = std::env::temp_dir().join(format!("lumina-atomic-err-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let dest_dir = dir.join("carpeta");
+        std::fs::create_dir_all(&dest_dir).unwrap();
+
+        let err = write_atomic(&dest_dir, "contenido").unwrap_err();
+        assert!(err.downcast_ref::<std::io::Error>().is_some());
+
+        let entries: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(entries, vec![OsString::from("carpeta")]);
+        assert_eq!(std::fs::read_dir(&dest_dir).unwrap().count(), 0);
 
         std::fs::remove_dir_all(&dir).ok();
     }
