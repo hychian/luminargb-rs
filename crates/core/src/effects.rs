@@ -12,6 +12,7 @@ mod catalog;
 mod fx2;
 #[allow(dead_code)] // hasta que lo usen los lotes A–E
 mod geom;
+mod motion;
 
 pub use catalog::{AudioControls, EffectCategory, EffectControls};
 
@@ -668,10 +669,11 @@ pub fn render_device(cfg: &EffectConfig, dev: &DeviceLayout, t: f64, inputs: &In
         EffectKind::Fire => fx2::fire(cfg, dev, t.max(0.0)),
         EffectKind::Rain => fx2::rain(cfg, dev, t.max(0.0)),
         EffectKind::Progress => progress(cfg, dev),
-        // Sin dibujar todavía (ver `tests::PENDING`): lote A, B, C, D y E del plan.
-        EffectKind::Comet | EffectKind::Scanner | EffectKind::Waves | EffectKind::Gradient => {
-            vec![Rgb::BLACK; n]
-        }
+        EffectKind::Comet => motion::comet(cfg, dev, t.max(0.0)),
+        EffectKind::Scanner => motion::scanner(cfg, dev, t.max(0.0)),
+        EffectKind::Waves => motion::waves(cfg, dev, t.max(0.0)),
+        EffectKind::Gradient => motion::gradient(cfg, dev, t.max(0.0)),
+        // Sin dibujar todavía (ver `tests::PENDING`): lote B, C, D y E del plan.
         EffectKind::Stars | EffectKind::Snow | EffectKind::Candle | EffectKind::Heartbeat => {
             vec![Rgb::BLACK; n]
         }
@@ -2324,10 +2326,6 @@ mod tests {
 
     /// Efectos declarados que aún no se dibujan. Cada lote quita los suyos; al acabar, vacía.
     const PENDING: &[EffectKind] = &[
-        EffectKind::Comet,
-        EffectKind::Scanner,
-        EffectKind::Waves,
-        EffectKind::Gradient,
         EffectKind::Stars,
         EffectKind::Snow,
         EffectKind::Candle,
