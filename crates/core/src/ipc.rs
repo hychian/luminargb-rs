@@ -14,11 +14,12 @@ use crate::color::Rgb;
 use crate::device::DeviceId;
 use crate::effects::{AudioLevels, DeviceLayout, EffectConfig, Telemetry};
 use crate::events::{ActiveEvent, EventConfig, EventUpdate};
-use crate::fans::FansSnapshot;
+use crate::fans::{FanProfile, FansSnapshot};
 use crate::power::{PowerMode, PowerStatus};
 use crate::profiles::{Profile, ProfileInfo};
 use crate::rules::{Rule, RuleInputs, RuleState};
 use crate::scene::{Layer, Target};
+use crate::settings::Settings;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -219,6 +220,12 @@ pub enum Request {
     /// Sustituye las reglas y las guarda en `config.toml`.
     SetRules {
         rules: Vec<Rule>,
+    },
+    /// Los ajustes que se cambian desde la interfaz (límite nocturno, orden de LEDs…).
+    GetSettings,
+    /// Los guarda en `config.toml` (sin tocar lo demás) y los aplica.
+    SetSettings {
+        settings: Box<Settings>,
     },
     ListEvents,
     /// Reglas, cuál se cumple y lo que miden los sensores.
@@ -458,6 +465,13 @@ pub enum Response {
     /// o el atajo de teclado).
     ShowUi {
         mode: GuiMode,
+    },
+    /// Respuesta a [`Request::GetSettings`]. Los perfiles de ventiladores (de serie y del
+    /// usuario) son solo para enseñar sus curvas.
+    Settings {
+        settings: Box<Settings>,
+        #[serde(default)]
+        fan_profiles: Vec<FanProfile>,
     },
     /// Respuesta a [`Request::RulesStatus`].
     Rules {

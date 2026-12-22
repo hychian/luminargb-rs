@@ -414,6 +414,11 @@ impl Config {
         out
     }
 
+    /// Interpreta y valida el texto de un `config.toml`.
+    pub fn parse(text: &str) -> Result<Self> {
+        Self::from_toml_str(text)
+    }
+
     fn from_toml_str(s: &str) -> Result<Self> {
         let cfg: Self = toml::from_str(s)?;
         cfg.validate()?;

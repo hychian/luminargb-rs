@@ -30,6 +30,7 @@ use lumina_core::ipc::{DeviceFrame, GuiMode, Request, Response, Snapshot};
 use lumina_core::power::PowerStatus;
 use lumina_core::profiles::ProfileStore;
 use lumina_core::scene::{Layer, Target};
+use lumina_core::settings::Settings;
 use tokio::sync::{Notify, mpsc, watch};
 
 pub struct Shared {
@@ -704,6 +705,31 @@ async fn handle_inner(ctx: &Arc<Ctx>, req: Request) -> Response {
             Ok(()) => Response::msg("Reglas guardadas"),
             Err(e) => Response::err(format!("{e:#}")),
         },
+        Request::GetSettings => {
+            let s = ctx.lock();
+            Response::Settings {
+                settings: Box::new(Settings::of(&s.cfg)),
+                fan_profiles: s.cfg.fans.all_profiles(),
+            }
+        }
+        Request::SetSettings { settings } => {
+            // El orden de los LEDs tiene que encajar con los dispositivos conectados.
+            let misfit = {
+                let s = ctx.lock();
+                s.devices.iter().find_map(|d| {
+                    let l = settings.layout.get(d.id.as_str())?;
+                    l.check(d.id.as_str(), d.leds).err()
+                })
+            };
+            if let Some(e) = misfit {
+                return Response::err(e);
+            }
+            let edit = move |text: &str| lumina_core::settings::apply(text, &settings);
+            match save_config(ctx, "ajustes", edit).await {
+                Ok(()) => Response::msg("Ajustes guardados"),
+                Err(e) => Response::err(format!("{e:#}")),
+            }
+        }
         Request::ListEvents => Response::Events {
             events: ctx.lock().events.active().to_vec(),
         },
@@ -793,6 +819,18 @@ async fn save_list<T: serde::Serialize + Send + 'static>(
     key: &'static str,
     items: Vec<T>,
 ) -> anyhow::Result<()> {
+    save_config(ctx, key, move |text| {
+        lumina_core::config::replace_list(text, key, &items)
+    })
+    .await
+}
+
+/// Cambia `config.toml` con `edit` (con copia `.bak`) y aplica el resultado.
+async fn save_config(
+    ctx: &Arc<Ctx>,
+    what: &'static str,
+    edit: impl FnOnce(&str) -> anyhow::Result<(String, Config)> + Send + 'static,
+) -> anyhow::Result<()> {
     let path = Config::path();
     let next = tokio::task::spawn_blocking(move || -> anyhow::Result<Config> {
         let text = match std::fs::read_to_string(&path) {
@@ -800,13 +838,13 @@ async fn save_list<T: serde::Serialize + Send + 'static>(
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
             Err(e) => return Err(e.into()),
         };
-        let (out, cfg) = lumina_core::config::replace_list(&text, key, &items)?;
+        let (out, cfg) = edit(&text)?;
         lumina_core::write_atomic_with_backup(&path, &out)?;
         Ok(cfg)
     })
     .await??;
     apply_shared_config(&mut ctx.lock(), next);
-    tracing::info!("[config] {key} guardado desde la interfaz");
+    tracing::info!("[config] {what} guardado desde la interfaz");
     ctx.effect_changed.notify_one();
     ctx.bump();
     Ok(())

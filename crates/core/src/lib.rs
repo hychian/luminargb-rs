@@ -20,6 +20,7 @@ pub mod rules;
 pub mod scene;
 pub mod sensors;
 pub mod services;
+pub mod settings;
 
 pub use color::Rgb;
 
