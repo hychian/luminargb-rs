@@ -406,6 +406,43 @@ pub fn validate_rules(rules: &[Rule]) -> Result<()> {
     Ok(())
 }
 
+/// Comprobaciones adicionales de una condición (sin bloquear el arranque): días de la
+/// semana, porcentajes y duraciones fuera de rango y combinadores vacíos.
+fn check_trigger_warnings(t: &Trigger) -> std::result::Result<(), String> {
+    match t {
+        Trigger::Weekdays(days) if days.is_empty() => {
+            Err("elige al menos un día de la semana (1–7)".into())
+        }
+        Trigger::Weekdays(days) if days.iter().any(|&d| !(1..=7).contains(&d)) => {
+            Err("los días de la semana deben estar entre 1 y 7".into())
+        }
+        Trigger::CpuLoadAbove { percent, .. } if *percent > 100 => Err(format!(
+            "el porcentaje de carga ({percent}) debe estar entre 0 y 100"
+        )),
+        Trigger::CpuLoadAbove { for_s, .. } if *for_s < 1 => {
+            Err("la duración de carga debe ser de al menos 1 s".into())
+        }
+        Trigger::All(ts) if ts.is_empty() => Err("All no puede estar vacío".into()),
+        Trigger::Any(ts) if ts.is_empty() => Err("Any no puede estar vacío".into()),
+        Trigger::All(ts) | Trigger::Any(ts) => ts.iter().try_for_each(check_trigger_warnings),
+        Trigger::Not(sub) => check_trigger_warnings(sub),
+        _ => Ok(()),
+    }
+}
+
+/// Avisos de reglas que pasan la sintaxis básica pero tienen condiciones imposibles o vacías.
+pub fn rule_warnings(rules: &[Rule]) -> Vec<String> {
+    rules
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, rule)| {
+            check_trigger_warnings(&rule.when)
+                .err()
+                .map(|e| format!("rules[{idx}].when: {e}"))
+        })
+        .collect()
+}
+
 /// La escena que deja los LEDs apagados (lo que hace «Apagar LEDs»).
 pub const OFF_SCENE: &str = "Stealth Night";
 
@@ -497,7 +534,9 @@ impl RuleEngine {
     fn tick_timers(&mut self, rules: &[Rule], inputs: &RuleInputs, now: f64) {
         self.timers.resize_with(rules.len(), Timer::default);
         for (rule, t) in rules.iter().zip(&mut self.timers) {
-            let m = rule.enabled && trigger_matches(&rule.when, inputs);
+            let m = rule.enabled
+                && check_trigger_warnings(&rule.when).is_ok()
+                && trigger_matches(&rule.when, inputs);
             t.matched = m;
             if !rule.enabled {
                 *t = Timer::default();
@@ -1643,5 +1682,127 @@ mod tests {
             .map(|p| p.name)
             .collect();
         assert!(rules.iter().all(|r| names.contains(&r.scene)), "{names:?}");
+        assert!(rule_warnings(&rules).is_empty());
+    }
+
+    #[test]
+    fn rule_warnings_checks_cases_and_valid_boundaries() {
+        let mk = |when| Rule {
+            when,
+            scene: "X".into(),
+            ..Default::default()
+        };
+        let invalid = [
+            Trigger::Weekdays(vec![]),
+            Trigger::Weekdays(vec![0]),
+            Trigger::Weekdays(vec![8]),
+            Trigger::Weekdays(vec![1, 8]),
+            Trigger::CpuLoadAbove {
+                percent: 101,
+                for_s: 1,
+            },
+            Trigger::CpuLoadAbove {
+                percent: 80,
+                for_s: 0,
+            },
+            Trigger::All(vec![]),
+            Trigger::Any(vec![]),
+            Trigger::All(vec![Trigger::ScreenOff, Trigger::Any(vec![])]),
+            Trigger::Any(vec![Trigger::ScreenOff, Trigger::Weekdays(vec![])]),
+            Trigger::Not(Box::new(Trigger::All(vec![]))),
+            Trigger::Not(Box::new(Trigger::Weekdays(vec![9]))),
+        ];
+        for t in invalid {
+            let rules = [mk(Trigger::ScreenOff), mk(Trigger::OutgaugeActive), mk(t)];
+            // `validate_rules` sigue aceptándolas para no impedir el arranque.
+            validate_rules(&rules).unwrap();
+            let w = rule_warnings(&rules);
+            assert_eq!(w.len(), 1, "esperaba 1 aviso: {w:?}");
+            assert!(w[0].starts_with("rules[2].when:"), "{w:?}");
+        }
+
+        let valid = [
+            Trigger::Weekdays(vec![1]),
+            Trigger::Weekdays(vec![7]),
+            Trigger::Weekdays(vec![1, 2, 3, 4, 5, 6, 7]),
+            Trigger::CpuLoadAbove {
+                percent: 0,
+                for_s: 1,
+            },
+            Trigger::CpuLoadAbove {
+                percent: 100,
+                for_s: 1,
+            },
+            Trigger::CpuLoadAbove {
+                percent: 100,
+                for_s: LOAD_WINDOW_S,
+            },
+            Trigger::All(vec![Trigger::ScreenOff]),
+            Trigger::Any(vec![Trigger::ScreenOff]),
+            Trigger::Not(Box::new(Trigger::Weekdays(vec![6, 7]))),
+        ];
+        let rules: Vec<Rule> = valid.into_iter().map(mk).collect();
+        validate_rules(&rules).unwrap();
+        assert!(rule_warnings(&rules).is_empty());
+    }
+
+    #[test]
+    fn invalid_rule_never_matches_inside_not() {
+        let inputs = RuleInputs {
+            screen_off: true,
+            weekday: 1,
+            cpu_load_recent: vec![10; 10],
+            ..Default::default()
+        };
+        // `trigger_matches` directo no cambia (`Not(Any([]))` y `All([])` devuelven true).
+        let not_empty_any = Trigger::Not(Box::new(Trigger::Any(vec![])));
+        assert!(trigger_matches(&not_empty_any, &inputs));
+        assert!(trigger_matches(&Trigger::All(vec![]), &inputs));
+
+        let rules = [
+            Rule {
+                when: not_empty_any,
+                scene: "N1".into(),
+                ..Default::default()
+            },
+            Rule {
+                when: Trigger::Not(Box::new(Trigger::Weekdays(vec![8]))),
+                scene: "N2".into(),
+                ..Default::default()
+            },
+            Rule {
+                when: Trigger::Not(Box::new(Trigger::CpuLoadAbove {
+                    percent: 101,
+                    for_s: 1,
+                })),
+                scene: "N3".into(),
+                ..Default::default()
+            },
+            Rule {
+                when: Trigger::Not(Box::new(Trigger::CpuLoadAbove {
+                    percent: 80,
+                    for_s: 0,
+                })),
+                scene: "N4".into(),
+                ..Default::default()
+            },
+            Rule {
+                when: Trigger::All(vec![]),
+                scene: "N5".into(),
+                ..Default::default()
+            },
+            Rule {
+                when: Trigger::Any(vec![Trigger::ScreenOff, Trigger::Weekdays(vec![])]),
+                scene: "N6".into(),
+                ..Default::default()
+            },
+        ];
+
+        let mut engine = RuleEngine::new();
+        assert!(engine.step(&rules, &inputs, &cur("Base"), 0.0).is_empty());
+        assert_eq!(engine.active_rule(), None);
+        let states = engine.states(&rules, 0.0);
+        assert!(states.iter().all(|s| !s.matches && !s.active && !s.winner));
+        assert_eq!(engine.evaluate(&rules, &inputs, "Base"), None);
     }
 }

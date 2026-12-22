@@ -25,7 +25,7 @@ use lumina_core::Rgb;
 use lumina_core::audio_source::AudioSource;
 use lumina_core::config::{Config, SavedState, config_dir};
 use lumina_core::effects::{AudioLevels, DeviceLayout, EffectConfig, EffectKind, Telemetry};
-use lumina_core::events::{EventKind, EventManager, EventState, EventUpdate};
+use lumina_core::events::{ActiveEvent, EventKind, EventManager, EventState, EventUpdate};
 use lumina_core::ipc::{DeviceFrame, GuiMode, Request, Response, Snapshot};
 use lumina_core::power::PowerStatus;
 use lumina_core::profiles::ProfileStore;
@@ -147,6 +147,39 @@ impl Shared {
     }
 }
 
+/// Compara dos eventos activos ignorando cuándo se renovaron (`updated`).
+fn same_visible_event(a: &ActiveEvent, b: &ActiveEvent) -> bool {
+    let ActiveEvent {
+        kind: ak,
+        id: ai,
+        progress: ap,
+        label: al,
+        started: as_,
+        updated: _,
+        test: at,
+    } = a;
+    let ActiveEvent {
+        kind: bk,
+        id: bi,
+        progress: bp,
+        label: bl,
+        started: bs,
+        updated: _,
+        test: bt,
+    } = b;
+    ak == bk && ai == bi && ap == bp && al == bl && as_ == bs && at == bt
+}
+
+/// ¿Hubo destello o cambió algo visible en la lista de eventos activos?
+fn event_changed(before: &[ActiveEvent], after: &[ActiveEvent], flashed: bool) -> bool {
+    flashed
+        || before.len() != after.len()
+        || before
+            .iter()
+            .zip(after)
+            .any(|(a, b)| !same_visible_event(a, b))
+}
+
 impl Ctx {
     pub fn lock(&self) -> MutexGuard<'_, Shared> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
@@ -157,14 +190,14 @@ impl Ctx {
         self.started.elapsed().as_secs_f64()
     }
 
-    /// Aplica la noticia de un evento: el motor repinta y, si termina con aviso, destella.
+    /// Aplica la noticia de un evento: si cambia algo visible o hay destello, repinta y avisa.
     pub fn event(&self, u: EventUpdate) {
         let now = self.now_secs();
-        let changed = {
+        let wakeup = {
             let mut s = self.lock();
             let before = s.events.active().to_vec();
             let kind_label = u.kind.label();
-            if let Some(f) = s.events.update(now, u) {
+            let flashed = if let Some(f) = s.events.update(now, u) {
                 s.scene_meta.push_flash(
                     f.color,
                     Some(kind_label.to_string()),
@@ -175,11 +208,14 @@ impl Ctx {
                     Instant::now() + Duration::from_millis(f.ms.into()),
                     Some(f.target),
                 ));
-            }
-            before != s.events.active()
+                true
+            } else {
+                false
+            };
+            event_changed(&before, s.events.active(), flashed)
         };
-        self.effect_changed.notify_one();
-        if changed {
+        if wakeup {
+            self.effect_changed.notify_one();
             self.bump();
         }
     }
@@ -733,6 +769,23 @@ async fn handle_inner(ctx: &Arc<Ctx>, req: Request) -> Response {
     }
 }
 
+/// Recoge los avisos no bloqueantes de `cfg`, registra cada uno y los une con `"; "`.
+fn config_warnings(cfg: &Config) -> Option<String> {
+    let warnings = cfg.warnings();
+    for w in &warnings {
+        tracing::warn!("[config] {w}");
+    }
+    (!warnings.is_empty()).then(|| warnings.join("; "))
+}
+
+/// Aplica `next` al estado compartido y actualiza `config_error` con sus avisos.
+fn apply_shared_config(s: &mut Shared, next: Config) {
+    let config_error = config_warnings(&next);
+    s.events.set_configs(next.events.clone());
+    s.cfg = next;
+    s.config_error = config_error;
+}
+
 /// Sustituye `events` o `rules` en `config.toml` (sin tocar lo demás, con copia `.bak`) y
 /// aplica la configuración nueva. Si el resultado no es válido, no se escribe nada.
 async fn save_list<T: serde::Serialize + Send + 'static>(
@@ -752,12 +805,7 @@ async fn save_list<T: serde::Serialize + Send + 'static>(
         Ok(cfg)
     })
     .await??;
-    {
-        let mut s = ctx.lock();
-        s.events.set_configs(next.events.clone());
-        s.cfg = next;
-        s.config_error = None;
-    }
+    apply_shared_config(&mut ctx.lock(), next);
     tracing::info!("[config] {key} guardado desde la interfaz");
     ctx.effect_changed.notify_one();
     ctx.bump();
@@ -813,12 +861,7 @@ async fn config_watcher(ctx: Arc<Ctx>) {
         let (next, err) = lumina_core::config::reload(&prev, &text);
         match err {
             None => {
-                {
-                    let mut s = ctx.lock();
-                    s.events.set_configs(next.events.clone());
-                    s.cfg = next;
-                    s.config_error = None;
-                }
+                apply_shared_config(&mut ctx.lock(), next);
                 tracing::info!("[config] configuración recargada");
                 ctx.effect_changed.notify_one();
                 ctx.bump();
@@ -873,6 +916,7 @@ pub async fn run() -> Result<()> {
     let dir = config_dir();
     let cfg = Config::load_or_create(&Config::path())
         .with_context(|| format!("config inválida en {}", Config::path().display()))?;
+    let config_error = config_warnings(&cfg);
     let profiles = ProfileStore::load(&dir.join("profiles.toml"));
     let saved = SavedState::load(&dir);
     let cfg_events = cfg.events.clone();
@@ -892,7 +936,7 @@ pub async fn run() -> Result<()> {
     let ctx = Arc::new(Ctx {
         state: Mutex::new(Shared {
             cfg,
-            config_error: None,
+            config_error,
             profiles,
             effect: saved.effect.normalized(),
             layers: saved.layers,
@@ -999,6 +1043,7 @@ pub async fn run() -> Result<()> {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
     use lumina_core::events::EventConfig;
@@ -1139,5 +1184,164 @@ mod tests {
             now,
         );
         assert!(s.any_effect_uses(EffectKind::needs_telemetry));
+    }
+
+    fn apply_and_check(mgr: &mut EventManager, now: f64, u: EventUpdate) -> bool {
+        let before = mgr.active().to_vec();
+        let flashed = mgr.update(now, u).is_some();
+        event_changed(&before, mgr.active(), flashed)
+    }
+
+    #[test]
+    fn unchanged_running_event_skips_wakeup() {
+        let mut mgr = EventManager::new(lumina_core::events::default_events());
+        let android = EventUpdate {
+            kind: EventKind::Android,
+            id: "usb".into(),
+            progress: None,
+            state: EventState::Running,
+            label: "Galaxy Tab S9+".into(),
+            test: false,
+        };
+        // Alta: sí despierta.
+        assert!(apply_and_check(&mut mgr, 1.0, android.clone()));
+        // Renovación idéntica: solo cambia `updated` → no despierta ni avisa.
+        assert!(!apply_and_check(&mut mgr, 4.0, android.clone()));
+        assert_eq!(mgr.active()[0].updated, 4.0);
+        // Cambio de etiqueta → sí.
+        assert!(apply_and_check(
+            &mut mgr,
+            5.0,
+            EventUpdate {
+                label: "Otro".into(),
+                ..android.clone()
+            }
+        ));
+        // Baja (OnEnd::Restore, sin destello) → sí.
+        assert!(apply_and_check(
+            &mut mgr,
+            6.0,
+            EventUpdate {
+                state: EventState::Done,
+                ..android
+            }
+        ));
+        assert!(mgr.active().is_empty());
+
+        // Progreso y estado (`test` y `Done` con destello).
+        let build = EventUpdate {
+            kind: EventKind::Build,
+            id: "k".into(),
+            progress: Some(0.25),
+            state: EventState::Running,
+            label: "CC".into(),
+            test: false,
+        };
+        assert!(apply_and_check(&mut mgr, 10.0, build.clone()));
+        assert!(!apply_and_check(&mut mgr, 13.0, build.clone()));
+        // Cambio de progreso → sí.
+        assert!(apply_and_check(
+            &mut mgr,
+            14.0,
+            EventUpdate {
+                progress: Some(0.5),
+                ..build.clone()
+            }
+        ));
+        // Cambio de estado (`test: true`) → sí.
+        assert!(apply_and_check(
+            &mut mgr,
+            15.0,
+            EventUpdate {
+                progress: Some(0.5),
+                test: true,
+                ..build.clone()
+            }
+        ));
+        // Termina (`Done` sin destello por `test: true`, pero sale de activos) → sí.
+        assert!(apply_and_check(
+            &mut mgr,
+            16.0,
+            EventUpdate {
+                state: EventState::Done,
+                test: true,
+                ..build.clone()
+            }
+        ));
+        // Destello directo sin evento previo activo → sí.
+        assert!(apply_and_check(
+            &mut mgr,
+            17.0,
+            EventUpdate {
+                state: EventState::Done,
+                ..build
+            }
+        ));
+    }
+
+    #[test]
+    fn renewed_event_does_not_expire() {
+        let mut cfgs = lumina_core::events::default_events();
+        for c in &mut cfgs {
+            if c.kind == EventKind::Android {
+                c.timeout_s = 10;
+            }
+        }
+        let mut mgr = EventManager::new(cfgs);
+        let android = EventUpdate {
+            kind: EventKind::Android,
+            id: "usb".into(),
+            progress: None,
+            state: EventState::Running,
+            label: "Tab".into(),
+            test: false,
+        };
+        assert!(apply_and_check(&mut mgr, 0.0, android.clone()));
+        // Renovación a los 6 s: no despierta al motor, pero refresca `updated`.
+        assert!(!apply_and_check(&mut mgr, 6.0, android));
+        assert!(mgr.expire(12.0).is_empty());
+        assert_eq!(mgr.active().len(), 1);
+        assert_eq!(mgr.active()[0].updated, 6.0);
+        // Sin más renovaciones, caduca 10 s después de la última (a los 16 s).
+        assert_eq!(mgr.expire(16.0).len(), 1);
+        assert!(mgr.active().is_empty());
+    }
+
+    #[test]
+    fn startup_with_bad_rule_still_loads() {
+        let dir = std::env::temp_dir().join(format!("lumina-startup-warn-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        let raw = r#"
+[layout."mat:0"]
+sides = [0, 0, 0, 0]
+
+[[rules]]
+scene = "Noche"
+[rules.when]
+kind = "weekdays"
+value = []
+"#;
+        std::fs::write(&path, raw).unwrap();
+
+        let cfg = Config::load_or_create(&path).unwrap();
+        let startup_err = config_warnings(&cfg).unwrap();
+        assert!(startup_err.contains("rules[0].when:"), "{startup_err}");
+        assert!(startup_err.contains("layout.\"mat:0\":"), "{startup_err}");
+        assert!(startup_err.contains("; "), "{startup_err}");
+
+        // También al recargar y al aplicar `save_list`: mantiene avisos y limpia si se corrigen.
+        let mut s = test_shared();
+        let (reloaded, err) = lumina_core::config::reload(&s.cfg, raw);
+        assert!(err.is_none());
+        apply_shared_config(&mut s, reloaded);
+        assert_eq!(s.config_error.as_deref(), Some(startup_err.as_str()));
+        assert_eq!(s.cfg.rules.len(), 1);
+
+        apply_shared_config(&mut s, Config::default());
+        assert_eq!(s.config_error, None);
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

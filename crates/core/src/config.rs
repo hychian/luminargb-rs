@@ -265,6 +265,23 @@ impl LedLayout {
         }
         Ok(())
     }
+
+    /// Comprobaciones estáticas cuando hay `sides` (sin conocer aún los LEDs del dispositivo).
+    pub fn warning(&self, id: &str) -> Option<String> {
+        let sides = self.sides?;
+        let sum = sides.iter().copied().fold(0u128, |a, x| a + x as u128);
+        if sum == 0 {
+            return Some(format!("layout.\"{id}\": los lados suman 0"));
+        }
+        if (self.start as u128) >= sum {
+            return Some(format!(
+                "layout.\"{id}\": start {} fuera de 0–{}",
+                self.start,
+                sum - 1
+            ));
+        }
+        None
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -366,6 +383,17 @@ impl Config {
         Ok(())
     }
 
+    /// Avisos no bloqueantes (reglas sin efecto y diseños de LEDs imposibles): no impiden arrancar.
+    pub fn warnings(&self) -> Vec<String> {
+        let mut out = crate::rules::rule_warnings(&self.rules);
+        for (id, layout) in &self.layout {
+            if let Some(w) = layout.warning(id) {
+                out.push(w);
+            }
+        }
+        out
+    }
+
     fn from_toml_str(s: &str) -> Result<Self> {
         let cfg: Self = toml::from_str(s)?;
         cfg.validate()?;
@@ -445,6 +473,12 @@ pub fn replace_list<T: Serialize>(text: &str, key: &str, items: &[T]) -> Result<
         out
     };
     let cfg = Config::from_toml_str(&out)?;
+    if key == "rules" {
+        let warnings = crate::rules::rule_warnings(&cfg.rules);
+        if !warnings.is_empty() {
+            bail!("{}", warnings.join("; "));
+        }
+    }
     Ok((out, cfg))
 }
 
@@ -893,5 +927,95 @@ ssh_user = "hychian"
         let mut rules = crate::rules::default_rules();
         rules[0].scene = String::new();
         assert!(replace_list("", "rules", &rules).is_err());
+    }
+
+    #[test]
+    fn default_config_has_no_warnings() {
+        assert!(Config::default().warnings().is_empty());
+    }
+
+    #[test]
+    fn layout_warnings_check_sides_and_start() {
+        let check = |start, sides| {
+            let mut cfg = Config::default();
+            cfg.layout.insert(
+                "mat:0".into(),
+                LedLayout {
+                    start,
+                    reverse: false,
+                    sides,
+                },
+            );
+            cfg.validate().unwrap();
+            cfg.warnings()
+        };
+
+        // Casos no válidos.
+        assert_eq!(check(0, Some([0, 0, 0, 0])).len(), 1);
+        assert!(check(5, Some([0, 0, 0, 0]))[0].contains("layout.\"mat:0\""));
+        assert!(check(19, Some([6, 3, 6, 4]))[0].contains("layout.\"mat:0\""));
+        assert!(check(1, Some([1, 0, 0, 0]))[0].contains("layout.\"mat:0\""));
+
+        // Límites válidos.
+        assert!(check(18, Some([6, 3, 6, 4])).is_empty());
+        assert!(check(0, Some([1, 0, 0, 0])).is_empty());
+        assert!(check(10, None).is_empty());
+    }
+
+    #[test]
+    fn saving_bad_rule_is_rejected() {
+        use crate::rules::{Rule, Trigger};
+        let bad_triggers = [
+            Trigger::Weekdays(vec![]),
+            Trigger::Weekdays(vec![0]),
+            Trigger::Weekdays(vec![8]),
+            Trigger::CpuLoadAbove {
+                percent: 101,
+                for_s: 1,
+            },
+            Trigger::CpuLoadAbove {
+                percent: 50,
+                for_s: 0,
+            },
+            Trigger::All(vec![]),
+            Trigger::Any(vec![]),
+            Trigger::Not(Box::new(Trigger::Any(vec![]))),
+        ];
+        for when in bad_triggers {
+            let rules = vec![Rule {
+                when,
+                scene: "Noche".into(),
+                ..Default::default()
+            }];
+            let err = replace_list("", "rules", &rules).unwrap_err().to_string();
+            assert!(err.contains("rules[0].when:"), "error: {err}");
+        }
+
+        // Un `layout` previo con aviso no bloquea guardar reglas válidas.
+        let with_bad_layout = "[layout.\"mat:0\"]\nsides = [0, 0, 0, 0]\n";
+        let valid_rules = crate::rules::default_rules();
+        let (_, cfg) = replace_list(with_bad_layout, "rules", &valid_rules).unwrap();
+        assert_eq!(cfg.warnings().len(), 1);
+    }
+
+    #[test]
+    fn saving_events_ignores_old_bad_rule() {
+        let bad_toml = r#"
+[layout."mat:0"]
+sides = [0, 0, 0, 0]
+
+[[rules]]
+scene = "Noche"
+[rules.when]
+kind = "weekdays"
+value = []
+"#;
+        let events = crate::events::default_events();
+        let (out, cfg) = replace_list(bad_toml, "events", &events).unwrap();
+        assert!(out.contains("[[events]]"));
+        let warnings = cfg.warnings();
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(warnings[0].starts_with("rules[0].when:"));
+        assert!(warnings[1].starts_with("layout.\"mat:0\":"));
     }
 }
