@@ -18,8 +18,8 @@ fn speed_frac(speed: u8) -> f64 {
 /// Estrellas suaves: cada LED tiene su propio periodo y fase, subiendo y bajando suavemente
 /// entre `primary` y `secondary` sobre un fondo `primary` tenue.
 ///
-/// En teclado y RAM son más densas arriba (`spot.y` alto, respeta `led0_top`). Como mucho un
-/// tercio de los LEDs encendidos a la vez.
+/// En teclado y RAM son más densas arriba (`spot.y` alto, respeta `led0_top`). Cada una luce
+/// un cuarto de su periodo, así que de media hay menos de un tercio encendidas.
 pub(super) fn stars(cfg: &EffectConfig, dev: &DeviceLayout, t: f64) -> Vec<Rgb> {
     let placement = geom::place(cfg, dev);
     let n = dev.leds;
@@ -32,13 +32,14 @@ pub(super) fn stars(cfg: &EffectConfig, dev: &DeviceLayout, t: f64) -> Vec<Rgb> 
     let br = i32::from(cfg.brightness);
     let is_vertical = !matches!(placement.shape, Shape::Strip);
 
-    // Calculamos primero la intensidad de cada LED y garantizamos que nunca supere 1/3 activos.
-    let mut stars_out: Vec<Option<(f64, Rgb)>> = placement
+    placement
         .spots
         .iter()
         .enumerate()
         .map(|(i, spot)| {
-            let spot = (*spot)?;
+            let Some(spot) = spot else {
+                return Rgb::BLACK;
+            };
             let seed = (dev.index as u64)
                 .wrapping_mul(10_007)
                 .wrapping_add(i as u64);
@@ -56,34 +57,14 @@ pub(super) fn stars(cfg: &EffectConfig, dev: &DeviceLayout, t: f64) -> Vec<Rgb> 
             };
             let duty = 0.24;
             if hash01(seed, cycle ^ 0x33) > chance || u >= duty {
-                return Some((0.0, bg));
+                return bg.with_brightness(br);
             }
             // Envolvente C¹ de campana: 0 → 1 → 0 suave sin saltos al nacer/morir.
             let env = 0.5 - 0.5 * (TAU * (u / duty)).cos();
             let mix = 0.15 + 0.85 * hash01(seed, cycle ^ 0x44);
             let color = cfg.primary.lerp(cfg.secondary, mix);
-            Some((env, bg.lerp(color, env)))
+            bg.lerp(color, env).with_brightness(br)
         })
-        .collect();
-
-    // Tope estricto de 1/3 de LEDs mapeados encendidos a la vez (para tamaños pequeños o rachas).
-    let mapped = stars_out.iter().filter(|s| s.is_some()).count();
-    let max_lit = mapped / 3;
-    let mut active: Vec<(usize, f64)> = stars_out
-        .iter()
-        .enumerate()
-        .filter_map(|(i, s)| s.and_then(|(env, _)| (env > 0.02).then_some((i, env))))
-        .collect();
-    if active.len() > max_lit {
-        active.sort_by(|a, b| b.1.total_cmp(&a.1));
-        for &(idx, _) in &active[max_lit..] {
-            stars_out[idx] = Some((0.0, bg));
-        }
-    }
-
-    stars_out
-        .into_iter()
-        .map(|s| s.map_or(Rgb::BLACK, |(_, c)| c.with_brightness(br)))
         .collect()
 }
 

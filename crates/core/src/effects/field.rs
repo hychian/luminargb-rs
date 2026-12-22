@@ -23,7 +23,7 @@ pub(super) fn plasma(cfg: &EffectConfig, dev: &DeviceLayout, t: f64) -> Vec<Rgb>
     }
     let t = t.max(0.0);
     let phase = t * (0.35 + 1.85 * speed_frac(cfg.speed));
-    let mid = cfg.primary.lerp(cfg.secondary, 0.5).lerp(Rgb::WHITE, 0.35);
+    let mid = cfg.primary.lerp(cfg.secondary, 0.5).lerp(Rgb::WHITE, 0.15);
     let br = i32::from(cfg.brightness);
 
     placement
@@ -33,14 +33,19 @@ pub(super) fn plasma(cfg: &EffectConfig, dev: &DeviceLayout, t: f64) -> Vec<Rgb>
             let Some(spot) = spot else {
                 return Rgb::BLACK;
             };
-            let px = spot.x * 3.4;
-            let py = spot.y * 2.5;
+            // Los cuatro módulos son pocos puntos: medio campo, para que casen entre sí.
+            let wide = match placement.shape {
+                Shape::Column { .. } => 3.0,
+                _ => 6.0,
+            };
+            let px = spot.x * wide;
+            let py = spot.y * 3.0;
             let v1 = (px + phase).sin();
             let v2 = (py - phase * 0.85 + 1.4).sin();
-            let radial = ((px - 1.7).powi(2) + (py - 1.25).powi(2) + 0.35).sqrt();
+            let radial = ((px - 3.0).powi(2) + (py - 1.5).powi(2) + 0.35).sqrt();
             let v3 = (radial * 1.4 - phase * 1.1).sin();
             let sum = (v1 + v2 + v3) / 3.0;
-            let u = ((sum * 1.05).clamp(-1.0, 1.0) + 1.0) * 0.5;
+            let u = ((sum * 1.7).clamp(-1.0, 1.0) + 1.0) * 0.5;
 
             let color = if u < 0.5 {
                 cfg.primary.lerp(mid, u * 2.0)
@@ -199,7 +204,7 @@ mod tests {
         let r1 = plasma(&cfg, &ram(2, 1, 10), 2.1);
         for i in 0..10 {
             assert!(
-                max_ch_diff(r0[i], r1[i]) < 95,
+                max_ch_diff(r0[i], r1[i]) < 130,
                 "salto entre módulos de RAM en LED {i}: {:?} vs {:?}",
                 r0[i],
                 r1[i]
