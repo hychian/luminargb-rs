@@ -34,6 +34,15 @@ pub struct Profile {
     pub transition_ms: u32,
 }
 
+impl Profile {
+    /// Algún efecto es de una versión más nueva.
+    pub fn uses_unknown(&self) -> bool {
+        std::iter::once(&self.effect)
+            .chain(self.layers.iter().map(|l| &l.effect))
+            .any(|e| e.kind == EffectKind::Unknown)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ProfileInfo {
     pub profile: Profile,
@@ -236,6 +245,7 @@ impl ProfileStore {
         }
     }
 
+    /// Escenas de fábrica y del usuario.
     pub fn list(&self) -> Vec<ProfileInfo> {
         self.builtin
             .iter()
@@ -275,6 +285,9 @@ impl ProfileStore {
                 profile.name
             );
         }
+        if profile.uses_unknown() {
+            bail!("la escena usa un efecto que esta versión no conoce");
+        }
         profile.effect = profile.effect.normalized();
         for layer in &mut profile.layers {
             layer.effect = layer.effect.normalized();
@@ -304,6 +317,13 @@ impl ProfileStore {
     }
 
     fn write(&self) -> Result<()> {
+        // Reescribir el archivo perdería el efecto que no se conoce.
+        if let Some(p) = self.custom.iter().find(|p| p.uses_unknown()) {
+            bail!(
+                "«{}» usa un efecto de una versión más nueva: actualiza LuminaRGB para guardar",
+                p.name
+            );
+        }
         let file = ProfilesFile {
             profiles: self.custom.clone(),
         };
@@ -316,6 +336,22 @@ impl ProfileStore {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn newer_effects_are_not_lost_on_save() {
+        let dir = std::env::temp_dir().join(format!("lumina-newer-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("profiles.toml");
+        let text = "[[profile]]\nname = \"Futura\"\n[profile.effect]\nkind = \"del_futuro\"\n";
+        std::fs::write(&path, text).unwrap();
+        let mut store = ProfileStore::load(&path);
+        assert!(store.get("Futura").unwrap().uses_unknown());
+        let mut mine = store.get("Fuego").unwrap().clone();
+        mine.name = "Mía".into();
+        assert!(store.save(mine).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        std::fs::remove_dir_all(&dir).ok();
+    }
 
     #[test]
     fn custom_cannot_shadow_or_delete_builtin() {

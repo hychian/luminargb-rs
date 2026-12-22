@@ -8,7 +8,12 @@ use serde::{Deserialize, Serialize};
 use crate::color::{Rgb, kelvin_to_rgb, thermal_color};
 use crate::outgauge::CarState;
 
+mod catalog;
 mod fx2;
+#[allow(dead_code)] // hasta que lo usen los lotes A–E
+mod geom;
+
+pub use catalog::{AudioControls, EffectCategory, EffectControls};
 
 pub const DEFAULT_PRIMARY: Rgb = Rgb::new(0, 240, 255);
 pub const DEFAULT_SECONDARY: Rgb = Rgb::new(255, 0, 85);
@@ -36,10 +41,30 @@ pub enum EffectKind {
     Fire,
     Rain,
     Progress,
+    Comet,
+    Scanner,
+    Waves,
+    Gradient,
+    Stars,
+    Snow,
+    Candle,
+    Heartbeat,
+    Plasma,
+    Ripple,
+    AudioRipple,
+    AudioVu,
+    Gauges,
+    Strobe,
+    Siren,
+    Glitch,
+    AudioStrobe,
+    /// Efecto de una versión más nueva: se dibuja apagado y no se puede guardar.
+    #[serde(other)]
+    Unknown,
 }
 
 impl EffectKind {
-    pub const ALL: [EffectKind; 18] = [
+    pub const ALL: [EffectKind; 35] = [
         EffectKind::Static,
         EffectKind::Off,
         EffectKind::Breathe,
@@ -58,6 +83,23 @@ impl EffectKind {
         EffectKind::Fire,
         EffectKind::Rain,
         EffectKind::Progress,
+        EffectKind::Comet,
+        EffectKind::Scanner,
+        EffectKind::Waves,
+        EffectKind::Gradient,
+        EffectKind::Stars,
+        EffectKind::Snow,
+        EffectKind::Candle,
+        EffectKind::Heartbeat,
+        EffectKind::Plasma,
+        EffectKind::Ripple,
+        EffectKind::AudioRipple,
+        EffectKind::AudioVu,
+        EffectKind::Gauges,
+        EffectKind::Strobe,
+        EffectKind::Siren,
+        EffectKind::Glitch,
+        EffectKind::AudioStrobe,
     ];
 
     pub fn label(self) -> &'static str {
@@ -80,6 +122,24 @@ impl EffectKind {
             EffectKind::Fire => "Fuego",
             EffectKind::Rain => "Lluvia digital",
             EffectKind::Progress => "Progreso",
+            EffectKind::Comet => "Cometa",
+            EffectKind::Scanner => "Escáner",
+            EffectKind::Waves => "Olas",
+            EffectKind::Gradient => "Degradado",
+            EffectKind::Stars => "Estrellas",
+            EffectKind::Snow => "Nieve",
+            EffectKind::Candle => "Vela",
+            EffectKind::Heartbeat => "Latido",
+            EffectKind::Plasma => "Plasma",
+            EffectKind::Ripple => "Ondas",
+            EffectKind::AudioRipple => "Audio · ondas",
+            EffectKind::AudioVu => "Audio · vúmetro",
+            EffectKind::Gauges => "Medidores",
+            EffectKind::Strobe => "Estrobo",
+            EffectKind::Siren => "Sirena",
+            EffectKind::Glitch => "Interferencia",
+            EffectKind::AudioStrobe => "Audio · estrobo",
+            EffectKind::Unknown => "Efecto no disponible",
         }
     }
 
@@ -104,13 +164,36 @@ impl EffectKind {
             EffectKind::Fire => "tools-media-optical-burn",
             EffectKind::Rain => "weather-showers",
             EffectKind::Progress => "chronometer",
+            EffectKind::Comet => "draw-arrow-forward",
+            EffectKind::Scanner => "view-refresh",
+            EffectKind::Waves => "weather-windy",
+            EffectKind::Gradient => "color-gradient",
+            EffectKind::Stars => "weather-clear-night",
+            EffectKind::Snow => "weather-snow",
+            EffectKind::Candle => "temperature-warm",
+            EffectKind::Heartbeat => "emblem-favorite",
+            EffectKind::Plasma => "color-management",
+            EffectKind::Ripple => "draw-circle",
+            EffectKind::AudioRipple => "audio-volume-medium",
+            EffectKind::AudioVu => "audio-card",
+            EffectKind::Gauges => "utilities-system-monitor",
+            EffectKind::Strobe => "flash",
+            EffectKind::Siren => "emblem-warning",
+            EffectKind::Glitch => "edit-bomb",
+            EffectKind::AudioStrobe => "media-playback-start",
+            EffectKind::Unknown => "dialog-question",
         }
     }
 
     pub fn needs_audio(self) -> bool {
         matches!(
             self,
-            EffectKind::AudioSpectrum | EffectKind::AudioPulse | EffectKind::AudioEqualizer
+            EffectKind::AudioSpectrum
+                | EffectKind::AudioPulse
+                | EffectKind::AudioEqualizer
+                | EffectKind::AudioRipple
+                | EffectKind::AudioVu
+                | EffectKind::AudioStrobe
         )
     }
 
@@ -120,14 +203,17 @@ impl EffectKind {
     }
 
     pub fn needs_telemetry(self) -> bool {
-        matches!(self, EffectKind::CoreMap | EffectKind::DualThermo)
+        matches!(
+            self,
+            EffectKind::CoreMap | EffectKind::DualThermo | EffectKind::Gauges
+        )
     }
 
     /// Efectos cuyo fotograma no cambia con el paso del tiempo.
     pub fn is_static(self) -> bool {
         matches!(
             self,
-            EffectKind::Static | EffectKind::Off | EffectKind::Progress
+            EffectKind::Static | EffectKind::Off | EffectKind::Progress | EffectKind::Unknown
         )
     }
 
@@ -137,16 +223,7 @@ impl EffectKind {
     }
 
     pub fn uses_secondary(self) -> bool {
-        !matches!(
-            self,
-            EffectKind::Static
-                | EffectKind::Off
-                | EffectKind::HyperRainbow
-                | EffectKind::LavaFlow
-                | EffectKind::DualThermo
-                | EffectKind::SolarCycle
-                | EffectKind::CoreMap
-        )
+        self.controls().secondary
     }
 }
 
@@ -248,6 +325,8 @@ pub fn frame_period(cfg: &EffectConfig, dev: DeviceKind, smbus_max_fps: f64) -> 
         1.0 / REACTIVE_FPS
     } else if kind.needs_telemetry() || kind == EffectKind::SolarCycle {
         SLOW_PERIOD_SECS
+    } else if kind.is_flashing() {
+        1.0 / REACTIVE_FPS
     } else {
         cfg.frame_interval()
     };
@@ -260,6 +339,9 @@ pub fn frame_period(cfg: &EffectConfig, dev: DeviceKind, smbus_max_fps: f64) -> 
 
 impl EffectConfig {
     pub fn normalized(mut self) -> Self {
+        if self.kind == EffectKind::Unknown {
+            self.kind = EffectKind::Off;
+        }
         self.speed = self.speed.clamp(1, 100);
         self.brightness = self.brightness.min(100);
         self.sensitivity = self.sensitivity.clamp(1, 100);
@@ -534,12 +616,14 @@ pub fn render_placed(cfg: &EffectConfig, dev: &DeviceLayout, t: f64, inputs: &In
     };
     let n = logical.len();
     // Los efectos que crecen desde el centro lo tienen en mitad del lado de abajo.
-    let centered = cfg.kind == EffectKind::Fire
-        || (cfg.audio.mirror
-            && matches!(
-                cfg.kind,
-                EffectKind::AudioSpectrum | EffectKind::AudioEqualizer
-            ));
+    let centered = matches!(
+        cfg.kind,
+        EffectKind::Fire | EffectKind::Ripple | EffectKind::AudioRipple
+    ) || (cfg.audio.mirror
+        && matches!(
+            cfg.kind,
+            EffectKind::AudioSpectrum | EffectKind::AudioEqualizer
+        ));
     let shift = match layout.side_ranges(n) {
         Some([bottom, ..]) if centered => n / 2 + n - bottom.len() / 2,
         _ => 0,
@@ -564,7 +648,7 @@ pub fn render_device(cfg: &EffectConfig, dev: &DeviceLayout, t: f64, inputs: &In
     let step = t.max(0.0) / cfg.frame_interval();
     match cfg.kind {
         EffectKind::Static => vec![cfg.primary.with_brightness(cfg.brightness as i32); n],
-        EffectKind::Off => vec![Rgb::BLACK; n],
+        EffectKind::Off | EffectKind::Unknown => vec![Rgb::BLACK; n],
         EffectKind::Breathe => breathe(cfg, n, step),
         EffectKind::HyperRainbow => hyper_rainbow(cfg, di, n, step),
         EffectKind::LavaFlow => lava_flow(cfg, di, n, step),
@@ -584,6 +668,18 @@ pub fn render_device(cfg: &EffectConfig, dev: &DeviceLayout, t: f64, inputs: &In
         EffectKind::Fire => fx2::fire(cfg, dev, t.max(0.0)),
         EffectKind::Rain => fx2::rain(cfg, dev, t.max(0.0)),
         EffectKind::Progress => progress(cfg, dev),
+        // Sin dibujar todavía (ver `tests::PENDING`): lote A, B, C, D y E del plan.
+        EffectKind::Comet | EffectKind::Scanner | EffectKind::Waves | EffectKind::Gradient => {
+            vec![Rgb::BLACK; n]
+        }
+        EffectKind::Stars | EffectKind::Snow | EffectKind::Candle | EffectKind::Heartbeat => {
+            vec![Rgb::BLACK; n]
+        }
+        EffectKind::Plasma | EffectKind::Ripple => vec![Rgb::BLACK; n],
+        EffectKind::AudioRipple | EffectKind::AudioVu | EffectKind::Gauges => vec![Rgb::BLACK; n],
+        EffectKind::Strobe | EffectKind::Siren | EffectKind::Glitch | EffectKind::AudioStrobe => {
+            vec![Rgb::BLACK; n]
+        }
     }
 }
 
@@ -2224,6 +2320,233 @@ mod tests {
             })
             .expect("debe haber un instante en que la gota caiga entre t y t + 0,05 s");
         assert!(head_idx(t + 0.05) < head_idx(t));
+    }
+
+    /// Efectos declarados que aún no se dibujan. Cada lote quita los suyos; al acabar, vacía.
+    const PENDING: &[EffectKind] = &[
+        EffectKind::Comet,
+        EffectKind::Scanner,
+        EffectKind::Waves,
+        EffectKind::Gradient,
+        EffectKind::Stars,
+        EffectKind::Snow,
+        EffectKind::Candle,
+        EffectKind::Heartbeat,
+        EffectKind::Plasma,
+        EffectKind::Ripple,
+        EffectKind::AudioRipple,
+        EffectKind::AudioVu,
+        EffectKind::Gauges,
+        EffectKind::Strobe,
+        EffectKind::Siren,
+        EffectKind::Glitch,
+        EffectKind::AudioStrobe,
+    ];
+
+    /// Los tipos de aparato que hay: teclado con matriz, un módulo de RAM, alfombrilla y placa.
+    fn sample_devices() -> Vec<DeviceLayout> {
+        let zone = |name: &str, leds| ZoneLayout {
+            name: name.into(),
+            leds,
+            keymap: None,
+        };
+        vec![
+            wide_keyboard(),
+            DeviceLayout {
+                index: 1,
+                kind: DeviceKind::Dram,
+                leds: 10,
+                kind_index: 1,
+                kind_count: 4,
+                ..Default::default()
+            },
+            DeviceLayout {
+                index: 2,
+                kind: DeviceKind::Mousemat,
+                leds: 19,
+                ..Default::default()
+            },
+            DeviceLayout {
+                index: 3,
+                kind: DeviceKind::Motherboard,
+                leds: 38,
+                zones: vec![zone("Aura", 8), zone("Header 1", 30)],
+                ..Default::default()
+            },
+        ]
+    }
+
+    /// Entradas con algo de todo, para que los efectos reactivos enseñen algo.
+    fn busy_inputs() -> Inputs {
+        // De graves a agudos, con un hueco (para que se note el suavizado).
+        let ramp = |k: f32| {
+            std::array::from_fn(|i| {
+                (0.9 - i as f32 * 0.05) * k * if (8..12).contains(&i) { 0.1 } else { 1.0 }
+            })
+        };
+        Inputs {
+            telemetry: Telemetry {
+                cpu_temp: 70.0,
+                gpu_temp: 60.0,
+                ram_temp: 45.0,
+                cpu_load: 55.0,
+                gpu_busy: 40.0,
+                core_loads: vec![20.0, 80.0, 50.0, 95.0],
+                ram_used_gib: 20.0,
+                ram_total_gib: 64.0,
+                vram_used_gib: 6.0,
+                vram_total_gib: 16.0,
+                ..Default::default()
+            },
+            audio: AudioLevels {
+                bands: ramp(0.6),
+                bass: 0.6,
+                left: ramp(0.6),
+                right: ramp(0.35),
+                beat: 0.7,
+                bpm: 120.0,
+                since_beat: 0.1,
+                peak_left: ramp(0.9),
+                peak_right: ramp(0.8),
+                rms_db: -18.0,
+                silent: false,
+                ..Default::default()
+            },
+            minutes_of_day: 720.0,
+            car: live(0.5),
+            ..Default::default()
+        }
+    }
+
+    /// Lo que se ve en todos los aparatos durante unos segundos.
+    fn film(cfg: &EffectConfig) -> Vec<Vec<Rgb>> {
+        let mut inputs = busy_inputs();
+        // BeamNG: que se vean también el reposo y la luz de cambio.
+        let mut out = Vec::new();
+        for shift in [false, true] {
+            inputs.car.shift = shift;
+            for step in 0..60 {
+                inputs.car.live = step % 3 != 0;
+                for dev in sample_devices() {
+                    out.push(render_device(cfg, &dev, step as f64 * 0.09, &inputs));
+                }
+            }
+        }
+        out
+    }
+
+    /// Los editores enseñan justo los ajustes que cambian algo: ni de más ni de menos.
+    #[test]
+    fn declared_controls_match_what_each_effect_uses() {
+        let wrong = std::cell::RefCell::new(Vec::new());
+        for kind in EffectKind::ALL {
+            if PENDING.contains(&kind) {
+                continue;
+            }
+            let c = kind.controls();
+            let cfg = EffectConfig {
+                kind,
+                primary: Rgb::new(200, 40, 10),
+                secondary: Rgb::new(20, 60, 220),
+                speed: 40,
+                brightness: 90,
+                sensitivity: 40,
+                progress: 45,
+                ..Default::default()
+            };
+            let base = film(&cfg);
+            let check = |name: &str, declared: bool, f: &dyn Fn(&mut EffectConfig)| {
+                let mut other = cfg;
+                f(&mut other);
+                if (film(&other) != base) != declared {
+                    wrong
+                        .borrow_mut()
+                        .push(format!("{kind:?}: {name} (declarado: {declared})"));
+                }
+            };
+            check("velocidad", c.speed, &|c| c.speed = 90);
+            check("principal", c.primary, &|c| {
+                c.primary = Rgb::new(10, 220, 90)
+            });
+            check("secundario", c.secondary, &|c| {
+                c.secondary = Rgb::new(240, 200, 0)
+            });
+            check("sensibilidad", c.sensitivity, &|c| c.sensitivity = 90);
+            check("brillo", c.brightness, &|c| c.brightness = 30);
+            let a = c.audio;
+            check("barras", a.bars, &|c| c.audio.origin = BarOrigin::Top);
+            check("hueco", a.bars, &|c| c.audio.hollow = true);
+            check("estéreo", a.stereo, &|c| c.audio.stereo = true);
+            check("al revés", a.reverse, &|c| c.audio.reverse = true);
+            check("suavizado", a.smoothing, &|c| c.audio.smoothing = 0.9);
+            check("pico", a.peak_hold, &|c| c.audio.peak_hold = true);
+            check("LED 0 arriba", a.led0_top, &|c| c.audio.led0_top = true);
+            check("espejo", a.mirror, &|c| c.audio.mirror = true);
+        }
+        let wrong = wrong.into_inner();
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// Todos: longitud correcta (también con 0 y 1 LED), algo encendido y mismo `t`, mismo
+    /// fotograma. Los animados, además, se mueven.
+    #[test]
+    fn every_effect_is_well_behaved() {
+        let inputs = busy_inputs();
+        for kind in EffectKind::ALL {
+            if PENDING.contains(&kind) || kind == EffectKind::Off {
+                continue;
+            }
+            let cfg = EffectConfig {
+                kind,
+                progress: 50,
+                ..Default::default()
+            };
+            for mut dev in sample_devices() {
+                let frames: Vec<_> = (0..80)
+                    .map(|s| render_device(&cfg, &dev, s as f64 * 0.11, &inputs))
+                    .collect();
+                assert!(frames.iter().all(|f| f.len() == dev.leds), "{kind:?}");
+                assert!(
+                    frames.iter().flatten().any(|c| *c != Rgb::BLACK),
+                    "{kind:?} apagado en {:?}",
+                    dev.kind
+                );
+                assert_eq!(frames[7], render_device(&cfg, &dev, 0.77, &inputs));
+                if kind.controls().speed {
+                    assert!(
+                        frames.iter().any(|f| *f != frames[0]),
+                        "{kind:?} no se mueve en {:?}",
+                        dev.kind
+                    );
+                }
+                for leds in [0, 1] {
+                    dev.leds = leds;
+                    assert_eq!(render_device(&cfg, &dev, 1.0, &inputs).len(), leds);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn unknown_effect_is_tolerated() {
+        let cfg: EffectConfig =
+            serde_json::from_str(r##"{"kind":"efecto_del_futuro","primary":"#ff0000"}"##).unwrap();
+        assert_eq!(cfg.kind, EffectKind::Unknown);
+        assert!(!EffectKind::ALL.contains(&EffectKind::Unknown));
+        let dev = sample_devices().remove(2);
+        let f = render_device(&cfg, &dev, 1.0, &Inputs::default());
+        assert_eq!(f, vec![Rgb::BLACK; 19]);
+        assert_eq!(cfg.normalized().kind, EffectKind::Off);
+    }
+
+    #[test]
+    fn categories_cover_every_effect_once() {
+        let all: Vec<_> = EffectCategory::ALL
+            .into_iter()
+            .flat_map(EffectCategory::effects)
+            .collect();
+        assert_eq!(all.len(), EffectKind::ALL.len());
+        assert!(EffectKind::ALL.iter().all(|k| all.contains(k)));
     }
 
     #[test]
