@@ -11,8 +11,8 @@ use crate::outgauge::CarState;
 mod calm;
 mod catalog;
 mod field;
+mod flash;
 mod fx2;
-#[allow(dead_code)] // hasta que lo usen los lotes A–E
 mod geom;
 mod motion;
 mod reactive;
@@ -622,7 +622,11 @@ pub fn render_placed(cfg: &EffectConfig, dev: &DeviceLayout, t: f64, inputs: &In
     // Los efectos que crecen desde el centro lo tienen en mitad del lado de abajo.
     let centered = matches!(
         cfg.kind,
-        EffectKind::Fire | EffectKind::Ripple | EffectKind::AudioRipple | EffectKind::AudioVu
+        EffectKind::Fire
+            | EffectKind::Ripple
+            | EffectKind::AudioRipple
+            | EffectKind::AudioVu
+            | EffectKind::Siren
     ) || (cfg.audio.mirror
         && matches!(
             cfg.kind,
@@ -690,10 +694,15 @@ pub fn render_device(cfg: &EffectConfig, dev: &DeviceLayout, t: f64, inputs: &In
             reactive::audio_vu(cfg, dev, &inputs.audio, clockwise)
         }
         EffectKind::Gauges => reactive::gauges(cfg, dev, &inputs.telemetry),
-        // Sin dibujar todavía (ver `tests::PENDING`): lote E del plan.
-        EffectKind::Strobe | EffectKind::Siren | EffectKind::Glitch | EffectKind::AudioStrobe => {
-            vec![Rgb::BLACK; n]
+        EffectKind::Strobe => flash::strobe(cfg, dev, t.max(0.0)),
+        EffectKind::Siren => {
+            let clockwise = inputs
+                .layout_for(dev)
+                .is_some_and(|l| l.side_ranges(n).is_some());
+            flash::siren(cfg, dev, t.max(0.0), clockwise)
         }
+        EffectKind::Glitch => flash::glitch(cfg, dev, t.max(0.0)),
+        EffectKind::AudioStrobe => flash::audio_strobe(cfg, dev, &inputs.audio),
     }
 }
 
@@ -2336,14 +2345,6 @@ mod tests {
         assert!(head_idx(t + 0.05) < head_idx(t));
     }
 
-    /// Efectos declarados que aún no se dibujan. Cada lote quita los suyos; al acabar, vacía.
-    const PENDING: &[EffectKind] = &[
-        EffectKind::Strobe,
-        EffectKind::Siren,
-        EffectKind::Glitch,
-        EffectKind::AudioStrobe,
-    ];
-
     /// Los tipos de aparato que hay: teclado con matriz, un módulo de RAM, alfombrilla y placa.
     fn sample_devices() -> Vec<DeviceLayout> {
         let zone = |name: &str, leds| ZoneLayout {
@@ -2441,9 +2442,6 @@ mod tests {
     fn declared_controls_match_what_each_effect_uses() {
         let wrong = std::cell::RefCell::new(Vec::new());
         for kind in EffectKind::ALL {
-            if PENDING.contains(&kind) {
-                continue;
-            }
             let c = kind.controls();
             let cfg = EffectConfig {
                 kind,
@@ -2494,7 +2492,7 @@ mod tests {
     fn every_effect_is_well_behaved() {
         let inputs = busy_inputs();
         for kind in EffectKind::ALL {
-            if PENDING.contains(&kind) || kind == EffectKind::Off {
+            if kind == EffectKind::Off {
                 continue;
             }
             let cfg = EffectConfig {
