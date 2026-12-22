@@ -12,6 +12,7 @@ mod catalog;
 mod fx2;
 #[allow(dead_code)] // hasta que lo usen los lotes A–E
 mod geom;
+mod reactive;
 
 pub use catalog::{AudioControls, EffectCategory, EffectControls};
 
@@ -618,7 +619,7 @@ pub fn render_placed(cfg: &EffectConfig, dev: &DeviceLayout, t: f64, inputs: &In
     // Los efectos que crecen desde el centro lo tienen en mitad del lado de abajo.
     let centered = matches!(
         cfg.kind,
-        EffectKind::Fire | EffectKind::Ripple | EffectKind::AudioRipple
+        EffectKind::Fire | EffectKind::Ripple | EffectKind::AudioRipple | EffectKind::AudioVu
     ) || (cfg.audio.mirror
         && matches!(
             cfg.kind,
@@ -676,7 +677,14 @@ pub fn render_device(cfg: &EffectConfig, dev: &DeviceLayout, t: f64, inputs: &In
             vec![Rgb::BLACK; n]
         }
         EffectKind::Plasma | EffectKind::Ripple => vec![Rgb::BLACK; n],
-        EffectKind::AudioRipple | EffectKind::AudioVu | EffectKind::Gauges => vec![Rgb::BLACK; n],
+        EffectKind::AudioRipple => reactive::audio_ripple(cfg, dev, &inputs.audio),
+        EffectKind::AudioVu => {
+            let clockwise = inputs
+                .layout_for(dev)
+                .is_some_and(|l| l.side_ranges(n).is_some());
+            reactive::audio_vu(cfg, dev, &inputs.audio, clockwise)
+        }
+        EffectKind::Gauges => reactive::gauges(cfg, dev, &inputs.telemetry),
         EffectKind::Strobe | EffectKind::Siren | EffectKind::Glitch | EffectKind::AudioStrobe => {
             vec![Rgb::BLACK; n]
         }
@@ -2334,9 +2342,6 @@ mod tests {
         EffectKind::Heartbeat,
         EffectKind::Plasma,
         EffectKind::Ripple,
-        EffectKind::AudioRipple,
-        EffectKind::AudioVu,
-        EffectKind::Gauges,
         EffectKind::Strobe,
         EffectKind::Siren,
         EffectKind::Glitch,
