@@ -95,6 +95,7 @@ pub struct Needs {
     pub audio_apps: bool,
     pub android: bool,
     pub vms: bool,
+    pub outgauge: bool,
 }
 
 fn collect_needs(t: &Trigger, out: &mut Needs) {
@@ -104,6 +105,7 @@ fn collect_needs(t: &Trigger, out: &mut Needs) {
         Trigger::AppPlayingAudio(_) => out.audio_apps = true,
         Trigger::AndroidConnected => out.android = true,
         Trigger::VmRunning(_) => out.vms = true,
+        Trigger::OutgaugeActive => out.outgauge = true,
         Trigger::All(v) | Trigger::Any(v) => {
             for sub in v {
                 collect_needs(sub, out);
@@ -205,11 +207,7 @@ pub fn rules_idle(rules: &[Rule], testing: bool, active: Option<usize>) -> bool 
 
 /// ¿Alguna regla habilitada necesita escuchar OutGauge?
 pub fn rules_want_outgauge(ctx: &Ctx) -> bool {
-    ctx.lock()
-        .cfg
-        .rules
-        .iter()
-        .any(|r| r.enabled && r.when == Trigger::OutgaugeActive)
+    needs(&ctx.lock().cfg.rules).outgauge
 }
 
 pub async fn run(ctx: Arc<Ctx>) {
@@ -449,10 +447,7 @@ mod tests {
 
     #[test]
     fn unused_inputs_not_polled() {
-        let n = needs(&[
-            rule(Trigger::CpuTempAbove(80)),
-            rule(Trigger::OutgaugeActive),
-        ]);
+        let n = needs(&[rule(Trigger::CpuTempAbove(80)), rule(Trigger::ScreenOff)]);
         assert_eq!(n, Needs::default());
         // Anidadas también cuentan; las desactivadas no.
         let mut off = rule(Trigger::VmRunning("win11".into()));
@@ -475,9 +470,37 @@ mod tests {
                 audio_apps: true,
                 android: true,
                 vms: false,
+                outgauge: false,
             }
         );
         assert!(needs(&[rule(Trigger::AudioPlaying)]).audio);
+    }
+
+    #[test]
+    fn outgauge_needed_inside_all_any_not() {
+        assert!(!needs(&[rule(Trigger::ScreenOff)]).outgauge);
+        assert!(needs(&[rule(Trigger::OutgaugeActive)]).outgauge);
+        assert!(
+            needs(&[rule(Trigger::All(vec![
+                Trigger::ScreenOff,
+                Trigger::OutgaugeActive,
+            ]))])
+            .outgauge
+        );
+        assert!(
+            needs(&[rule(Trigger::Any(vec![
+                Trigger::ScreenOff,
+                Trigger::OutgaugeActive,
+            ]))])
+            .outgauge
+        );
+        assert!(needs(&[rule(Trigger::Not(Box::new(Trigger::OutgaugeActive)))]).outgauge);
+
+        let mut off = rule(Trigger::OutgaugeActive);
+        off.enabled = false;
+        let mut off_nested = rule(Trigger::All(vec![Trigger::OutgaugeActive]));
+        off_nested.enabled = false;
+        assert!(!needs(&[off, off_nested]).outgauge);
     }
 
     #[test]

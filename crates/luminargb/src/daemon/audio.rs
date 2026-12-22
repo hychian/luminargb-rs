@@ -106,8 +106,14 @@ pub async fn list_apps() -> Vec<AudioApp> {
     }
 }
 
-/// Arranca o para la captura según haga falta (efecto de audio o suscriptores) y la
-/// relanza si cambia la fuente o, con una aplicación, si esta se cierra o vuelve a abrir.
+/// ¿Hace falta capturar audio ahora (escena, capas, eventos, superposiciones, suscriptores o reglas)?
+pub(super) fn should_capture(s: &super::Shared) -> bool {
+    s.any_effect_uses(EffectKind::needs_audio) || s.audio_subscribers > 0 || s.rules_want_audio
+}
+
+/// Arranca o para la captura según haga falta (efecto de audio, evento, superposición o
+/// suscriptores) y la relanza si cambia la fuente o, con una aplicación, si esta se cierra
+/// o vuelve a abrir.
 pub async fn manage(ctx: std::sync::Arc<super::Ctx>) {
     use std::time::{Duration, Instant};
     // Captura en marcha y con qué fuente y nodo se lanzó.
@@ -119,12 +125,7 @@ pub async fn manage(ctx: std::sync::Arc<super::Ctx>) {
     loop {
         let (want, source) = {
             let s = ctx.lock();
-            (
-                s.scene_uses(EffectKind::needs_audio)
-                    || s.audio_subscribers > 0
-                    || s.rules_want_audio,
-                s.audio_source.clone(),
-            )
+            (should_capture(&s), s.audio_source.clone())
         };
         if let AudioSource::App(name) = &source {
             if want && app_checked.is_none_or(|t| t.elapsed() >= Duration::from_secs(3)) {

@@ -47,18 +47,27 @@ async fn receive(sock: UdpSocket, out: Arc<Mutex<CarState>>, idle_after: Duratio
     }
 }
 
-/// Abre o cierra el socket según la escena (base o alguna capa de BeamNG) o si una regla
-/// espera a OutGauge para poner la escena de BeamNG.
+/// ¿Hace falta escuchar OutGauge ahora (escena, capas, eventos, superposiciones, reglas o suscriptores)?
+pub(super) fn should_listen(
+    s: &super::Shared,
+    rules_want_outgauge: bool,
+    car_subscribers: usize,
+) -> bool {
+    s.any_effect_uses(EffectKind::needs_car) || rules_want_outgauge || car_subscribers > 0
+}
+
+/// Abre o cierra el socket según la escena (base, capas, eventos o superposiciones), si una
+/// regla espera a OutGauge para poner la escena de BeamNG o si hay clientes suscritos.
 pub async fn manage(ctx: Arc<super::Ctx>) {
     let mut task: Option<tokio::task::JoinHandle<()>> = None;
     let mut failed_at: Option<Instant> = None;
     loop {
-        let want = ctx.lock().scene_uses(EffectKind::needs_car)
-            || super::rules::rules_want_outgauge(&ctx)
-            || ctx
-                .car_subscribers
-                .load(std::sync::atomic::Ordering::Relaxed)
-                > 0;
+        // Evaluar `rules_want_outgauge` antes de `ctx.lock()` para no bloquear `ctx` dos veces.
+        let rules_want = super::rules::rules_want_outgauge(&ctx);
+        let subs = ctx
+            .car_subscribers
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let want = should_listen(&ctx.lock(), rules_want, subs);
         match (want, task.is_some()) {
             (true, false) if failed_at.is_none_or(|t| t.elapsed() >= RETRY) => {
                 match UdpSocket::bind(ADDR).await {
@@ -97,7 +106,190 @@ pub async fn manage(ctx: Arc<super::Ctx>) {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use lumina_core::audio_source::AudioSource;
+    use lumina_core::config::Config;
+    use lumina_core::effects::{DeviceKind, EffectConfig, Telemetry};
+    use lumina_core::events::{EventConfig, EventKind, EventManager, EventState, EventUpdate};
+    use lumina_core::power::PowerStatus;
+    use lumina_core::profiles::ProfileStore;
+    use lumina_core::scene::{Layer, OverlayContent, Target};
+
     use super::*;
+
+    fn test_shared() -> super::super::Shared {
+        super::super::Shared {
+            cfg: Config::default(),
+            config_error: None,
+            profiles: ProfileStore::load(std::path::Path::new("")),
+            effect: EffectConfig::default(),
+            profile_name: String::new(),
+            devices: Vec::new(),
+            openrgb_connected: false,
+            power: PowerStatus::default(),
+            telemetry: Telemetry::default(),
+            subscribers: 0,
+            fan_profile: String::new(),
+            fan_manual: BTreeMap::new(),
+            fan_notice: None,
+            audio_subscribers: 0,
+            flash: None,
+            layers: Vec::new(),
+            transition_ms: 300,
+            fan_conflict_checked: None,
+            audio_source: AudioSource::default(),
+            events: EventManager::new(Vec::new()),
+            timer: None,
+            user_scene_changed: false,
+            user_brightness_changed: false,
+            rule_inputs: None,
+            active_rule: None,
+            rule_states: Vec::new(),
+            rules_want_audio: false,
+            rule_test: None,
+            device_fps: Vec::new(),
+            disabled_devices: BTreeSet::new(),
+            device_brightness: BTreeMap::new(),
+            scene_meta: super::super::scene_meta::SceneMeta::new(0),
+            overlays: super::super::overlays::OverlayStore::default(),
+        }
+    }
+
+    fn effect_with(kind: EffectKind) -> EffectConfig {
+        EffectConfig {
+            kind,
+            ..Default::default()
+        }
+    }
+
+    fn event_cfg(
+        kind: EventKind,
+        effect: EffectKind,
+        target: Target,
+        when_dark: bool,
+    ) -> EventConfig {
+        EventConfig {
+            kind,
+            enabled: true,
+            target,
+            priority: 10,
+            effect: effect_with(effect),
+            on_end: Default::default(),
+            timeout_s: 60,
+            split: false,
+            when_dark,
+        }
+    }
+
+    fn running_event(kind: EventKind) -> EventUpdate {
+        EventUpdate {
+            kind,
+            id: "ev1".into(),
+            progress: None,
+            state: EventState::Running,
+            label: String::new(),
+            test: false,
+        }
+    }
+
+    #[test]
+    fn overlay_or_event_activates_audio_and_car() {
+        let mut s = test_shared();
+        assert!(!super::super::audio::should_capture(&s));
+        assert!(!should_listen(&s, false, 0));
+
+        // Superposición Paint (sin efecto) no activa ni audio ni coche.
+        let now = Instant::now();
+        s.overlays
+            .set("p".into(), 5_000, 1, OverlayContent::Paint(Vec::new()), now);
+        assert!(!super::super::audio::should_capture(&s));
+        assert!(!should_listen(&s, false, 0));
+
+        // Superposición Layer con efecto de audio activa solo audio.
+        s.overlays.set(
+            "fx".into(),
+            5_000,
+            2,
+            OverlayContent::Layer(Layer {
+                target: Target::All,
+                effect: effect_with(EffectKind::AudioEqualizer),
+            }),
+            now,
+        );
+        assert!(super::super::audio::should_capture(&s));
+        assert!(!should_listen(&s, false, 0));
+
+        // Superposición Layer con BeamngTach activa solo coche.
+        s.overlays.set(
+            "fx".into(),
+            5_000,
+            2,
+            OverlayContent::Layer(Layer {
+                target: Target::All,
+                effect: effect_with(EffectKind::BeamngTach),
+            }),
+            now,
+        );
+        assert!(!super::super::audio::should_capture(&s));
+        assert!(should_listen(&s, false, 0));
+
+        s.overlays.clear("fx");
+        assert!(!should_listen(&s, false, 0));
+
+        // Evento visible activa audio o coche según su efecto (en destinos distintos para
+        // comprobar ambos a la vez sin que uno tape al otro por prioridad).
+        let kb = Target::Kind {
+            kind: DeviceKind::Keyboard,
+        };
+        let ram = Target::Kind {
+            kind: DeviceKind::Dram,
+        };
+        s.events.set_configs(vec![
+            event_cfg(EventKind::Build, EffectKind::AudioPulse, kb.clone(), false),
+            event_cfg(
+                EventKind::Pomodoro,
+                EffectKind::BeamngTach,
+                ram.clone(),
+                false,
+            ),
+        ]);
+        s.events.update(1.0, running_event(EventKind::Build));
+        assert!(super::super::audio::should_capture(&s));
+        assert!(!should_listen(&s, false, 0));
+
+        s.events.update(2.0, running_event(EventKind::Pomodoro));
+        assert!(super::super::audio::should_capture(&s));
+        assert!(should_listen(&s, false, 0));
+
+        // En modo oscuro (Off sin capas) los eventos con when_dark=false dejan de activarlos.
+        s.effect = effect_with(EffectKind::Off);
+        assert!(!super::super::audio::should_capture(&s));
+        assert!(!should_listen(&s, false, 0));
+
+        // Con when_dark=true sí se ven y vuelven a activarlos.
+        s.events.set_configs(vec![
+            event_cfg(EventKind::Build, EffectKind::AudioSpectrum, kb, true),
+            event_cfg(EventKind::Pomodoro, EffectKind::BeamngTach, ram, true),
+        ]);
+        assert!(super::super::audio::should_capture(&s));
+        assert!(should_listen(&s, false, 0));
+
+        // Suscriptores y reglas se conservan.
+        s.events = EventManager::new(Vec::new());
+        s.effect = effect_with(EffectKind::Static);
+        assert!(!super::super::audio::should_capture(&s));
+        assert!(!should_listen(&s, false, 0));
+
+        s.audio_subscribers = 1;
+        assert!(super::super::audio::should_capture(&s));
+        s.audio_subscribers = 0;
+        s.rules_want_audio = true;
+        assert!(super::super::audio::should_capture(&s));
+
+        assert!(should_listen(&s, true, 0));
+        assert!(should_listen(&s, false, 1));
+    }
 
     fn packet(rpm: f32) -> Vec<u8> {
         let mut b = vec![0u8; 96];
