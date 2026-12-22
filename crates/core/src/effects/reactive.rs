@@ -58,7 +58,7 @@ pub(super) fn audio_ripple(
                 Shape::Strip => (s.x - 0.5).abs() * 2.0,
             };
             let ring = if life > 0.0 {
-                (1.0 - (d - head).abs() / 0.22).max(0.0) * life.sqrt() * gain.min(1.0)
+                (1.0 - (d - head).abs() / 0.22).max(0.0) * life.powf(0.35) * gain.min(1.0)
             } else {
                 0.0
             };
