@@ -135,6 +135,16 @@ impl Shared {
     pub fn scene_uses(&self, f: impl Fn(EffectKind) -> bool) -> bool {
         f(self.effect.kind) || self.layers.iter().any(|l| f(l.effect.kind))
     }
+
+    /// ¿Algún efecto visible ahora (escena, capas, eventos o superposiciones) cumple `f`?
+    pub fn any_effect_uses(&self, f: impl Fn(EffectKind) -> bool) -> bool {
+        let dark = self.effect.kind == EffectKind::Off && self.layers.is_empty();
+        let event_layers = self.events.layers(dark);
+        let overlay_layers = lumina_core::scene::overlay_effect_layers(&self.overlays.active());
+        self.scene_uses(&f)
+            || event_layers.iter().any(|l| f(l.effect.kind))
+            || overlay_layers.iter().any(|l| f(l.effect.kind))
+    }
 }
 
 impl Ctx {
@@ -977,4 +987,148 @@ pub async fn run() -> Result<()> {
     ipc::cleanup();
     tracing::info!("[daemon] detenido");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lumina_core::events::EventConfig;
+    use lumina_core::scene::OverlayContent;
+
+    fn test_shared() -> Shared {
+        Shared {
+            cfg: Config::default(),
+            config_error: None,
+            profiles: ProfileStore::load(std::path::Path::new("")),
+            effect: EffectConfig::default(),
+            profile_name: String::new(),
+            devices: Vec::new(),
+            openrgb_connected: false,
+            power: PowerStatus::default(),
+            telemetry: Telemetry::default(),
+            subscribers: 0,
+            fan_profile: String::new(),
+            fan_manual: BTreeMap::new(),
+            fan_notice: None,
+            audio_subscribers: 0,
+            flash: None,
+            layers: Vec::new(),
+            transition_ms: 300,
+            fan_conflict_checked: None,
+            audio_source: AudioSource::default(),
+            events: EventManager::new(Vec::new()),
+            timer: None,
+            user_scene_changed: false,
+            user_brightness_changed: false,
+            rule_inputs: None,
+            active_rule: None,
+            rule_states: Vec::new(),
+            rules_want_audio: false,
+            rule_test: None,
+            device_fps: Vec::new(),
+            disabled_devices: std::collections::BTreeSet::new(),
+            device_brightness: BTreeMap::new(),
+            scene_meta: scene_meta::SceneMeta::new(0),
+            overlays: overlays::OverlayStore::default(),
+        }
+    }
+
+    fn effect_with(kind: EffectKind) -> EffectConfig {
+        EffectConfig {
+            kind,
+            ..Default::default()
+        }
+    }
+
+    fn event_cfg(kind: EffectKind, when_dark: bool) -> EventConfig {
+        EventConfig {
+            kind: EventKind::Build,
+            enabled: true,
+            target: Target::All,
+            priority: 10,
+            effect: effect_with(kind),
+            on_end: Default::default(),
+            timeout_s: 60,
+            split: false,
+            when_dark,
+        }
+    }
+
+    #[test]
+    fn any_effect_uses_checks_scene_and_layers() {
+        let mut s = test_shared();
+        assert!(!s.any_effect_uses(EffectKind::needs_telemetry));
+
+        s.effect = effect_with(EffectKind::CoreMap);
+        assert!(s.any_effect_uses(EffectKind::needs_telemetry));
+
+        s.effect = effect_with(EffectKind::Static);
+        s.layers.push(Layer {
+            target: Target::All,
+            effect: effect_with(EffectKind::DualThermo),
+        });
+        assert!(s.any_effect_uses(EffectKind::needs_telemetry));
+    }
+
+    #[test]
+    fn any_effect_uses_checks_visible_events_and_dark_mode() {
+        let mut s = test_shared();
+        s.events
+            .set_configs(vec![event_cfg(EffectKind::DualThermo, false)]);
+        s.events.update(
+            1.0,
+            EventUpdate {
+                kind: EventKind::Build,
+                id: "b1".into(),
+                progress: None,
+                state: EventState::Running,
+                label: String::new(),
+                test: false,
+            },
+        );
+        assert!(s.any_effect_uses(EffectKind::needs_telemetry));
+
+        // En modo oscuro (Off sin capas) los eventos con when_dark=false no se ven.
+        s.effect = effect_with(EffectKind::Off);
+        assert!(!s.any_effect_uses(EffectKind::needs_telemetry));
+
+        // Con una capa aunque la base sea Off ya no es oscuro, así que sí se ve.
+        s.layers.push(Layer {
+            target: Target::All,
+            effect: effect_with(EffectKind::Static),
+        });
+        assert!(s.any_effect_uses(EffectKind::needs_telemetry));
+
+        // En modo oscuro real, un evento con when_dark=true sí cuenta.
+        s.layers.clear();
+        s.events
+            .set_configs(vec![event_cfg(EffectKind::CoreMap, true)]);
+        assert!(s.any_effect_uses(EffectKind::needs_telemetry));
+    }
+
+    #[test]
+    fn any_effect_uses_checks_effect_overlays() {
+        let mut s = test_shared();
+        let now = Instant::now();
+        s.overlays.set(
+            "paint".into(),
+            5_000,
+            1,
+            OverlayContent::Paint(Vec::new()),
+            now,
+        );
+        assert!(!s.any_effect_uses(EffectKind::needs_telemetry));
+
+        s.overlays.set(
+            "fx".into(),
+            5_000,
+            2,
+            OverlayContent::Layer(Layer {
+                target: Target::All,
+                effect: effect_with(EffectKind::CoreMap),
+            }),
+            now,
+        );
+        assert!(s.any_effect_uses(EffectKind::needs_telemetry));
+    }
 }
