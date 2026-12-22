@@ -5,16 +5,16 @@ use super::{
 };
 
 /// Valor determinista en `[0.0, 1.0)` a partir de dos enteros de 64 bits.
-fn hash01(a: u64, b: u64) -> f64 {
+pub(super) fn hash01(a: u64, b: u64) -> f64 {
     let h = hash64(a ^ hash64(b));
     (h >> 11) as f64 / ((1_u64 << 53) as f64)
 }
 
-fn smoothstep(t: f64) -> f64 {
+pub(super) fn smoothstep(t: f64) -> f64 {
     t * t * (3.0 - 2.0 * t)
 }
 
-fn value_noise_2d(x: f64, y: f64) -> f64 {
+pub(super) fn value_noise_2d(x: f64, y: f64) -> f64 {
     let ix = x.floor() as i64;
     let iy = y.floor() as i64;
     let fx = smoothstep(x - ix as f64);

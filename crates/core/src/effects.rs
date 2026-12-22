@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::color::{Rgb, kelvin_to_rgb, thermal_color};
 use crate::outgauge::CarState;
 
+mod calm;
 mod catalog;
 mod fx2;
 #[allow(dead_code)] // hasta que lo usen los lotes A–E
@@ -674,10 +675,11 @@ pub fn render_device(cfg: &EffectConfig, dev: &DeviceLayout, t: f64, inputs: &In
         EffectKind::Scanner => motion::scanner(cfg, dev, t.max(0.0)),
         EffectKind::Waves => motion::waves(cfg, dev, t.max(0.0)),
         EffectKind::Gradient => motion::gradient(cfg, dev, t.max(0.0)),
-        // Sin dibujar todavía (ver `tests::PENDING`): lote B, C, D y E del plan.
-        EffectKind::Stars | EffectKind::Snow | EffectKind::Candle | EffectKind::Heartbeat => {
-            vec![Rgb::BLACK; n]
-        }
+        EffectKind::Stars => calm::stars(cfg, dev, t.max(0.0)),
+        EffectKind::Snow => calm::snow(cfg, dev, t.max(0.0)),
+        EffectKind::Candle => calm::candle(cfg, dev, t.max(0.0)),
+        EffectKind::Heartbeat => calm::heartbeat(cfg, dev, t.max(0.0)),
+        // Sin dibujar todavía (ver `tests::PENDING`): lote C y E del plan.
         EffectKind::Plasma | EffectKind::Ripple => vec![Rgb::BLACK; n],
         EffectKind::AudioRipple => reactive::audio_ripple(cfg, dev, &inputs.audio),
         EffectKind::AudioVu => {
@@ -2334,10 +2336,6 @@ mod tests {
 
     /// Efectos declarados que aún no se dibujan. Cada lote quita los suyos; al acabar, vacía.
     const PENDING: &[EffectKind] = &[
-        EffectKind::Stars,
-        EffectKind::Snow,
-        EffectKind::Candle,
-        EffectKind::Heartbeat,
         EffectKind::Plasma,
         EffectKind::Ripple,
         EffectKind::Strobe,
