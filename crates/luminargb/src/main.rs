@@ -9,13 +9,18 @@ use std::process::ExitCode;
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use lumina_core::audio_source::AudioSource;
-use lumina_core::config::{Config, NightCap, night_factor};
-use lumina_core::effects::{DeviceKind, DeviceLayout};
+use lumina_core::calibration::Calibration;
+use lumina_core::config::{Config, LedLayout, NightCap, night_factor};
+use lumina_core::effects::{
+    AudioControls, DeviceKind, DeviceLayout, EffectCategory, EffectControls,
+};
 use lumina_core::events::EventUpdate;
+use lumina_core::fans::FanSafety;
 use lumina_core::ipc::{GuiMode, OriginKind, Request, Response, Snapshot, socket_path};
 use lumina_core::power::PowerMode;
 use lumina_core::rules::{Rule, RuleAction, RuleInputs, RuleState};
 use lumina_core::scene::Target;
+use lumina_core::settings::Settings;
 
 #[derive(Parser)]
 #[command(
@@ -71,6 +76,10 @@ enum Cmd {
     Profile { name: Vec<String> },
     /// Lista los perfiles
     Profiles,
+    /// Lista los efectos por grupos y qué ajustes usa cada uno (sin daemon)
+    Effects,
+    /// Muestra los ajustes actuales de configuración (solo lectura)
+    Settings,
     /// Fuente del audio: `audio` (ver), `audio source <sistema|mic|app:<nombre>>`, `audio apps`
     Audio {
         #[command(subcommand)]
@@ -235,6 +244,257 @@ fn format_origin(kind: &OriginKind) -> String {
 
 fn read_night_cap(path: &Path) -> Option<NightCap> {
     Config::load(path).ok().and_then(|c| c.lighting.night_cap)
+}
+
+fn audio_control_labels(a: AudioControls) -> Vec<&'static str> {
+    let flags = [
+        (a.bars, "barras"),
+        (a.mirror, "espejo"),
+        (a.stereo, "estéreo"),
+        (a.reverse, "invertir"),
+        (a.smoothing, "suavizado"),
+        (a.peak_hold, "pico retenido"),
+        (a.led0_top, "LED 0 arriba"),
+    ];
+    flags
+        .into_iter()
+        .filter_map(|(on, label)| on.then_some(label))
+        .collect()
+}
+
+fn format_effect_controls(c: EffectControls) -> String {
+    let mut parts: Vec<&'static str> = Vec::new();
+    if c.speed {
+        parts.push("velocidad");
+    }
+    if c.primary && c.secondary {
+        parts.push("dos colores");
+    } else if c.primary {
+        parts.push("un color");
+    } else if c.secondary {
+        parts.push("color secundario");
+    }
+    if c.sensitivity {
+        parts.push("sensibilidad");
+    }
+    if c.brightness {
+        parts.push("brillo");
+    }
+    let audio_opts = audio_control_labels(c.audio);
+    if parts.is_empty() && audio_opts.is_empty() {
+        return "sin ajustes".into();
+    }
+    let mut out = parts.join(", ");
+    if !audio_opts.is_empty() {
+        if !out.is_empty() {
+            out.push_str(", ");
+        }
+        if audio_opts == ["LED 0 arriba"] {
+            out.push_str("LED 0 arriba");
+        } else {
+            out.push_str("audio: ");
+            out.push_str(&audio_opts.join(", "));
+        }
+    }
+    out
+}
+
+fn format_effects() -> String {
+    let line = "=".repeat(64);
+    let mut out = String::new();
+    let _ = writeln!(out, "\n{line}\n          LUMINARGB — EFECTOS\n{line}");
+    for cat in EffectCategory::ALL {
+        let heading = if cat == EffectCategory::Flash {
+            format!(
+                "{} (parpadeo rápido: puede molestar a personas fotosensibles)",
+                cat.label()
+            )
+        } else {
+            cat.label().to_string()
+        };
+        let _ = writeln!(out, "\n[{heading}]");
+        for kind in cat.effects() {
+            let _ = writeln!(
+                out,
+                "  {:<22} {}",
+                kind.label(),
+                format_effect_controls(kind.controls())
+            );
+        }
+    }
+    let _ = writeln!(out, "{line}\n");
+    out
+}
+
+fn format_num(v: f64) -> String {
+    let rounded = (v * 100.0).round() / 100.0;
+    if (rounded - rounded.round()).abs() < 1e-9 {
+        format!("{rounded:.0}")
+    } else {
+        format!("{rounded}")
+    }
+}
+
+fn device_label(id: &str, devices: &[DeviceLayout]) -> String {
+    devices
+        .iter()
+        .find(|d| d.id.as_str() == id)
+        .map(|d| d.name.clone())
+        .unwrap_or_else(|| id.to_string())
+}
+
+fn format_fan_safety(s: FanSafety, defaults: FanSafety) -> String {
+    if s == defaults {
+        return format!(
+            "CPU {} °C · GPU {} °C · GPU (junction) {} °C (de serie)",
+            format_num(s.cpu),
+            format_num(s.gpu),
+            format_num(s.gpu_junction)
+        );
+    }
+    let part = |name: &str, v: f64, def: f64| {
+        if (v - def).abs() < f64::EPSILON {
+            format!("{name} {} °C (de serie)", format_num(v))
+        } else {
+            format!("{name} {} °C", format_num(v))
+        }
+    };
+    format!(
+        "{} · {} · {}",
+        part("CPU", s.cpu, defaults.cpu),
+        part("GPU", s.gpu, defaults.gpu),
+        part("GPU (junction)", s.gpu_junction, defaults.gpu_junction),
+    )
+}
+
+fn format_list_setting(items: &[String], defaults: &[String]) -> String {
+    if items == defaults {
+        if items.is_empty() {
+            "de serie (ninguna)".into()
+        } else {
+            format!("{} (de serie)", items.join(", "))
+        }
+    } else if items.is_empty() {
+        "ninguna".into()
+    } else {
+        items.join(", ")
+    }
+}
+
+fn write_device_map<T: Default + PartialEq>(
+    out: &mut String,
+    label_title: &str,
+    map: &std::collections::BTreeMap<String, T>,
+    devices: &[DeviceLayout],
+    fmt_item: impl Fn(&T) -> String,
+) {
+    let default = T::default();
+    if map.values().all(|v| *v == default) {
+        let _ = writeln!(out, " {label_title:<24} de serie");
+        return;
+    }
+    let _ = writeln!(out, " {label_title}");
+    for (id, value) in map {
+        let name = device_label(id, devices);
+        let detail = if *value == default {
+            "de serie".into()
+        } else {
+            fmt_item(value)
+        };
+        let _ = writeln!(out, "  · {name}: {detail}");
+    }
+}
+
+fn format_calibration(cal: &Calibration) -> String {
+    format!(
+        "gamma {}, blanco {}, brillo máx. {}%",
+        format_num(cal.gamma),
+        cal.white,
+        cal.max_brightness
+    )
+}
+
+fn format_led_layout(layout: &LedLayout) -> String {
+    let dir = if layout.reverse {
+        "al revés"
+    } else {
+        "normal"
+    };
+    match layout.sides {
+        Some([b, l, t, r]) => format!("inicio {}, {dir}, lados [{b}, {l}, {t}, {r}]", layout.start),
+        None => format!("inicio {}, {dir}", layout.start),
+    }
+}
+
+fn format_settings(s: &Settings, devices: &[DeviceLayout]) -> String {
+    let line = "=".repeat(64);
+    let defaults = Settings::of(&Config::default());
+    let mut out = String::new();
+    let _ = writeln!(out, "\n{line}\n          LUMINARGB — AJUSTES\n{line}");
+    let night = match &s.night_cap {
+        None => "de serie (sin límite)".into(),
+        Some(cap) => format!("máx. {}% ({})", cap.max_brightness, cap.range),
+    };
+    let _ = writeln!(out, " Límite nocturno:         {night}");
+    let fps_suffix = if (s.smbus_max_fps - defaults.smbus_max_fps).abs() < f64::EPSILON {
+        " (de serie)"
+    } else {
+        ""
+    };
+    let _ = writeln!(
+        out,
+        " FPS RAM y placa:         {} fps{fps_suffix}",
+        format_num(s.smbus_max_fps)
+    );
+    let _ = writeln!(
+        out,
+        " Zonas de GPU:            {}",
+        format_list_setting(&s.gpu_zones, &defaults.gpu_zones)
+    );
+    let _ = writeln!(
+        out,
+        " Escenas favoritas:       {}",
+        format_list_setting(&s.tray_profiles, &defaults.tray_profiles)
+    );
+    let _ = writeln!(
+        out,
+        " Protección ventiladores: {}",
+        format_fan_safety(s.fan_safety, defaults.fan_safety)
+    );
+    let _ = writeln!(out, "{}", "-".repeat(64));
+    write_device_map(
+        &mut out,
+        "Calibración:",
+        &s.calibration,
+        devices,
+        format_calibration,
+    );
+    write_device_map(
+        &mut out,
+        "Orden de LEDs:",
+        &s.layout,
+        devices,
+        format_led_layout,
+    );
+    let _ = writeln!(out, "{line}\n");
+    out
+}
+
+fn parse_settings_response(resp: Response) -> Result<Settings> {
+    match resp {
+        Response::Settings { settings, .. } => Ok(*settings),
+        Response::Error { .. } => bail!("este LuminaRGB no tiene ajustes por IPC: actualízalo"),
+        other => bail!("respuesta inesperada: {other:?}"),
+    }
+}
+
+fn fetch_settings() -> Result<(Settings, Vec<DeviceLayout>)> {
+    let settings = parse_settings_response(request(&Request::GetSettings)?)?;
+    let devices = match request(&Request::Status) {
+        Ok(Response::Status { snapshot }) => snapshot.devices,
+        _ => Vec::new(),
+    };
+    Ok((settings, devices))
 }
 
 fn format_status(s: &Snapshot, night_cap: Option<&NightCap>, minutes_of_day: u32) -> String {
@@ -676,6 +936,11 @@ fn run_cli(cmd: Cmd) -> Result<()> {
             }
             other => bail!("respuesta inesperada: {other:?}"),
         },
+        Cmd::Effects => print!("{}", format_effects()),
+        Cmd::Settings => {
+            let (settings, devices) = fetch_settings()?;
+            print!("{}", format_settings(&settings, &devices));
+        }
         Cmd::Gui { dashboard } => {
             let mode = if dashboard {
                 GuiMode::Dashboard
@@ -754,14 +1019,23 @@ fn open_control_center(mode: GuiMode) -> Result<()> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
-    use super::{format_rules, format_status, parse_target, read_night_cap};
-    use lumina_core::config::NightCap;
+    use super::{
+        Cli, Cmd, format_effects, format_rules, format_settings, format_status,
+        parse_settings_response, parse_target, read_night_cap,
+    };
+    use clap::Parser;
+    use lumina_core::calibration::Calibration;
+    use lumina_core::config::{Config, LedLayout, NightCap};
     use lumina_core::device::DeviceId;
-    use lumina_core::effects::{DeviceKind, DeviceLayout, EffectConfig, EffectKind};
-    use lumina_core::ipc::{OriginKind, SceneOrigin, Snapshot};
+    use lumina_core::effects::{
+        DeviceKind, DeviceLayout, EffectCategory, EffectConfig, EffectKind,
+    };
+    use lumina_core::fans::FanSafety;
+    use lumina_core::ipc::{OriginKind, Response, SceneOrigin, Snapshot};
     use lumina_core::power::PowerMode;
     use lumina_core::rules::{Rule, RuleAction, RuleInputs, RuleState, Trigger};
     use lumina_core::scene::{Layer, Target};
+    use lumina_core::settings::Settings;
 
     #[test]
     fn parses_targets() {
@@ -1059,5 +1333,193 @@ mod tests {
         assert_eq!(read_night_cap(&invalid), None);
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn format_effects_lists_every_group_once_and_flashing_warning() {
+        let out = format_effects();
+        for cat in EffectCategory::ALL {
+            let prefix = if cat == EffectCategory::Flash {
+                "[Parpadeo (".to_string()
+            } else {
+                format!("[{}]", cat.label())
+            };
+            assert_eq!(
+                out.matches(&prefix).count(),
+                1,
+                "el grupo «{prefix}» no aparece exactamente una vez en:\n{out}"
+            );
+        }
+        assert!(
+            out.contains("parpadeo rápido: puede molestar a personas fotosensibles"),
+            "{out}"
+        );
+        for kind in EffectKind::ALL {
+            assert!(
+                out.contains(kind.label()),
+                "falta {} en:\n{out}",
+                kind.label()
+            );
+        }
+        let line_for = |name: &str| {
+            out.lines()
+                .find(|l| l.trim_start().starts_with(name))
+                .unwrap_or_else(|| panic!("falta línea de {name}"))
+        };
+        assert!(line_for("Apagado").contains("sin ajustes"));
+        let comet = line_for("Cometa");
+        assert!(
+            comet.contains("velocidad")
+                && comet.contains("dos colores")
+                && comet.contains("brillo")
+                && comet.contains("LED 0 arriba"),
+            "{comet}"
+        );
+        let eq = line_for("Audio · ecualizador");
+        for opt in [
+            "sensibilidad",
+            "barras",
+            "espejo",
+            "estéreo",
+            "invertir",
+            "suavizado",
+            "pico retenido",
+            "LED 0 arriba",
+        ] {
+            assert!(eq.contains(opt), "falta «{opt}» en:\n{eq}");
+        }
+    }
+
+    #[test]
+    fn format_settings_defaults_and_all_changed() {
+        let defaults = Settings::of(&Config::default());
+        let def_out = format_settings(&defaults, &[]);
+        for expected in [
+            "Límite nocturno",
+            "FPS RAM y placa",
+            "Zonas de GPU",
+            "Escenas favoritas",
+            "Protección ventiladores",
+            "Calibración",
+            "Orden de LEDs",
+        ] {
+            assert!(def_out.contains(expected), "falta «{expected}»:\n{def_out}");
+        }
+        assert_eq!(def_out.matches("de serie").count(), 7, "{def_out}");
+
+        let mut changed = Settings {
+            smbus_max_fps: 15.0,
+            gpu_zones: vec!["header 1".into(), "header 2".into()],
+            tray_profiles: vec!["Fuego".into(), "Aurora Polare".into()],
+            night_cap: Some(NightCap {
+                range: "23:00-07:00".into(),
+                max_brightness: 30,
+            }),
+            fan_safety: FanSafety {
+                cpu: 80.0,
+                gpu: 95.0,
+                gpu_junction: 100.0,
+            },
+            ..Default::default()
+        };
+        changed.calibration.insert(
+            "keyboard:demo:0".into(),
+            Calibration {
+                gamma: 1.8,
+                white: "#ffeedd".into(),
+                max_brightness: 80,
+            },
+        );
+        changed.calibration.insert(
+            "dram:demo:i2c-0x58".into(),
+            Calibration {
+                gamma: 2.2,
+                white: "#ffffff".into(),
+                max_brightness: 90,
+            },
+        );
+        changed.layout.insert(
+            "mousemat:demo:0".into(),
+            LedLayout {
+                start: 4,
+                reverse: true,
+                sides: Some([6, 3, 7, 3]),
+            },
+        );
+        changed.layout.insert(
+            "strip:demo:0".into(),
+            LedLayout {
+                start: 2,
+                reverse: false,
+                sides: None,
+            },
+        );
+        let devices = vec![
+            DeviceLayout {
+                id: DeviceId("keyboard:demo:0".into()),
+                name: "Demo Keyboard".into(),
+                kind: DeviceKind::Keyboard,
+                leds: 75,
+                ..Default::default()
+            },
+            DeviceLayout {
+                id: DeviceId("mousemat:demo:0".into()),
+                name: "Demo Mat".into(),
+                kind: DeviceKind::Mousemat,
+                leds: 19,
+                ..Default::default()
+            },
+        ];
+
+        let out = format_settings(&changed, &devices);
+        assert!(!out.contains("de serie"), "{out}");
+        for expected in [
+            "máx. 30% (23:00-07:00)",
+            "15 fps",
+            "header 1, header 2",
+            "Fuego, Aurora Polare",
+            "CPU 80 °C · GPU 95 °C · GPU (junction) 100 °C",
+            "Demo Keyboard: gamma 1.8, blanco #ffeedd, brillo máx. 80%",
+            "dram:demo:i2c-0x58: gamma 2.2, blanco #ffffff, brillo máx. 90%",
+            "Demo Mat: inicio 4, al revés, lados [6, 3, 7, 3]",
+            "strip:demo:0: inicio 2, normal",
+        ] {
+            assert!(out.contains(expected), "falta «{expected}» en:\n{out}");
+        }
+        assert!(!out.contains("keyboard:demo:0"), "{out}");
+        assert!(!out.contains("mousemat:demo:0"), "{out}");
+    }
+
+    #[test]
+    fn settings_response_and_cli_subcommands() {
+        let err = parse_settings_response(Response::Error {
+            message: "petición inválida: unknown variant `get_settings`".into(),
+        })
+        .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "este LuminaRGB no tiene ajustes por IPC: actualízalo"
+        );
+
+        let defaults = Settings::of(&Config::default());
+        let ok = parse_settings_response(Response::Settings {
+            settings: Box::new(defaults.clone()),
+            fan_profiles: Vec::new(),
+        })
+        .unwrap();
+        assert_eq!(ok, defaults);
+
+        assert!(matches!(
+            Cli::try_parse_from(["luminargb", "effects"])
+                .unwrap()
+                .command,
+            Some(Cmd::Effects)
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["luminargb", "settings"])
+                .unwrap()
+                .command,
+            Some(Cmd::Settings)
+        ));
     }
 }

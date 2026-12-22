@@ -56,6 +56,27 @@ takes `delay_s` (wait before activating), `hold_s` (stay active after the condit
 flicker), `priority` (ties: the first one) and `name`. Expensive inputs (virsh, audio apps) are only
 read if some rule uses them.
 
+## Effects
+
+All 35 effects are organized into 7 groups (`luminargb effects` lists every effect and the controls
+it uses without needing the daemon):
+
+- **Básicos** (Basic): *Color fijo* (solid color), *Apagado* (off), *Respiración* (breathing fade), *Arcoíris* (rainbow cycle), *Degradado* (traveling two-color gradient).
+- **Ambiente** (Ambient): *Magma* (flowing lava), *Láseres neón* (neon laser sweep), *Lluvia digital* (digital rain), *Cometa* (comet with fading tail), *Escáner* (back-and-forth scanner beam), *Olas* (crossing sine waves), *Latido* (double-pulse heartbeat), *Plasma* (2D flowing plasma), *Ondas* (expanding concentric ripples).
+- **Naturaleza** (Nature): *Rayos* (electric lightning), *Aurora* (aurora borealis), *Ciclo solar* (time-of-day warmth/light curve), *Fuego* (rising flames), *Estrellas* (twinkling stars), *Nieve* (falling snow and accumulation), *Vela* (warm flickering candle).
+- **Parpadeo** (Flashing) — **Photosensitivity warning:** rapid flashing may bother photosensitive people; built-in rules, events and default scenes never turn these on automatically:
+  *Estrobo* (strobe), *Sirena* (alternating left/right double-flash bursts), *Interferencia* (glitching color blocks), *Audio · estrobo* (beat-triggered strobe).
+- **Audio**: *Audio · espectro* (16-band spectrum), *Audio · pulso* (bass and beat pulse), *Audio · ecualizador* (multi-column equalizer), *Audio · ondas* (beat-triggered ripples), *Audio · vúmetro* (left/right VU meter with peak hold).
+- **Sistema** (System): *Mapa de núcleos* (per-core CPU load), *Termómetro doble* (CPU + GPU/RAM temperatures), *Progreso* (event progress bar), *Medidores* (CPU, GPU, RAM and VRAM load/temp gauges).
+- **Juegos** (Games): *BeamNG · tacómetro* (RPM tachometer, turn signals, handbrake, ABS/TC and shift light over OutGauge).
+
+To preview effects visually across synthetic devices (keyboard, 4 RAM sticks, mouse pad and
+motherboard) without touching real LEDs, render a PPM contact sheet:
+
+```bash
+cargo run -p lumina-core --example contact_sheet -- out.ppm [seconds] [effect...]
+```
+
 ## CLI
 
 ```bash
@@ -63,6 +84,8 @@ luminargb status                 # devices, scene (origin, layers, night limit) 
 luminargb --version              # version and commit: "2.0.0 (v2, abc1234)"
 luminargb gui [--dashboard]      # Control Center: quick window or dashboard (works without the daemon)
 luminargb profiles | profile Magma Core
+luminargb effects                # list effects by group and their controls (works without the daemon)
+luminargb settings               # print current configuration settings from the daemon (read-only)
 luminargb set cyan -b 60         # solid color (#hex or name)
 luminargb brightness 40
 luminargb off
@@ -85,10 +108,14 @@ saved. If it has an error, the previous one stays in use and the error shows in 
 Rules that can never work (no weekdays, empty `all`/`any`, impossible CPU load) and wrong `[layout]`
 values only warn there: the rest of the file still applies and the daemon still starts.
 Before each change from Control Center a `config.toml.bak` copy is saved; comments are kept.
+Settings (night brightness cap, SMBus max fps for RAM and motherboard, GPU zones, tray favorite
+scenes, per-device calibration, per-device LED order and fan safety limits) are edited from
+Control Center's **Ajustes** tab over IPC via `GetSettings` / `SetSettings`, preserving existing
+comments and formatting in `config.toml`. Use `luminargb settings` for a read-only view from the CLI.
 
 - **Power modes:** scene, units to stop, TuneD profile, display and suspend.
 - **Tray:** favorite scenes and quick colors.
-- **Devices:** max fps per device and calibration.
+- **Devices:** SMBus max fps (RAM and motherboard) and per-device calibration.
 - **LED order** (`[layout."<device id>"]`): `start`, `reverse` and, for a mouse pad, the LEDs per side
   `sides = [bottom, left, top, right]`. Effects follow that physical order; BeamNG turn signals light
   the real left and right sides. Devices with a key matrix or several zones ignore it. Colors painted
