@@ -64,7 +64,7 @@ it uses without needing the daemon):
 - **Básicos** (Basic): *Color fijo* (solid color), *Apagado* (off), *Respiración* (breathing fade), *Arcoíris* (rainbow cycle), *Degradado* (traveling two-color gradient).
 - **Ambiente** (Ambient): *Magma* (flowing lava), *Láseres neón* (neon laser sweep), *Lluvia digital* (digital rain), *Cometa* (comet with fading tail), *Escáner* (back-and-forth scanner beam), *Olas* (crossing sine waves), *Latido* (double-pulse heartbeat), *Plasma* (2D flowing plasma), *Ondas* (expanding concentric ripples).
 - **Naturaleza** (Nature): *Rayos* (electric lightning), *Aurora* (aurora borealis), *Ciclo solar* (time-of-day warmth/light curve), *Fuego* (rising flames), *Estrellas* (twinkling stars), *Nieve* (falling snow and accumulation), *Vela* (warm flickering candle).
-- **Parpadeo** (Flashing) — **Photosensitivity warning:** rapid flashing may bother photosensitive people; built-in rules, events and default scenes never turn these on automatically:
+- **Parpadeo** (Flashing) — **Photosensitivity warning:** rapid flashing can trigger seizures in people with photosensitive epilepsy; built-in rules, events and default scenes never turn these on automatically:
   *Estrobo* (strobe), *Sirena* (alternating left/right double-flash bursts), *Interferencia* (glitching color blocks), *Audio · estrobo* (beat-triggered strobe).
 - **Audio**: *Audio · espectro* (16-band spectrum), *Audio · pulso* (bass and beat pulse), *Audio · ecualizador* (multi-column equalizer), *Audio · ondas* (beat-triggered ripples), *Audio · vúmetro* (left/right VU meter with peak hold).
 - **Sistema** (System): *Mapa de núcleos* (per-core CPU load), *Termómetro doble* (CPU + GPU/RAM temperatures), *Progreso* (event progress bar), *Medidores* (CPU, GPU, RAM and VRAM load/temp gauges).
@@ -81,7 +81,7 @@ cargo run -p lumina-core --example contact_sheet -- out.ppm [seconds] [effect...
 
 ```bash
 luminargb status                 # devices, scene (origin, layers, night limit) and sensors
-luminargb --version              # version and commit: "2.0.0 (v2, abc1234)"
+luminargb --version              # version and commit: "2.1.0 (abc1234)"
 luminargb gui [--dashboard]      # Control Center: quick window or dashboard (works without the daemon)
 luminargb profiles | profile Magma Core
 luminargb effects                # list effects by group and their controls (works without the daemon)
