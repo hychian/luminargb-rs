@@ -6,7 +6,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::color::Rgb;
 use crate::device::DeviceId;
-use crate::effects::{self, DeviceKind, DeviceLayout, EffectConfig, Inputs, render_device};
+use crate::effects::{
+    self, DeviceKind, DeviceLayout, EffectConfig, Inputs, render_device, render_placed,
+};
 
 /// Ámbito al que apunta una capa de una escena.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -164,7 +166,7 @@ fn merge_segments(leds: Vec<(EffectConfig, Option<String>)>) -> Vec<Segment> {
 
 fn render_segment(seg: &Segment, dev: &DeviceLayout, t: f64, inputs: &Inputs) -> Vec<Rgb> {
     if seg.range.start == 0 && seg.range.end == dev.leds {
-        return render_device(&seg.effect, dev, t, inputs);
+        return render_placed(&seg.effect, dev, t, inputs);
     }
     let len = seg.range.len();
     let zones = seg
@@ -420,6 +422,49 @@ mod tests {
             id: DeviceId(id.into()),
             leds,
         }])
+    }
+
+    /// Las pinturas de los clientes ya traen el índice real de cada LED.
+    #[test]
+    fn paint_overlay_is_not_remapped() {
+        let dev = DeviceLayout {
+            id: crate::device::DeviceId("mat:test:0".into()),
+            kind: DeviceKind::Mousemat,
+            leds: 4,
+            ..Default::default()
+        };
+        let layout = crate::config::LedLayout {
+            start: 2,
+            reverse: true,
+            sides: None,
+        };
+        let inputs = Inputs {
+            led_layouts: [("mat:test:0".to_string(), layout)].into(),
+            ..Default::default()
+        };
+        let base = EffectConfig {
+            kind: EffectKind::Progress,
+            progress: 25,
+            brightness: 100,
+            primary: WHITE,
+            secondary: WHITE,
+            ..Default::default()
+        };
+        let red = Rgb::new(255, 0, 0);
+        let f = compose_frame(
+            &base,
+            &[],
+            &dev,
+            0.0,
+            &inputs,
+            None,
+            &[ov("a", 0, 0, paint("mat:test:0", vec![(1, red)]))],
+            &[],
+            None,
+        );
+        assert_eq!(f[2], WHITE, "el efecto sí sigue el orden físico");
+        assert_eq!(f[1], red, "la pintura no");
+        assert!(f[0] != red && f[3] != red);
     }
 
     #[test]

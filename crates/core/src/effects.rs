@@ -509,6 +509,44 @@ pub struct Inputs {
     pub gpu_zone_patterns: Vec<String>,
     /// Estado del coche (BeamNG por OutGauge).
     pub car: CarState,
+    /// Orden físico de los LEDs por dispositivo (`[layout]` de la config).
+    pub led_layouts: std::collections::BTreeMap<String, crate::config::LedLayout>,
+}
+
+impl Inputs {
+    /// Orden físico de `dev`, si está configurado y encaja. Los que tienen matriz de teclas o
+    /// varias zonas (placa) no se reordenan: ya tienen su propia geometría.
+    pub fn layout_for(&self, dev: &DeviceLayout) -> Option<&crate::config::LedLayout> {
+        self.led_layouts.get(dev.id.as_str()).filter(|l| {
+            l.check(dev.id.as_str(), dev.leds).is_ok()
+                && dev.zones.len() <= 1
+                && dev.keymap().is_none()
+        })
+    }
+}
+
+/// Fotograma del dispositivo entero con sus LEDs en el orden físico: el efecto se calcula
+/// sobre el recorrido del marco y cada LED toma el color de su casilla.
+pub fn render_placed(cfg: &EffectConfig, dev: &DeviceLayout, t: f64, inputs: &Inputs) -> Vec<Rgb> {
+    let logical = render_device(cfg, dev, t, inputs);
+    let Some(layout) = inputs.layout_for(dev) else {
+        return logical;
+    };
+    let n = logical.len();
+    // Los efectos que crecen desde el centro lo tienen en mitad del lado de abajo.
+    let centered = cfg.kind == EffectKind::Fire
+        || (cfg.audio.mirror
+            && matches!(
+                cfg.kind,
+                EffectKind::AudioSpectrum | EffectKind::AudioEqualizer
+            ));
+    let shift = match layout.side_ranges(n) {
+        Some([bottom, ..]) if centered => n / 2 + n - bottom.len() / 2,
+        _ => 0,
+    };
+    (0..n)
+        .map(|led| logical[(layout.position(led, n) + shift) % n])
+        .collect()
 }
 
 fn custom_or_default(color: Rgb, sentinel: Rgb, fallback: Rgb) -> Rgb {
@@ -538,7 +576,10 @@ pub fn render_device(cfg: &EffectConfig, dev: &DeviceLayout, t: f64, inputs: &In
         EffectKind::CoreMap => core_map(cfg, di, n, &inputs.telemetry.core_loads),
         EffectKind::DualThermo => dual_thermo(cfg, dev, inputs),
         EffectKind::SolarCycle => solar_cycle(cfg, n, inputs.minutes_of_day),
-        EffectKind::BeamngTach => beamng_tach(cfg, dev, t, &inputs.car),
+        EffectKind::BeamngTach => {
+            let sides = inputs.layout_for(dev).and_then(|l| l.side_ranges(n));
+            beamng_tach(cfg, dev, t, &inputs.car, sides.as_ref())
+        }
         EffectKind::AudioEqualizer => audio_equalizer(cfg, dev, &inputs.audio),
         EffectKind::Fire => fx2::fire(cfg, dev, t.max(0.0)),
         EffectKind::Rain => fx2::rain(cfg, dev, t.max(0.0)),
@@ -869,15 +910,53 @@ fn bar_body(cfg: &EffectConfig, n: usize, level: f64) -> Vec<Rgb> {
 }
 
 /// Ecualizador: cada dispositivo de un grupo (los módulos de RAM) es una columna con su
-/// franja de frecuencias. En un dispositivo suelto (teclado, alfombrilla) hace de espectro.
+/// franja de frecuencias. Un teclado con matriz lo dibuja en sus columnas de teclas; otro
+/// dispositivo suelto (la alfombrilla) hace de espectro.
 fn audio_equalizer(cfg: &EffectConfig, dev: &DeviceLayout, audio: &AudioLevels) -> Vec<Rgb> {
-    let o = cfg.audio;
-    let gain = 0.5 + cfg.sensitivity as f64 / 100.0;
     let cols = dev.kind_count.max(1);
     if cols == 1 {
-        return audio_spectrum(cfg, dev.leds, audio);
+        return match dev.keymap().filter(|k| k.height > 1 && k.width > 1) {
+            Some(km) => keyboard_equalizer(cfg, dev.leds, km, audio),
+            None => audio_spectrum(cfg, dev.leds, audio),
+        };
     }
-    let mut col = dev.kind_index.min(cols - 1);
+    let (level, peak) = column_level(cfg, audio, dev.kind_index.min(cols - 1), cols);
+    vertical_bar(cfg, dev.leds, level, peak)
+}
+
+/// Una barra por columna de teclas, de graves (izquierda) a agudos. Las teclas que no están en
+/// la matriz quedan apagadas.
+fn keyboard_equalizer(cfg: &EffectConfig, n: usize, km: &KeyMap, audio: &AudioLevels) -> Vec<Rgb> {
+    // `led0_top` describe los módulos de RAM; aquí las filas ya dicen dónde está arriba.
+    let mut bar_cfg = *cfg;
+    bar_cfg.audio.led0_top = false;
+    let bars: Vec<Vec<Rgb>> = (0..km.width)
+        .map(|col| {
+            let (level, peak) = column_level(&bar_cfg, audio, col, km.width);
+            vertical_bar(&bar_cfg, km.height, level, peak)
+        })
+        .collect();
+    km.positions(n)
+        .into_iter()
+        .map(|pos| {
+            pos.and_then(|(row, col)| {
+                let up = km.height.checked_sub(row + 1)?;
+                bars.get(col)?.get(up).copied()
+            })
+            .unwrap_or(Rgb::BLACK)
+        })
+        .collect()
+}
+
+/// Nivel y pico retenido (0–1) de la columna `col` de `cols`, con las opciones de `cfg.audio`.
+fn column_level(
+    cfg: &EffectConfig,
+    audio: &AudioLevels,
+    mut col: usize,
+    cols: usize,
+) -> (f64, Option<f64>) {
+    let o = cfg.audio;
+    let gain = 0.5 + cfg.sensitivity as f64 / 100.0;
     if o.reverse {
         col = cols - 1 - col;
     }
@@ -909,7 +988,7 @@ fn audio_equalizer(cfg: &EffectConfig, dev: &DeviceLayout, audio: &AudioLevels) 
     let peak = o
         .peak_hold
         .then(|| peaks[lo..hi].iter().copied().fold(0.0_f32, f32::max) as f64 * gain);
-    vertical_bar(cfg, dev.leds, level, peak)
+    (level, peak)
 }
 
 fn audio_pulse(cfg: &EffectConfig, di: usize, n: usize, audio: &AudioLevels) -> Vec<Rgb> {
@@ -971,13 +1050,35 @@ fn tach_base(dev: &DeviceLayout, car: &CarState) -> Vec<Rgb> {
     }
 }
 
-fn paint_signals(frame: &mut [Rgb], dev: &DeviceLayout, car: &CarState) {
+fn paint_signals(
+    frame: &mut [Rgb],
+    dev: &DeviceLayout,
+    car: &CarState,
+    sides: Option<&[std::ops::Range<usize>; 4]>,
+) {
     let amber = Rgb::new(255, 160, 0);
     if dev.kind_count > 1 {
         let is_left = car.signal_left && dev.kind_index == 0;
         let is_right = car.signal_right && dev.kind_index + 1 == dev.kind_count;
         if is_left || is_right {
             frame.fill(amber);
+        }
+    } else if let Some([_, left, _, right]) = sides {
+        // Alfombrilla con los lados configurados: su lateral de verdad.
+        if car.signal_left {
+            frame[left.clone()].fill(amber);
+        }
+        if car.signal_right {
+            frame[right.clone()].fill(amber);
+        }
+    } else if let Some(km) = dev.keymap().filter(|k| k.width > 1) {
+        // Teclado: el tercio de columnas de cada lado.
+        let third = (km.width / 3).max(1);
+        for (c, pos) in frame.iter_mut().zip(km.positions(dev.leds)) {
+            let Some((_, col)) = pos else { continue };
+            if (car.signal_left && col < third) || (car.signal_right && col >= km.width - third) {
+                *c = amber;
+            }
         }
     } else if !frame.is_empty() {
         let third = (frame.len() / 3).max(1);
@@ -991,7 +1092,13 @@ fn paint_signals(frame: &mut [Rgb], dev: &DeviceLayout, car: &CarState) {
     }
 }
 
-fn beamng_tach(cfg: &EffectConfig, dev: &DeviceLayout, t: f64, car: &CarState) -> Vec<Rgb> {
+fn beamng_tach(
+    cfg: &EffectConfig,
+    dev: &DeviceLayout,
+    t: f64,
+    car: &CarState,
+    sides: Option<&[std::ops::Range<usize>; 4]>,
+) -> Vec<Rgb> {
     let n = dev.leds;
     let b = cfg.brightness as i32;
     if !car.live {
@@ -1008,7 +1115,7 @@ fn beamng_tach(cfg: &EffectConfig, dev: &DeviceLayout, t: f64, car: &CarState) -
     }
 
     if (car.signal_left || car.signal_right) && blink(t, 1.5) {
-        paint_signals(&mut frame, dev, car);
+        paint_signals(&mut frame, dev, car, sides);
     }
 
     if (car.abs || car.tc) && blink(t, 7.5) {
@@ -1493,10 +1600,10 @@ mod tests {
             brightness: 100,
             ..Default::default()
         };
-        let f = beamng_tach(&cfg, &dev, 0.0, &car);
+        let f = beamng_tach(&cfg, &dev, 0.0, &car, None);
         assert_eq!(f[3], Rgb::WHITE);
         car.gear = 0;
-        let f = beamng_tach(&cfg, &dev, 0.0, &car);
+        let f = beamng_tach(&cfg, &dev, 0.0, &car, None);
         assert_eq!(f[0], Rgb::new(255, 0, 0));
     }
 
@@ -1527,6 +1634,190 @@ mod tests {
             bottom += lum(f[4]) + lum(f[5]);
         }
         assert!(bottom > top, "abajo {bottom} vs arriba {top}");
+    }
+
+    /// Teclado de 4 columnas × 3 filas, con el LED 12 fuera de la matriz.
+    fn wide_keyboard() -> DeviceLayout {
+        DeviceLayout {
+            kind: DeviceKind::Keyboard,
+            leds: 13,
+            zones: vec![ZoneLayout {
+                name: "Teclado".into(),
+                leds: 13,
+                keymap: Some(KeyMap {
+                    width: 4,
+                    height: 3,
+                    cells: (0..12).map(Some).collect(),
+                    ..Default::default()
+                }),
+            }],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn equalizer_uses_keyboard_columns_2d() {
+        let dev = wide_keyboard();
+        let mut audio = AudioLevels::default();
+        // Solo graves: la primera de las cuatro columnas.
+        audio.bands[..4].fill(1.0);
+        let mut cfg = EffectConfig {
+            kind: EffectKind::AudioEqualizer,
+            brightness: 100,
+            sensitivity: 50,
+            ..Default::default()
+        };
+        cfg.audio = AudioOptions {
+            smoothing: 0.0,
+            idle_line: false,
+            // Es de la RAM: no debe dar la vuelta al teclado.
+            led0_top: true,
+            ..Default::default()
+        };
+        let lit = |cfg: &EffectConfig, audio: &AudioLevels| -> Vec<usize> {
+            let inputs = Inputs {
+                audio: *audio,
+                ..Default::default()
+            };
+            render_device(cfg, &dev, 0.0, &inputs)
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| **c != Rgb::BLACK)
+                .map(|(i, _)| i)
+                .collect()
+        };
+        assert_eq!(lit(&cfg, &audio), [0, 4, 8]);
+        // Un tercio de nivel: solo la fila de abajo.
+        audio.bands[..4].fill(0.34);
+        assert_eq!(lit(&cfg, &audio), [8]);
+        cfg.audio.reverse = true;
+        assert_eq!(lit(&cfg, &audio), [11]);
+        // Estéreo: cada mitad con su canal.
+        cfg.audio.reverse = false;
+        cfg.audio.stereo = true;
+        audio.right[..8].fill(1.0);
+        assert_eq!(lit(&cfg, &audio), [2, 6, 10]);
+    }
+
+    #[test]
+    fn beamng_signals_use_keyboard_sides() {
+        let dev = wide_keyboard();
+        let amber = Rgb::new(255, 160, 0);
+        let cfg = EffectConfig {
+            kind: EffectKind::BeamngTach,
+            brightness: 100,
+            ..Default::default()
+        };
+        let mut car = live(0.1);
+        car.gear = 200; // sin tecla de marcha
+        let on = |car: &CarState| -> Vec<usize> {
+            beamng_tach(&cfg, &dev, 0.0, car, None)
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| **c == amber)
+                .map(|(i, _)| i)
+                .collect()
+        };
+        car.signal_left = true;
+        assert_eq!(on(&car), [0, 4, 8]);
+        car.signal_left = false;
+        car.signal_right = true;
+        assert_eq!(on(&car), [3, 7, 11]);
+    }
+
+    /// La alfombrilla real: 19 LEDs, el 12 abajo a la derecha y en sentido contrario.
+    fn mat() -> (DeviceLayout, Inputs) {
+        let dev = DeviceLayout {
+            id: crate::device::DeviceId("mousemat:prueba:0".into()),
+            kind: DeviceKind::Mousemat,
+            leds: 19,
+            ..Default::default()
+        };
+        let layout = crate::config::LedLayout {
+            start: 12,
+            reverse: true,
+            sides: Some([6, 3, 7, 3]),
+        };
+        let inputs = Inputs {
+            led_layouts: [("mousemat:prueba:0".to_string(), layout)].into(),
+            ..Default::default()
+        };
+        (dev, inputs)
+    }
+
+    #[test]
+    fn placed_progress_starts_at_the_physical_origin() {
+        let (dev, inputs) = mat();
+        let cfg = EffectConfig {
+            kind: EffectKind::Progress,
+            primary: Rgb::WHITE,
+            secondary: Rgb::WHITE,
+            brightness: 100,
+            progress: 16, // 3 de 19
+            ..Default::default()
+        };
+        let f = render_placed(&cfg, &dev, 0.0, &inputs);
+        let lit: Vec<usize> = (0..19).filter(|&i| f[i] == Rgb::WHITE).collect();
+        assert_eq!(lit, [10, 11, 12]);
+        // Sin orden configurado, como siempre.
+        assert_eq!(
+            render_placed(&cfg, &dev, 0.0, &Inputs::default()),
+            render_device(&cfg, &dev, 0.0, &Inputs::default())
+        );
+    }
+
+    #[test]
+    fn placed_signals_light_the_real_side() {
+        let (dev, mut inputs) = mat();
+        let layout = inputs.led_layouts["mousemat:prueba:0"];
+        let cfg = EffectConfig {
+            kind: EffectKind::BeamngTach,
+            brightness: 100,
+            ..Default::default()
+        };
+        let amber = Rgb::new(255, 160, 0);
+        for (left, side) in [(true, 6..9), (false, 16..19)] {
+            inputs.car = live(0.1);
+            inputs.car.signal_left = left;
+            inputs.car.signal_right = !left;
+            let f = render_placed(&cfg, &dev, 0.0, &inputs);
+            for (i, c) in f.iter().enumerate() {
+                assert_eq!(*c == amber, side.contains(&layout.position(i, 19)), "{i}");
+            }
+        }
+    }
+
+    #[test]
+    fn placed_mirror_has_bass_at_the_bottom_center() {
+        let (dev, mut inputs) = mat();
+        inputs.audio.bands[0] = 1.0;
+        let mut cfg = EffectConfig {
+            kind: EffectKind::AudioSpectrum,
+            primary: Rgb::WHITE,
+            secondary: Rgb::WHITE,
+            brightness: 100,
+            sensitivity: 50,
+            ..Default::default()
+        };
+        cfg.audio.mirror = true;
+        let f = render_placed(&cfg, &dev, 0.0, &inputs);
+        let layout = inputs.led_layouts["mousemat:prueba:0"];
+        let lit: Vec<usize> = (0..19)
+            .filter(|&i| f[i] == Rgb::WHITE)
+            .map(|i| layout.position(i, 19))
+            .collect();
+        assert_eq!(lit, [3], "mitad del lado de abajo");
+    }
+
+    #[test]
+    fn multi_zone_devices_are_not_reordered() {
+        let (mut dev, inputs) = mat();
+        assert!(inputs.layout_for(&dev).is_some());
+        dev.zones = vec![ZoneLayout::default(), ZoneLayout::default()];
+        assert!(inputs.layout_for(&dev).is_none());
+        dev.zones.clear();
+        dev.leds = 18; // ya no encaja
+        assert!(inputs.layout_for(&dev).is_none());
     }
 
     #[test]

@@ -424,7 +424,11 @@ async fn drive(ctx: &Arc<Ctx>, client: &OpenRgbClient, controllers: Vec<Controll
     let mut last_overlay_gen = 0u64;
     let mut last_output_cfg = {
         let s = ctx.lock();
-        (s.cfg.calibration.clone(), s.cfg.lighting.gpu_zones.clone())
+        (
+            s.cfg.calibration.clone(),
+            s.cfg.lighting.gpu_zones.clone(),
+            s.cfg.layout.clone(),
+        )
     };
     let mut last_mask: (
         std::collections::BTreeSet<String>,
@@ -446,6 +450,7 @@ async fn drive(ctx: &Arc<Ctx>, client: &OpenRgbClient, controllers: Vec<Controll
                 gpu_zones,
                 telemetry,
                 calibration,
+                led_layouts,
                 events,
                 night_cap,
                 dev_mask,
@@ -461,6 +466,7 @@ async fn drive(ctx: &Arc<Ctx>, client: &OpenRgbClient, controllers: Vec<Controll
                     s.cfg.lighting.gpu_zones.clone(),
                     s.telemetry.clone(),
                     s.cfg.calibration.clone(),
+                    s.cfg.layout.clone(),
                     // De noche (todo apagado) solo se ven los eventos con `when_dark`.
                     s.events
                         .layers(s.effect.kind == EffectKind::Off && s.layers.is_empty()),
@@ -481,10 +487,13 @@ async fn drive(ctx: &Arc<Ctx>, client: &OpenRgbClient, controllers: Vec<Controll
                 }
             }
             let overlay_layers = lumina_core::scene::overlay_effect_layers(&overlays);
-            // Calibración o zonas de GPU recargadas de `config.toml`: también con un efecto
+            // Calibración, zonas de GPU u orden de los LEDs recargados de `config.toml`: también con un efecto
             // estático se ven ya, no al siguiente keepalive.
-            if last_output_cfg.0 != calibration || last_output_cfg.1 != gpu_zones {
-                last_output_cfg = (calibration.clone(), gpu_zones.clone());
+            if last_output_cfg.0 != calibration
+                || last_output_cfg.1 != gpu_zones
+                || last_output_cfg.2 != led_layouts
+            {
+                last_output_cfg = (calibration.clone(), gpu_zones.clone(), led_layouts.clone());
                 for d in &mut devices {
                     d.dirty = true;
                 }
@@ -571,6 +580,7 @@ async fn drive(ctx: &Arc<Ctx>, client: &OpenRgbClient, controllers: Vec<Controll
                 minutes_of_day: proc::local_minutes_of_day(),
                 gpu_zone_patterns: gpu_zones.iter().map(|z| z.to_lowercase()).collect(),
                 car: ctx.car(),
+                led_layouts: led_layouts.clone(),
             };
 
             // Límite nocturno de brillo (1,0 fuera de la franja). Al entrar o salir, reenvío.

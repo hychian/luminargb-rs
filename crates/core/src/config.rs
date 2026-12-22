@@ -246,6 +246,26 @@ pub struct LedLayout {
 }
 
 impl LedLayout {
+    /// Casilla del recorrido (abajo de derecha a izquierda, izquierda hacia arriba, arriba de
+    /// izquierda a derecha y derecha hacia abajo) que ocupa el LED `led` de `n`.
+    pub fn position(&self, led: usize, n: usize) -> usize {
+        if n == 0 {
+            return 0;
+        }
+        let (start, led) = (self.start % n, led % n);
+        if self.reverse {
+            (start + n - led) % n
+        } else {
+            (start + led) % n
+        }
+    }
+
+    /// Casillas de cada lado `[abajo, izquierda, arriba, derecha]`, si los lados suman `n`.
+    pub fn side_ranges(&self, n: usize) -> Option<[std::ops::Range<usize>; 4]> {
+        let [b, l, t, r] = self.sides.filter(|s| s.iter().sum::<usize>() == n)?;
+        Some([0..b, b..b + l, b + l..b + l + t, b + l + t..b + l + t + r])
+    }
+
     /// Comprueba que encaja con un dispositivo de `leds` LEDs.
     pub fn check(&self, id: &str, leds: usize) -> Result<(), String> {
         if leds > 0 && self.start >= leds {
@@ -927,6 +947,31 @@ ssh_user = "hychian"
         let mut rules = crate::rules::default_rules();
         rules[0].scene = String::new();
         assert!(replace_list("", "rules", &rules).is_err());
+    }
+
+    #[test]
+    fn layout_position_and_sides() {
+        let l = LedLayout {
+            start: 12,
+            reverse: true,
+            sides: Some([6, 3, 7, 3]),
+        };
+        assert_eq!(l.position(12, 19), 0);
+        assert_eq!(l.position(11, 19), 1);
+        assert_eq!(l.position(13, 19), 18);
+        // Cada LED en una casilla distinta.
+        let mut all: Vec<usize> = (0..19).map(|i| l.position(i, 19)).collect();
+        all.sort_unstable();
+        assert_eq!(all, (0..19).collect::<Vec<_>>());
+        let plain = LedLayout {
+            start: 2,
+            ..Default::default()
+        };
+        assert_eq!((plain.position(0, 5), plain.position(4, 5)), (2, 1));
+        assert_eq!(l.side_ranges(19), Some([0..6, 6..9, 9..16, 16..19]));
+        assert_eq!(l.side_ranges(18), None);
+        assert_eq!(plain.side_ranges(5), None);
+        assert_eq!(l.position(3, 0), 0);
     }
 
     #[test]
