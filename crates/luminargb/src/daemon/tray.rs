@@ -11,7 +11,46 @@ use lumina_core::ipc::{GuiMode, Request, Snapshot};
 use lumina_core::power::PowerMode;
 use tokio::sync::mpsc::UnboundedSender;
 
-use super::{Ctx, spawn};
+use super::{Ctx, Shared, spawn};
+
+/// Preferencias del menú leídas de la configuración y perfiles actuales.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TrayPrefs {
+    favorites: Vec<String>,
+    quick_colors: Vec<(String, String)>,
+}
+
+/// Indica si el icono de la bandeja debe mostrarse encendido (efecto activo o alguna capa).
+fn icon_lit(snap: &Snapshot) -> bool {
+    snap.effect.kind != EffectKind::Off || !snap.layers.is_empty()
+}
+
+/// Lee de la configuración actual los perfiles favoritos existentes y los colores rápidos.
+fn menu_prefs(s: &Shared) -> TrayPrefs {
+    let favorites = s
+        .cfg
+        .lighting
+        .tray_profiles
+        .iter()
+        .filter(|n| s.profiles.get(n).is_some())
+        .cloned()
+        .collect();
+    TrayPrefs {
+        favorites,
+        quick_colors: s.cfg.lighting.quick_colors.clone(),
+    }
+}
+
+/// Lee la instantánea y las preferencias fuera del cierre de `ksni` y sin mantener el
+/// candado durante ningún `.await`.
+fn read_tray_state(ctx: &Ctx) -> (Snapshot, TrayPrefs) {
+    let snap = ctx.snapshot();
+    let prefs = {
+        let s = ctx.lock();
+        menu_prefs(&s)
+    };
+    (snap, prefs)
+}
 
 struct LuminaTray {
     snap: Snapshot,
@@ -120,10 +159,10 @@ impl Tray for LuminaTray {
     }
 
     fn icon_pixmap(&self) -> Vec<Icon> {
-        if self.snap.effect.kind == EffectKind::Off {
-            self.icon_off.clone()
-        } else {
+        if icon_lit(&self.snap) {
             self.icon_on.clone()
+        } else {
+            self.icon_off.clone()
         }
     }
 
@@ -346,22 +385,12 @@ impl Tray for LuminaTray {
 }
 
 pub async fn run(ctx: Arc<Ctx>, tx: UnboundedSender<Request>) {
-    let (favorites, quick_colors) = {
-        let s = ctx.lock();
-        let favs = s
-            .cfg
-            .lighting
-            .tray_profiles
-            .iter()
-            .filter(|n| s.profiles.get(n).is_some())
-            .cloned()
-            .collect();
-        (favs, s.cfg.lighting.quick_colors.clone())
-    };
+    let mut changed = ctx.changed.subscribe();
+    let (snap, prefs) = read_tray_state(&ctx);
     let tray = LuminaTray {
-        snap: ctx.snapshot(),
-        favorites,
-        quick_colors,
+        snap,
+        favorites: prefs.favorites,
+        quick_colors: prefs.quick_colors,
         tx,
         icon_on: icons(true),
         icon_off: icons(false),
@@ -376,13 +405,20 @@ pub async fn run(ctx: Arc<Ctx>, tx: UnboundedSender<Request>) {
             }
         }
     };
-    let mut changed = ctx.changed.subscribe();
     while changed.changed().await.is_ok() {
         // Agrupa ráfagas de cambios.
         tokio::time::sleep(std::time::Duration::from_millis(150)).await;
         changed.borrow_and_update();
-        let snap = ctx.snapshot();
-        if handle.update(|t| t.snap = snap).await.is_none() {
+        let (snap, prefs) = read_tray_state(&ctx);
+        if handle
+            .update(|t| {
+                t.snap = snap;
+                t.favorites = prefs.favorites;
+                t.quick_colors = prefs.quick_colors;
+            })
+            .await
+            .is_none()
+        {
             break;
         }
     }
@@ -398,5 +434,62 @@ impl LuminaTray {
             icon_on: self.icon_on.clone(),
             icon_off: self.icon_off.clone(),
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use lumina_core::effects::EffectConfig;
+    use lumina_core::scene::{Layer, Target};
+
+    use super::super::tests::test_shared;
+    use super::*;
+
+    #[test]
+    fn tray_icon_lit_when_only_layers_active() {
+        let mut snap = Snapshot {
+            effect: EffectConfig {
+                kind: EffectKind::Off,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(!icon_lit(&snap));
+
+        snap.layers.push(Layer {
+            target: Target::All,
+            effect: EffectConfig::default(),
+        });
+        assert!(icon_lit(&snap));
+
+        snap.layers.clear();
+        snap.effect.kind = EffectKind::Static;
+        assert!(icon_lit(&snap));
+    }
+
+    #[test]
+    fn menu_prefs_reloads_favorites_and_quick_colors() {
+        let mut s = test_shared();
+        let initial = menu_prefs(&s);
+        assert!(!initial.favorites.iter().any(|n| n == "Fuego"));
+
+        s.cfg.lighting.tray_profiles.push("Fuego".into());
+        s.cfg.lighting.tray_profiles.push("Inexistente".into());
+        s.cfg
+            .lighting
+            .quick_colors
+            .push(("Prueba".into(), "#123456".into()));
+
+        let updated = menu_prefs(&s);
+        assert_ne!(updated, initial);
+        assert!(updated.favorites.iter().any(|n| n == "Fuego"));
+        assert!(!updated.favorites.iter().any(|n| n == "Inexistente"));
+        assert!(
+            updated
+                .quick_colors
+                .iter()
+                .any(|(label, hex)| label == "Prueba" && hex == "#123456")
+        );
     }
 }
