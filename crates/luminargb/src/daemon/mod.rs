@@ -769,6 +769,23 @@ async fn handle_inner(ctx: &Arc<Ctx>, req: Request) -> Response {
     }
 }
 
+/// Recoge los avisos no bloqueantes de `cfg`, registra cada uno y los une con `"; "`.
+fn config_warnings(cfg: &Config) -> Option<String> {
+    let warnings = cfg.warnings();
+    for w in &warnings {
+        tracing::warn!("[config] {w}");
+    }
+    (!warnings.is_empty()).then(|| warnings.join("; "))
+}
+
+/// Aplica `next` al estado compartido y actualiza `config_error` con sus avisos.
+fn apply_shared_config(s: &mut Shared, next: Config) {
+    let config_error = config_warnings(&next);
+    s.events.set_configs(next.events.clone());
+    s.cfg = next;
+    s.config_error = config_error;
+}
+
 /// Sustituye `events` o `rules` en `config.toml` (sin tocar lo demás, con copia `.bak`) y
 /// aplica la configuración nueva. Si el resultado no es válido, no se escribe nada.
 async fn save_list<T: serde::Serialize + Send + 'static>(
@@ -788,12 +805,7 @@ async fn save_list<T: serde::Serialize + Send + 'static>(
         Ok(cfg)
     })
     .await??;
-    {
-        let mut s = ctx.lock();
-        s.events.set_configs(next.events.clone());
-        s.cfg = next;
-        s.config_error = None;
-    }
+    apply_shared_config(&mut ctx.lock(), next);
     tracing::info!("[config] {key} guardado desde la interfaz");
     ctx.effect_changed.notify_one();
     ctx.bump();
@@ -849,12 +861,7 @@ async fn config_watcher(ctx: Arc<Ctx>) {
         let (next, err) = lumina_core::config::reload(&prev, &text);
         match err {
             None => {
-                {
-                    let mut s = ctx.lock();
-                    s.events.set_configs(next.events.clone());
-                    s.cfg = next;
-                    s.config_error = None;
-                }
+                apply_shared_config(&mut ctx.lock(), next);
                 tracing::info!("[config] configuración recargada");
                 ctx.effect_changed.notify_one();
                 ctx.bump();
@@ -909,6 +916,7 @@ pub async fn run() -> Result<()> {
     let dir = config_dir();
     let cfg = Config::load_or_create(&Config::path())
         .with_context(|| format!("config inválida en {}", Config::path().display()))?;
+    let config_error = config_warnings(&cfg);
     let profiles = ProfileStore::load(&dir.join("profiles.toml"));
     let saved = SavedState::load(&dir);
     let cfg_events = cfg.events.clone();
@@ -928,7 +936,7 @@ pub async fn run() -> Result<()> {
     let ctx = Arc::new(Ctx {
         state: Mutex::new(Shared {
             cfg,
-            config_error: None,
+            config_error,
             profiles,
             effect: saved.effect.normalized(),
             layers: saved.layers,
@@ -1035,6 +1043,7 @@ pub async fn run() -> Result<()> {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
     use lumina_core::events::EventConfig;
@@ -1296,5 +1305,43 @@ mod tests {
         // Sin más renovaciones, caduca 10 s después de la última (a los 16 s).
         assert_eq!(mgr.expire(16.0).len(), 1);
         assert!(mgr.active().is_empty());
+    }
+
+    #[test]
+    fn startup_with_bad_rule_still_loads() {
+        let dir = std::env::temp_dir().join(format!("lumina-startup-warn-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        let raw = r#"
+[layout."mat:0"]
+sides = [0, 0, 0, 0]
+
+[[rules]]
+scene = "Noche"
+[rules.when]
+kind = "weekdays"
+value = []
+"#;
+        std::fs::write(&path, raw).unwrap();
+
+        let cfg = Config::load_or_create(&path).unwrap();
+        let startup_err = config_warnings(&cfg).unwrap();
+        assert!(startup_err.contains("rules[0].when:"), "{startup_err}");
+        assert!(startup_err.contains("layout.\"mat:0\":"), "{startup_err}");
+        assert!(startup_err.contains("; "), "{startup_err}");
+
+        // También al recargar y al aplicar `save_list`: mantiene avisos y limpia si se corrigen.
+        let mut s = test_shared();
+        let (reloaded, err) = lumina_core::config::reload(&s.cfg, raw);
+        assert!(err.is_none());
+        apply_shared_config(&mut s, reloaded);
+        assert_eq!(s.config_error.as_deref(), Some(startup_err.as_str()));
+        assert_eq!(s.cfg.rules.len(), 1);
+
+        apply_shared_config(&mut s, Config::default());
+        assert_eq!(s.config_error, None);
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
