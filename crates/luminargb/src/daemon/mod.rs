@@ -995,7 +995,7 @@ mod tests {
     use lumina_core::events::EventConfig;
     use lumina_core::scene::OverlayContent;
 
-    fn test_shared() -> Shared {
+    pub(super) fn test_shared() -> Shared {
         Shared {
             cfg: Config::default(),
             config_error: None,

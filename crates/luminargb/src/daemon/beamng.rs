@@ -106,55 +106,12 @@ pub async fn manage(ctx: Arc<super::Ctx>) {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
-    use std::collections::{BTreeMap, BTreeSet};
-
-    use lumina_core::audio_source::AudioSource;
-    use lumina_core::config::Config;
-    use lumina_core::effects::{DeviceKind, EffectConfig, Telemetry};
+    use lumina_core::effects::{DeviceKind, EffectConfig};
     use lumina_core::events::{EventConfig, EventKind, EventManager, EventState, EventUpdate};
-    use lumina_core::power::PowerStatus;
-    use lumina_core::profiles::ProfileStore;
     use lumina_core::scene::{Layer, OverlayContent, Target};
 
+    use super::super::tests::test_shared;
     use super::*;
-
-    fn test_shared() -> super::super::Shared {
-        super::super::Shared {
-            cfg: Config::default(),
-            config_error: None,
-            profiles: ProfileStore::load(std::path::Path::new("")),
-            effect: EffectConfig::default(),
-            profile_name: String::new(),
-            devices: Vec::new(),
-            openrgb_connected: false,
-            power: PowerStatus::default(),
-            telemetry: Telemetry::default(),
-            subscribers: 0,
-            fan_profile: String::new(),
-            fan_manual: BTreeMap::new(),
-            fan_notice: None,
-            audio_subscribers: 0,
-            flash: None,
-            layers: Vec::new(),
-            transition_ms: 300,
-            fan_conflict_checked: None,
-            audio_source: AudioSource::default(),
-            events: EventManager::new(Vec::new()),
-            timer: None,
-            user_scene_changed: false,
-            user_brightness_changed: false,
-            rule_inputs: None,
-            active_rule: None,
-            rule_states: Vec::new(),
-            rules_want_audio: false,
-            rule_test: None,
-            device_fps: Vec::new(),
-            disabled_devices: BTreeSet::new(),
-            device_brightness: BTreeMap::new(),
-            scene_meta: super::super::scene_meta::SceneMeta::new(0),
-            overlays: super::super::overlays::OverlayStore::default(),
-        }
-    }
 
     fn effect_with(kind: EffectKind) -> EffectConfig {
         EffectConfig {
