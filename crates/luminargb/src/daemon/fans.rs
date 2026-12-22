@@ -204,12 +204,28 @@ pub async fn init(ctx: &Arc<Ctx>) {
     }
 }
 
-/// Protección del modo manual: si la CPU se calienta demasiado, pasa a Máximo.
-pub async fn safety_check(ctx: &Arc<Ctx>, cpu_temp: f64) {
-    let manual = ctx.lock().fan_profile == MANUAL;
-    if manual && cpu_temp >= lumina_core::fans::MANUAL_SAFETY_TEMP {
-        let msg =
-            format!("CPU a {cpu_temp:.0} °C en modo manual: ventiladores al máximo por seguridad");
+fn manual_safety_alert(
+    cfg: &FanConfig,
+    fan_profile: &str,
+    t: &lumina_core::effects::Telemetry,
+) -> Option<String> {
+    if !cfg.enabled || fan_profile != MANUAL {
+        return None;
+    }
+    let (sensor, temp) =
+        lumina_core::fans::safety_exceeded(&cfg.safety, t.cpu_temp, t.gpu_temp, t.gpu_junction)?;
+    Some(format!(
+        "{sensor} a {temp:.0} °C en modo manual: ventiladores al máximo por seguridad"
+    ))
+}
+
+/// Protección del modo manual: si CPU, GPU o GPU (junction) superan su límite, pasa a Máximo.
+pub async fn safety_check(ctx: &Arc<Ctx>, t: &lumina_core::effects::Telemetry) {
+    let msg = {
+        let s = ctx.lock();
+        manual_safety_alert(&s.cfg.fans, &s.fan_profile, t)
+    };
+    if let Some(msg) = msg {
         tracing::warn!("[ventiladores] {msg}");
         if apply(ctx, lumina_core::fans::SAFETY_PROFILE).await.is_ok() {
             super::spawn::notify("LuminaRGB · Ventiladores", &msg);
@@ -328,5 +344,49 @@ pub fn snapshot(
         manual: manual_full,
         fans,
         notice,
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use lumina_core::effects::Telemetry;
+
+    #[test]
+    fn manual_safety_alert_reports_sensor_only_in_manual() {
+        let cfg = FanConfig::default();
+        let hot_gpu = Telemetry {
+            cpu_temp: 55.0,
+            gpu_temp: 92.0,
+            gpu_junction: 98.0,
+            ..Default::default()
+        };
+        assert_eq!(manual_safety_alert(&cfg, "Equilibrado", &hot_gpu), None);
+
+        let gpu_msg = manual_safety_alert(&cfg, MANUAL, &hot_gpu).unwrap();
+        assert!(gpu_msg.contains("GPU a 92 °C"), "{gpu_msg}");
+
+        let hot_junction = Telemetry {
+            cpu_temp: 55.0,
+            gpu_temp: 85.0,
+            gpu_junction: 106.0,
+            ..Default::default()
+        };
+        let junc_msg = manual_safety_alert(&cfg, MANUAL, &hot_junction).unwrap();
+        assert!(junc_msg.contains("GPU (junction) a 106 °C"), "{junc_msg}");
+
+        let hot_cpu = Telemetry {
+            cpu_temp: 86.0,
+            gpu_temp: 70.0,
+            gpu_junction: 80.0,
+            ..Default::default()
+        };
+        let cpu_msg = manual_safety_alert(&cfg, MANUAL, &hot_cpu).unwrap();
+        assert!(cpu_msg.contains("CPU a 86 °C"), "{cpu_msg}");
+
+        let mut disabled = cfg;
+        disabled.enabled = false;
+        assert_eq!(manual_safety_alert(&disabled, MANUAL, &hot_cpu), None);
     }
 }

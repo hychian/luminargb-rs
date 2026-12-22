@@ -7,10 +7,69 @@ use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 
 pub const MANUAL: &str = "Manual";
-/// Temperatura (°C) a partir de la cual el modo manual se abandona por seguridad.
+/// Temperatura (°C) por defecto a partir de la cual la CPU abandona el modo manual.
 pub const MANUAL_SAFETY_TEMP: f64 = 85.0;
+pub const SAFETY_MIN_TEMP: f64 = 60.0;
+pub const SAFETY_MAX_TEMP: f64 = 110.0;
 /// Perfil al que se pasa cuando salta la protección del modo manual.
 pub const SAFETY_PROFILE: &str = "Máximo";
+
+/// Límites de temperatura (°C) para abandonar el modo manual por seguridad.
+/// Valores de serie pensados para Ryzen + RX 6800 (100 °C edge / 110 °C junction críticos).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FanSafety {
+    pub cpu: f64,
+    pub gpu: f64,
+    pub gpu_junction: f64,
+}
+
+impl Default for FanSafety {
+    fn default() -> Self {
+        Self {
+            cpu: MANUAL_SAFETY_TEMP,
+            gpu: 90.0,
+            gpu_junction: 105.0,
+        }
+    }
+}
+
+fn clamp_safety_limit(limit: f64, default: f64) -> f64 {
+    if limit.is_finite() {
+        limit.clamp(SAFETY_MIN_TEMP, SAFETY_MAX_TEMP)
+    } else {
+        default
+    }
+}
+
+/// Primer sensor (`"CPU"`, `"GPU"` o `"GPU (junction)"`) que alcanza o supera su umbral,
+/// o `None`. Ignora lecturas `<= 0` o no finitas y acota cada umbral a `60..=110` °C
+/// (si el umbral no es finito usa el valor de serie).
+pub fn safety_exceeded(
+    safety: &FanSafety,
+    cpu_temp: f64,
+    gpu_temp: f64,
+    gpu_junction: f64,
+) -> Option<(&'static str, f64)> {
+    let defaults = FanSafety::default();
+    let checks = [
+        ("CPU", cpu_temp, safety.cpu, defaults.cpu),
+        ("GPU", gpu_temp, safety.gpu, defaults.gpu),
+        (
+            "GPU (junction)",
+            gpu_junction,
+            safety.gpu_junction,
+            defaults.gpu_junction,
+        ),
+    ];
+    checks.into_iter().find_map(|(name, temp, limit, default)| {
+        if !temp.is_finite() || temp <= 0.0 {
+            return None;
+        }
+        let threshold = clamp_safety_limit(limit, default);
+        (temp >= threshold).then_some((name, temp))
+    })
+}
 
 /// Un punto de la curva: (temperatura °C, porcentaje 0–100).
 pub type CurvePoint = (u8, u8);
@@ -87,6 +146,9 @@ pub struct FanConfig {
     pub manual: BTreeMap<String, u8>,
     /// Perfiles adicionales definidos por el usuario.
     pub profiles: Vec<FanProfile>,
+    /// Límites térmicos para salir del modo manual por seguridad.
+    #[serde(default)]
+    pub safety: FanSafety,
 }
 
 impl Default for FanConfig {
@@ -117,6 +179,7 @@ impl Default for FanConfig {
                 .map(|(k, v)| (k.to_string(), v))
                 .into(),
             profiles: vec![],
+            safety: FanSafety::default(),
         }
     }
 }
@@ -419,5 +482,121 @@ mod tests {
         let f = foreign_channels(&settings, read(&chip));
         assert_eq!(f.len(), 2, "{f:?}");
         assert!(f[0].contains("fan2") && f[1].contains("fan3"));
+    }
+
+    #[test]
+    fn safety_detects_each_sensor_at_exact_threshold() {
+        let s = FanSafety::default();
+        assert_eq!(safety_exceeded(&s, 84.9, 89.9, 104.9), None);
+
+        assert_eq!(safety_exceeded(&s, 85.0, 50.0, 60.0), Some(("CPU", 85.0)));
+        assert_eq!(safety_exceeded(&s, 50.0, 90.0, 60.0), Some(("GPU", 90.0)));
+        assert_eq!(
+            safety_exceeded(&s, 50.0, 80.0, 105.0),
+            Some(("GPU (junction)", 105.0))
+        );
+        // Si saltan varios, gana el primero en orden CPU → GPU → GPU (junction).
+        assert_eq!(safety_exceeded(&s, 90.0, 95.0, 110.0), Some(("CPU", 90.0)));
+    }
+
+    #[test]
+    fn safety_ignores_missing_or_invalid_readings() {
+        let s = FanSafety {
+            cpu: 60.0,
+            gpu: 60.0,
+            gpu_junction: 60.0,
+        };
+        assert_eq!(safety_exceeded(&s, 0.0, 0.0, 0.0), None);
+        assert_eq!(safety_exceeded(&s, -10.0, f64::NAN, f64::INFINITY), None);
+        assert_eq!(
+            safety_exceeded(&s, 0.0, 0.0, 60.0),
+            Some(("GPU (junction)", 60.0))
+        );
+    }
+
+    #[test]
+    fn safety_clamps_absurd_config_thresholds() {
+        let low = FanSafety {
+            cpu: 10.0,
+            gpu: -5.0,
+            gpu_junction: 59.0,
+        };
+        // Todos acotados a 60 °C.
+        assert_eq!(safety_exceeded(&low, 59.9, 59.9, 59.9), None);
+        assert_eq!(safety_exceeded(&low, 60.0, 40.0, 40.0), Some(("CPU", 60.0)));
+        assert_eq!(safety_exceeded(&low, 40.0, 60.0, 40.0), Some(("GPU", 60.0)));
+        assert_eq!(
+            safety_exceeded(&low, 40.0, 40.0, 60.0),
+            Some(("GPU (junction)", 60.0))
+        );
+
+        let high = FanSafety {
+            cpu: 500.0,
+            gpu: 200.0,
+            gpu_junction: 150.0,
+        };
+        // Todos acotados a 110 °C.
+        assert_eq!(safety_exceeded(&high, 109.9, 109.9, 109.9), None);
+        assert_eq!(
+            safety_exceeded(&high, 110.0, 80.0, 80.0),
+            Some(("CPU", 110.0))
+        );
+        assert_eq!(
+            safety_exceeded(&high, 80.0, 110.0, 80.0),
+            Some(("GPU", 110.0))
+        );
+        assert_eq!(
+            safety_exceeded(&high, 80.0, 80.0, 110.0),
+            Some(("GPU (junction)", 110.0))
+        );
+
+        // Umbrales no finitos vuelven al valor de serie.
+        let non_finite = FanSafety {
+            cpu: f64::NAN,
+            gpu: f64::INFINITY,
+            gpu_junction: f64::NEG_INFINITY,
+        };
+        assert_eq!(safety_exceeded(&non_finite, 84.9, 89.9, 104.9), None);
+        assert_eq!(
+            safety_exceeded(&non_finite, 85.0, 50.0, 50.0),
+            Some(("CPU", 85.0))
+        );
+        assert_eq!(
+            safety_exceeded(&non_finite, 50.0, 90.0, 50.0),
+            Some(("GPU", 90.0))
+        );
+        assert_eq!(
+            safety_exceeded(&non_finite, 50.0, 50.0, 105.0),
+            Some(("GPU (junction)", 105.0))
+        );
+    }
+
+    #[test]
+    fn old_fan_config_without_safety_loads_defaults() {
+        let old = r#"
+enabled = true
+chip = "nct6798"
+"#;
+        let parsed: FanConfig = toml::from_str(old).unwrap();
+        assert_eq!(parsed.safety, FanSafety::default());
+
+        let partial = r#"
+[safety]
+gpu = 94.0
+"#;
+        let parsed_partial: FanConfig = toml::from_str(partial).unwrap();
+        assert_eq!(
+            parsed_partial.safety,
+            FanSafety {
+                cpu: 85.0,
+                gpu: 94.0,
+                gpu_junction: 105.0,
+            }
+        );
+
+        // También en Config completa sin [fans.safety].
+        let full_old = "[fans]\nenabled = true\n";
+        let cfg: crate::config::Config = toml::from_str(full_old).unwrap();
+        assert_eq!(cfg.fans.safety, FanSafety::default());
     }
 }
