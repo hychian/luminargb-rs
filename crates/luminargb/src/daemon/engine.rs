@@ -288,6 +288,9 @@ struct Device {
     layout: DeviceLayout,
     last_sent: Option<Instant>,
     last_frame: Vec<Rgb>,
+    /// El último fotograma antes de los ajustes de salida (noche, brillo del dispositivo y
+    /// calibración): el fundido parte de él, porque se le vuelven a aplicar al enviarlo.
+    last_composed: Vec<Rgb>,
     /// Fotogramas enviados de verdad (con cambios) desde la última medición.
     sent: u32,
     /// Lo que se veía al cambiar de escena (origen del fundido).
@@ -395,6 +398,7 @@ async fn drive(ctx: &Arc<Ctx>, client: &OpenRgbClient, controllers: Vec<Controll
             layout,
             last_sent: None,
             last_frame: vec![],
+            last_composed: vec![],
             dirty: false,
             sent: 0,
             fade_from: None,
@@ -517,8 +521,8 @@ async fn drive(ctx: &Arc<Ctx>, client: &OpenRgbClient, controllers: Vec<Controll
                 }
                 fade_start = fade.then(Instant::now);
                 for d in &mut devices {
-                    d.fade_from = (fade && !d.last_frame.is_empty())
-                        .then(|| std::mem::take(&mut d.last_frame));
+                    d.fade_from =
+                        (fade && !d.last_composed.is_empty()).then(|| d.last_composed.clone());
                     d.last_frame.clear();
                 }
                 last_scene = Some(scene.clone());
@@ -662,6 +666,7 @@ async fn drive(ctx: &Arc<Ctx>, client: &OpenRgbClient, controllers: Vec<Controll
                     &events,
                     flash_target.as_ref().map(|(c, tg)| (*c, tg)),
                 );
+                d.last_composed.clone_from(&frame);
                 if night < 1.0 {
                     for c in &mut frame {
                         *c = c.scale(night);
@@ -788,6 +793,22 @@ mod tests {
         let cut = SceneStep::New { fade: false };
         assert_eq!(scene_step(Some(&dim), &other, 0), cut);
         assert_eq!(scene_step(None, &other, 300), cut);
+    }
+
+    #[test]
+    fn fade_from_composed_frame_applies_output_once() {
+        // Al 50 %, el primer fotograma del fundido se ve igual que el último de antes.
+        let composed = vec![Rgb::new(200, 100, 50); 3];
+        let mut shown = composed.clone();
+        device_finish(&mut shown, 50, true);
+        let next = vec![Rgb::BLACK; 3];
+        let mut first = lumina_core::scene::crossfade(&composed, &next, 0.0);
+        device_finish(&mut first, 50, true);
+        assert_eq!(first, shown);
+        // Partir de lo ya ajustado (como antes) lo dejaba a la mitad.
+        let mut twice = lumina_core::scene::crossfade(&shown, &next, 0.0);
+        device_finish(&mut twice, 50, true);
+        assert_ne!(twice, shown);
     }
 
     #[test]
