@@ -574,7 +574,15 @@ async fn handle_inner(ctx: &Arc<Ctx>, req: Request) -> Response {
             Err(e) => Response::err(e),
         },
         Request::SetPowerMode { mode } => match power::set_mode(ctx, mode).await {
-            Ok(msg) => Response::msg(msg),
+            Ok(msg) => {
+                // Modo elegido a mano: su escena no la deshace una regla al terminar. (Las
+                // reglas llaman a `power::set_mode` directamente y no pasan por aquí.)
+                let mut s = ctx.lock();
+                if power::mode_sets_scene(&s, mode) {
+                    s.user_scene_changed = true;
+                }
+                Response::msg(msg)
+            }
             Err(e) => Response::err(format!("{e:#}")),
         },
         Request::ScreenOff => match power::set_screen(false).await {

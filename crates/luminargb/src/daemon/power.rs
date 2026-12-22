@@ -94,9 +94,42 @@ impl PowerCtl {
         *self.inhibit.lock().unwrap_or_else(|e| e.into_inner()) = fd;
     }
 
+    /// Pide o suelta el inhibidor según el modo; si ya está como toca, no hace nada.
+    async fn sync_inhibit(&self, ctx: &Ctx, wants: bool) {
+        match inhibit_step(wants, self.is_inhibited()) {
+            InhibitStep::Keep => {}
+            InhibitStep::Release => self.set_inhibit(None),
+            InhibitStep::Acquire => match acquire_inhibit(ctx).await {
+                Ok(fd) => self.set_inhibit(Some(fd)),
+                Err(e) => tracing::warn!("[energía] no se pudo inhibir la suspensión: {e:#}"),
+            },
+        }
+    }
+
     fn is_inhibited(&self) -> bool {
         self.inhibit.lock().map(|g| g.is_some()).unwrap_or(false)
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InhibitStep {
+    Keep,
+    Acquire,
+    Release,
+}
+
+fn inhibit_step(wants: bool, has: bool) -> InhibitStep {
+    match (wants, has) {
+        (true, false) => InhibitStep::Acquire,
+        (false, true) => InhibitStep::Release,
+        _ => InhibitStep::Keep,
+    }
+}
+
+/// ¿Este modo de energía pone una escena (que existe)?
+pub fn mode_sets_scene(s: &super::Shared, mode: PowerMode) -> bool {
+    let name = &s.cfg.modes.get(mode).profile;
+    !name.is_empty() && s.profiles.get(name).is_some()
 }
 
 async fn tuned(ctx: &Ctx) -> Result<TunedProxy<'static>> {
@@ -155,10 +188,27 @@ pub async fn watch_tuned(ctx: Arc<Ctx>) {
             if !args.result {
                 continue;
             }
+            // `set_mode` provoca esta misma señal: se espera a que acabe y se mira el perfil
+            // que quedó. Si es el que ya apuntó, el cambio era suyo y no hay nada que hacer.
+            let _guard = ctx.power_ctl.switching.lock().await;
+            let profile = proxy
+                .active_profile()
+                .await
+                .unwrap_or_else(|_| args.profile.clone());
+            let mode = PowerMode::from_tuned(&profile);
+            let wants_inhibit = {
+                let s = ctx.lock();
+                if s.power.tuned_profile == profile {
+                    continue;
+                }
+                s.cfg.modes.get(mode).inhibit_sleep
+            };
+            ctx.power_ctl.sync_inhibit(&ctx, wants_inhibit).await;
             {
                 let mut s = ctx.lock();
-                s.power.tuned_profile = args.profile.clone();
-                s.power.mode = PowerMode::from_tuned(&args.profile);
+                s.power.tuned_profile = profile;
+                s.power.mode = mode;
+                s.power.sleep_inhibited = ctx.power_ctl.is_inhibited();
             }
             ctx.bump();
         }
@@ -337,5 +387,31 @@ pub async fn set_mode(ctx: &Arc<Ctx>, mode: PowerMode) -> Result<String> {
             mode.label(),
             warnings.join("; ")
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::test_shared;
+    use super::*;
+
+    #[test]
+    fn inhibitor_follows_mode_without_duplicates() {
+        assert_eq!(inhibit_step(true, false), InhibitStep::Acquire);
+        assert_eq!(inhibit_step(true, true), InhibitStep::Keep);
+        assert_eq!(inhibit_step(false, true), InhibitStep::Release);
+        assert_eq!(inhibit_step(false, false), InhibitStep::Keep);
+    }
+
+    #[test]
+    fn mode_sets_scene_only_if_it_exists() {
+        let mut s = test_shared();
+        let name = s.profiles.list()[0].profile.name.clone();
+        s.cfg.modes.desktop.profile = name;
+        assert!(mode_sets_scene(&s, PowerMode::Desktop));
+        s.cfg.modes.desktop.profile = "No existe".into();
+        assert!(!mode_sets_scene(&s, PowerMode::Desktop));
+        s.cfg.modes.desktop.profile.clear();
+        assert!(!mode_sets_scene(&s, PowerMode::Desktop));
     }
 }
