@@ -44,6 +44,9 @@ Built-in events (change them in `[[events]]` or in the Lighting panel):
 | Android | mouse pad | 15 | yes |
 | pomodoro (`timer`) | RAM | 30 | yes |
 
+On a keyboard with a key matrix, the equalizer draws one bar per key column and the BeamNG turn
+signals use the outer thirds of the keyboard.
+
 **Rules** (`[[rules]]`): while the condition holds, a scene is set or an action runs (`action`:
 brightness, power mode or LEDs off); when it stops holding, the previous state returns.
 Conditions: process running, Steam game, BeamNG (OutGauge), idle, screens off, power mode, time
@@ -56,7 +59,7 @@ read if some rule uses them.
 ## CLI
 
 ```bash
-luminargb status                 # devices, scene and sensors
+luminargb status                 # devices, scene (origin, layers, night limit) and sensors
 luminargb --version              # version and commit: "2.0.0 (v2, abc1234)"
 luminargb gui [--dashboard]      # Control Center: quick window or dashboard (works without the daemon)
 luminargb profiles | profile Magma Core
@@ -65,7 +68,7 @@ luminargb brightness 40
 luminargb off
 luminargb flash red --ms 800 --target kind:keyboard
 luminargb event build --id kernel --progress 0.4     # used by cc-build
-luminargb events | rules | devices
+luminargb events | rules | devices   # `rules` shows each rule's live state and action
 luminargb timer 25m              # pomodoro on the LEDs; `timer stop`
 luminargb audio source sistema|mic|app:<name>
 luminargb power status|server|desktop|performance|dpms
@@ -79,11 +82,17 @@ panel), and the tray's "Services…" item opens that panel.
 
 `~/.config/luminargb/config.toml` is created on first start and reloads by itself (about 2 s) when
 saved. If it has an error, the previous one stays in use and the error shows in `luminargb status`.
+Rules that can never work (no weekdays, empty `all`/`any`, impossible CPU load) and wrong `[layout]`
+values only warn there: the rest of the file still applies and the daemon still starts.
 Before each change from Control Center a `config.toml.bak` copy is saved; comments are kept.
 
 - **Power modes:** scene, units to stop, TuneD profile, display and suspend.
 - **Tray:** favorite scenes and quick colors.
 - **Devices:** max fps per device and calibration.
+- **LED order** (`[layout."<device id>"]`): `start`, `reverse` and, for a mouse pad, the LEDs per side
+  `sides = [bottom, left, top, right]`. Effects follow that physical order; BeamNG turn signals light
+  the real left and right sides. Devices with a key matrix or several zones ignore it. Colors painted
+  by clients (ambilight, mouse light) already use real LED indexes and are not reordered.
 - **Events and rules:** see above.
 
 Custom scenes are saved in `profiles.toml`, the last one in `state.toml`. Sensor history (24 h per
@@ -127,7 +136,7 @@ Profiles: **Silencioso** (quiet), **Equilibrado** (balanced), **Rendimiento** (p
 
 - **The chip runs the curves** (NCT6798, SmartFan IV): the daemon writes them once and uses no CPU. Each fan follows its usual sensor (CPU or board).
 - **Per-channel minimums:** `fan5` never drops below 60 %, in case it is the AIO pump. Custom curves must rise and end at ≥ 80 %.
-- **Manual:** if the CPU reaches 85 °C, it switches to "Máximo" by itself and warns. When the daemon exits it leaves a curve on the chip, so fans are never left at a fixed speed unwatched.
+- **Manual:** if the CPU reaches 85 °C, the GPU 90 °C or its hotspot (junction) 105 °C, it switches to "Máximo" by itself and warns. Change the limits in `[fans.safety]` (`cpu`, `gpu`, `gpu_junction`; 60–110 °C). When the daemon exits it leaves a curve on the chip, so fans are never left at a fixed speed unwatched.
 - **Power modes:** Server → Silencioso, Desktop → Equilibrado, Performance → Rendimiento. Change it in `[fans.modes]`.
 
 ```bash
