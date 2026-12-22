@@ -956,14 +956,15 @@ pub async fn run() -> Result<()> {
         lumina_core::ipc::socket_path().display()
     );
 
-    tokio::spawn(saver(ctx.clone()));
+    supervise("estado", ctx.clone(), |c| Box::pin(saver(c)));
     supervise("motor RGB", ctx.clone(), |c| Box::pin(engine::run(c)));
     supervise("telemetría", ctx.clone(), |c| Box::pin(telemetry::run(c)));
-    tokio::spawn(audio::manage(ctx.clone()));
-    tokio::spawn(beamng::manage(ctx.clone()));
-    tokio::spawn(events::run(ctx.clone()));
-    tokio::spawn(rules::run(ctx.clone()));
+    supervise("audio", ctx.clone(), |c| Box::pin(audio::manage(c)));
+    supervise("beamng", ctx.clone(), |c| Box::pin(beamng::manage(c)));
+    supervise("eventos", ctx.clone(), |c| Box::pin(events::run(c)));
+    supervise("reglas", ctx.clone(), |c| Box::pin(rules::run(c)));
     supervise("config", ctx.clone(), |c| Box::pin(config_watcher(c)));
+    // Sin supervisar: termina a propósito si no hay TuneD.
     tokio::spawn(power::watch_tuned(ctx.clone()));
     tokio::spawn(ipc::serve(ctx.clone(), listener));
     tokio::spawn(tray::run(ctx.clone(), tray_tx));

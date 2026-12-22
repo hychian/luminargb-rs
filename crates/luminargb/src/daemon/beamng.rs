@@ -47,6 +47,16 @@ async fn receive(sock: UdpSocket, out: Arc<Mutex<CarState>>, idle_after: Duratio
     }
 }
 
+/// Receptor en marcha. Al soltarlo (también si `manage` entra en pánico) se cancela y
+/// libera el puerto, para que el siguiente pueda abrirlo.
+struct Receiver(tokio::task::JoinHandle<()>);
+
+impl Drop for Receiver {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// ¿Hace falta escuchar OutGauge ahora (escena, capas, eventos, superposiciones, reglas o suscriptores)?
 pub(super) fn should_listen(
     s: &super::Shared,
@@ -59,7 +69,7 @@ pub(super) fn should_listen(
 /// Abre o cierra el socket según la escena (base, capas, eventos o superposiciones), si una
 /// regla espera a OutGauge para poner la escena de BeamNG o si hay clientes suscritos.
 pub async fn manage(ctx: Arc<super::Ctx>) {
-    let mut task: Option<tokio::task::JoinHandle<()>> = None;
+    let mut task: Option<Receiver> = None;
     let mut failed_at: Option<Instant> = None;
     loop {
         // Evaluar `rules_want_outgauge` antes de `ctx.lock()` para no bloquear `ctx` dos veces.
@@ -68,16 +78,22 @@ pub async fn manage(ctx: Arc<super::Ctx>) {
             .car_subscribers
             .load(std::sync::atomic::Ordering::Relaxed);
         let want = should_listen(&ctx.lock(), rules_want, subs);
+        // Si el receptor murió, se vuelve a abrir (con la misma pausa que un fallo al abrir).
+        if task.as_ref().is_some_and(|t| t.0.is_finished()) {
+            tracing::warn!("[beamng] el receptor se paró; se reabre en 10 s");
+            task = None;
+            failed_at = Some(Instant::now());
+        }
         match (want, task.is_some()) {
             (true, false) if failed_at.is_none_or(|t| t.elapsed() >= RETRY) => {
                 match UdpSocket::bind(ADDR).await {
                     Ok(sock) => {
                         tracing::info!("[beamng] escuchando OutGauge en {ADDR}");
-                        task = Some(tokio::spawn(receive(
+                        task = Some(Receiver(tokio::spawn(receive(
                             sock,
                             ctx.car_state.clone(),
                             IDLE_AFTER,
-                        )));
+                        ))));
                         failed_at = None;
                     }
                     Err(e) => {
@@ -91,9 +107,7 @@ pub async fn manage(ctx: Arc<super::Ctx>) {
                 }
             }
             (false, true) => {
-                if let Some(t) = task.take() {
-                    t.abort();
-                }
+                task = None;
                 *ctx.car_state.lock().unwrap_or_else(|e| e.into_inner()) = CarState::default();
             }
             (false, false) => failed_at = None,
@@ -246,6 +260,26 @@ mod tests {
 
         assert!(should_listen(&s, true, 0));
         assert!(should_listen(&s, false, 1));
+    }
+
+    #[tokio::test]
+    async fn dropping_receiver_frees_the_port() {
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = sock.local_addr().unwrap();
+        let out = Arc::new(Mutex::new(CarState::default()));
+        let r = Receiver(tokio::spawn(receive(sock, out, IDLE_AFTER)));
+        tokio::task::yield_now().await;
+        assert!(UdpSocket::bind(addr).await.is_err(), "ocupado");
+        drop(r);
+        let mut free = false;
+        for _ in 0..50 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            if UdpSocket::bind(addr).await.is_ok() {
+                free = true;
+                break;
+            }
+        }
+        assert!(free, "el puerto sigue ocupado");
     }
 
     fn packet(rpm: f32) -> Vec<u8> {
