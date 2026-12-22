@@ -295,7 +295,7 @@ fn format_status(s: &Snapshot, night_cap: Option<&NightCap>, minutes_of_day: u32
     } else {
         let total: usize = s.devices.iter().map(|d| d.leds).sum();
         if let Some(e) = &s.config_error {
-            let _ = writeln!(out, " ⚠ config.toml inválida (se usa la anterior): {e}");
+            let _ = writeln!(out, " ⚠ config.toml: {e}");
         }
         let _ = writeln!(out, " Dispositivos: {} ({total} LEDs)", s.devices.len());
         for d in &s.devices {
@@ -316,22 +316,15 @@ fn format_status(s: &Snapshot, night_cap: Option<&NightCap>, minutes_of_day: u32
     out
 }
 
-fn local_minutes_of_day() -> u32 {
-    unsafe {
-        let now = libc::time(std::ptr::null_mut());
-        let mut tm: libc::tm = std::mem::zeroed();
-        if libc::localtime_r(&now, &mut tm).is_null() {
-            return 12 * 60;
-        }
-        (tm.tm_hour * 60 + tm.tm_min) as u32
-    }
-}
-
 fn print_status(s: &Snapshot) {
     let night_cap = read_night_cap(&Config::path());
     print!(
         "{}",
-        format_status(s, night_cap.as_ref(), local_minutes_of_day())
+        format_status(
+            s,
+            night_cap.as_ref(),
+            daemon::proc::local_minutes_of_day() as u32
+        )
     );
 }
 

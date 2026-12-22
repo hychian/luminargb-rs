@@ -9,7 +9,7 @@ mod fans;
 mod ipc;
 mod overlays;
 mod power;
-mod proc;
+pub mod proc;
 mod rules;
 mod scene_meta;
 mod spawn;
