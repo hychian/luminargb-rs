@@ -13,7 +13,7 @@ use lumina_core::rules::{
     all_screens_off, steam_app_id,
 };
 
-use super::Ctx;
+use super::{Ctx, Shared};
 
 const EVERY: Duration = Duration::from_secs(3);
 
@@ -228,8 +228,11 @@ pub async fn run(ctx: Arc<Ctx>) {
             engine.rules_changed(&last_rules, &rules);
             last_rules = rules.clone();
         }
-        let testing = ctx.lock().rule_test.is_some();
-        if rules_idle(&rules, testing, engine.active_rule()) {
+        let (testing, holding) = {
+            let s = ctx.lock();
+            (s.rule_test.is_some(), s.rule_return.is_some())
+        };
+        if !holding && rules_idle(&rules, testing, engine.active_rule()) {
             let mut s = ctx.lock();
             s.rules_want_audio = false;
             s.rule_inputs = None;
@@ -352,41 +355,105 @@ pub async fn run(ctx: Arc<Ctx>) {
         }
         let effects = engine.step(&rules, &inputs, &current, now);
         let states = engine.states(&rules, now);
+        let active = engine.active_rule();
         {
             let mut s = ctx.lock();
             s.rule_inputs = Some(inputs);
-            s.active_rule = engine.active_rule();
+            s.active_rule = active;
             s.rule_states = states;
+            remember_scene(&mut s, &effects, active);
         }
-        let origin = rule_origin(&rules, engine.active_rule());
-        for eff in effects {
-            match eff {
-                RuleEffect::Scene(name) => match ctx.apply_profile(&name) {
-                    Ok(n) => {
-                        mark_origin(&ctx, origin.clone());
-                        tracing::info!("[reglas] escena: {n}")
-                    }
-                    Err(e) => tracing::warn!("[reglas] {e}"),
-                },
-                RuleEffect::Off => match ctx.apply_profile(OFF_SCENE) {
-                    Ok(n) => {
-                        mark_origin(&ctx, origin.clone());
-                        tracing::info!("[reglas] escena: {n}")
-                    }
-                    Err(e) => tracing::warn!("[reglas] {e}"),
-                },
-                RuleEffect::Brightness(b) => {
-                    let applied = ctx.set_brightness(b);
-                    tracing::info!("[reglas] brillo: {applied}%");
-                }
-                RuleEffect::Power(mode) => {
-                    if let Err(e) = super::power::set_mode(&ctx, mode).await {
-                        tracing::warn!("[reglas] modo de energía: {e:#}");
-                    }
-                }
+        // Primero el modo de energía: puede traer su propia escena, y la regla manda sobre ella.
+        for eff in &effects {
+            if let RuleEffect::Power(mode) = eff
+                && let Err(e) = super::power::set_mode(&ctx, *mode).await
+            {
+                tracing::warn!("[reglas] modo de energía: {e:#}");
             }
         }
+        let changed = apply_effects(
+            &mut ctx.lock(),
+            &rules,
+            &effects,
+            active,
+            super::scene_meta::now_unix(),
+        );
+        if changed {
+            ctx.scene_changed();
+        }
     }
+}
+
+/// Antes de que una regla cambie nada, guarda la escena del usuario.
+fn remember_scene(s: &mut Shared, effects: &[RuleEffect], active: Option<usize>) {
+    if active.is_some() && !effects.is_empty() && s.rule_return.is_none() {
+        s.rule_return = Some(s.scene_snapshot());
+    }
+}
+
+/// Aplica a la escena lo que decidió el motor; `true` si cambió algo.
+///
+/// Cuando ya no manda ninguna regla se devuelve la escena del usuario entera, no por su
+/// nombre: un color rápido o una escena retocada no tienen uno al que volver.
+fn apply_effects(
+    s: &mut Shared,
+    rules: &[Rule],
+    effects: &[RuleEffect],
+    active: Option<usize>,
+    now_unix: u64,
+) -> bool {
+    // El usuario eligió otra mientras tanto (cambiar el modo de energía tarda): manda él.
+    if s.user_scene_changed {
+        return false;
+    }
+    let origin = rule_origin(rules, active);
+    if active.is_none()
+        && let Some(mine) = s.rule_return.take()
+    {
+        tracing::info!("[reglas] escena: {} (la de antes)", mine.name);
+        let modified = mine.modified;
+        s.put_scene(mine);
+        s.scene_meta.on_scene(origin, now_unix);
+        s.scene_meta.modified = modified;
+        return true;
+    }
+    let mut changed = false;
+    for eff in effects {
+        let name = match eff {
+            RuleEffect::Scene(n) => n.as_str(),
+            RuleEffect::Off => OFF_SCENE,
+            RuleEffect::Brightness(_) | RuleEffect::Power(_) => continue,
+        };
+        // Una regla de brillo o energía releva a otra de escena: debajo vuelve la del usuario.
+        let wanted = active
+            .and_then(|i| rules.get(i))
+            .is_some_and(|r| r.action.is_none() && r.scene == name);
+        let mine = s.rule_return.clone().filter(|r| !wanted && r.name == name);
+        let done = match mine {
+            Some(mine) => {
+                s.put_scene(mine);
+                Ok(name.to_string())
+            }
+            None => s.put_profile(name),
+        };
+        match done {
+            Ok(n) => {
+                s.scene_meta.on_scene(origin.clone(), now_unix);
+                tracing::info!("[reglas] escena: {n}");
+                changed = true;
+            }
+            Err(e) => tracing::warn!("[reglas] {e}"),
+        }
+    }
+    // El brillo, al final: poner una escena trae el suyo.
+    for eff in effects {
+        if let RuleEffect::Brightness(b) = eff {
+            let b = s.put_brightness(*b);
+            tracing::info!("[reglas] brillo: {b}%");
+            changed = true;
+        }
+    }
+    changed
 }
 
 /// Origen de una escena que ponen las reglas: la regla activa por su nombre (o su escena);
@@ -401,13 +468,6 @@ pub fn rule_origin(
         Some(r) => OriginKind::Rule(r.scene.clone()),
         None => OriginKind::Manual,
     }
-}
-
-fn mark_origin(ctx: &super::Ctx, kind: lumina_core::ipc::OriginKind) {
-    ctx.lock()
-        .scene_meta
-        .on_scene(kind, super::scene_meta::now_unix());
-    ctx.bump();
 }
 
 #[cfg(test)]
@@ -435,7 +495,7 @@ mod tests {
 
     use super::*;
 
-    use lumina_core::rules::Rule;
+    use lumina_core::rules::{Rule, RuleAction};
 
     fn rule(when: Trigger) -> Rule {
         Rule {
@@ -601,5 +661,208 @@ mod tests {
         assert!(names.contains("bash") && names.contains("BeamNG.drive.x6"));
         assert_eq!(steam, Some(284160));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // ---------- de principio a fin: lo que ve el usuario
+
+    /// Un daemon de mentira: el motor de reglas y el estado, sin D-Bus ni LEDs.
+    struct Sim {
+        s: Shared,
+        engine: RuleEngine,
+        rules: Vec<Rule>,
+        now: f64,
+        car: bool,
+        screen_off: bool,
+    }
+
+    impl Sim {
+        fn new(rules: Vec<Rule>) -> Self {
+            let mut s = crate::daemon::tests::test_shared();
+            s.put_profile("Magma Core").unwrap();
+            Self {
+                s,
+                engine: RuleEngine::new(),
+                rules,
+                now: 0.0,
+                car: false,
+                screen_off: false,
+            }
+        }
+
+        /// Lo mismo que una vuelta de [`run`], con el modo de energía aparte.
+        fn tick(&mut self) -> Vec<RuleEffect> {
+            self.now += 3.0;
+            let inputs = RuleInputs {
+                outgauge_active: self.car,
+                screen_off: self.screen_off,
+                ..Default::default()
+            };
+            let current = Current {
+                scene: self.s.profile_name.clone(),
+                brightness: self.s.effect.brightness,
+                power: self.s.power.mode,
+            };
+            if std::mem::take(&mut self.s.user_scene_changed) {
+                self.engine.user_changed_scene();
+            }
+            if std::mem::take(&mut self.s.user_brightness_changed) {
+                self.engine.user_changed_brightness();
+            }
+            let effects = self.engine.step(&self.rules, &inputs, &current, self.now);
+            let active = self.engine.active_rule();
+            remember_scene(&mut self.s, &effects, active);
+            apply_effects(&mut self.s, &self.rules, &effects, active, 7);
+            effects
+        }
+
+        fn set(&mut self, car: bool, screen_off: bool) {
+            (self.car, self.screen_off) = (car, screen_off);
+            for _ in 0..30 {
+                self.tick();
+            }
+        }
+
+        /// Un color rápido, como `luminargb set`.
+        fn quick_color(&mut self) -> crate::daemon::SceneSnapshot {
+            self.s.put_scene(crate::daemon::SceneSnapshot {
+                name: "Color #ff0000".into(),
+                effect: lumina_core::effects::EffectConfig {
+                    primary: lumina_core::Rgb::new(255, 0, 0),
+                    brightness: 60,
+                    ..Default::default()
+                },
+                layers: vec![],
+                transition_ms: 300,
+                modified: false,
+            });
+            self.s.scene_snapshot()
+        }
+    }
+
+    fn car_rule(action: Option<RuleAction>) -> Rule {
+        Rule {
+            when: Trigger::OutgaugeActive,
+            scene: "BeamNG".into(),
+            action,
+            priority: 50,
+            ..Default::default()
+        }
+    }
+
+    fn off_rule() -> Rule {
+        Rule {
+            when: Trigger::ScreenOff,
+            action: Some(RuleAction::Off),
+            priority: 90,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn quick_color_comes_back_after_a_rule() {
+        for action in [
+            None,
+            Some(RuleAction::Off),
+            Some(RuleAction::Brightness(10)),
+        ] {
+            let mut sim = Sim::new(vec![car_rule(action.clone())]);
+            let mine = sim.quick_color();
+            sim.set(true, false);
+            assert_ne!(
+                sim.s.scene_snapshot(),
+                mine,
+                "{action:?}: la regla no hizo nada"
+            );
+            sim.set(false, false);
+            assert_eq!(sim.s.scene_snapshot(), mine, "{action:?}");
+        }
+    }
+
+    #[test]
+    fn tweaked_scene_comes_back_with_its_tweaks_and_layer_brightness() {
+        let mut sim = Sim::new(vec![car_rule(None)]);
+        sim.s.put_profile("Acuario").unwrap();
+        sim.s.effect.speed = 91;
+        sim.s.layers[0].effect.brightness = 40;
+        sim.s.scene_meta.modified = true;
+        let mine = sim.s.scene_snapshot();
+        sim.set(true, false);
+        assert_eq!(sim.s.profile_name, "BeamNG");
+        sim.set(false, false);
+        assert_eq!(sim.s.scene_snapshot(), mine);
+    }
+
+    #[test]
+    fn scene_survives_two_rules_in_a_row_and_a_deleted_rule() {
+        let mut sim = Sim::new(vec![car_rule(None), off_rule()]);
+        let mine = sim.quick_color();
+        sim.set(true, false);
+        sim.set(true, true);
+        assert_eq!(sim.s.profile_name, OFF_SCENE);
+        sim.set(true, false);
+        assert_eq!(sim.s.profile_name, "BeamNG");
+        let old = std::mem::take(&mut sim.rules);
+        sim.engine.rules_changed(&old, &[]);
+        sim.tick();
+        assert_eq!(sim.s.scene_snapshot(), mine);
+    }
+
+    #[test]
+    fn scene_picked_during_a_rule_stays() {
+        let mut sim = Sim::new(vec![car_rule(None), off_rule()]);
+        sim.set(true, false);
+        sim.s.mark_user_scene();
+        let picked = sim.quick_color();
+        sim.set(true, false);
+        assert_eq!(sim.s.scene_snapshot(), picked, "la regla la pisó");
+        // Otra regla por encima, y vuelta: la elegida, no la de antes de la primera.
+        sim.set(true, true);
+        assert_eq!(sim.s.profile_name, OFF_SCENE);
+        sim.set(false, false);
+        assert_eq!(sim.s.scene_snapshot(), picked);
+    }
+
+    #[test]
+    fn a_brightness_rule_after_a_scene_rule_dims_my_scene() {
+        let dim = Rule {
+            when: Trigger::ScreenOff,
+            action: Some(RuleAction::Brightness(10)),
+            priority: 90,
+            ..Default::default()
+        };
+        let mut sim = Sim::new(vec![car_rule(None), dim]);
+        let mine = sim.quick_color();
+        sim.set(true, false);
+        sim.set(true, true);
+        assert_eq!(sim.s.profile_name, mine.name);
+        assert_eq!(sim.s.effect.primary, mine.effect.primary);
+        assert_eq!(sim.s.effect.brightness, 10);
+        sim.set(false, false);
+        assert_eq!(sim.s.scene_snapshot(), mine);
+    }
+
+    #[test]
+    fn brightness_moved_during_a_rule_stays() {
+        let mut sim = Sim::new(vec![car_rule(None)]);
+        let mine = sim.quick_color();
+        sim.set(true, false);
+        let b = sim.s.put_brightness(25);
+        sim.s.mark_user_brightness(b);
+        sim.set(false, false);
+        assert_eq!(sim.s.profile_name, mine.name);
+        assert_eq!(sim.s.effect.primary, mine.effect.primary);
+        assert_eq!(sim.s.effect.brightness, 25);
+    }
+
+    #[test]
+    fn restart_in_the_middle_of_a_rule_keeps_my_scene() {
+        let mut sim = Sim::new(vec![car_rule(None)]);
+        let mine = sim.quick_color();
+        sim.set(true, false);
+        assert_eq!(sim.s.profile_name, "BeamNG");
+        let saved = sim.s.saved_state();
+        assert_eq!((saved.profile_name, saved.effect), (mine.name, mine.effect));
+        sim.set(false, false);
+        assert!(sim.s.rule_return.is_none());
     }
 }

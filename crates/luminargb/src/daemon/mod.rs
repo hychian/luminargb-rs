@@ -83,6 +83,29 @@ pub struct Shared {
     pub scene_meta: scene_meta::SceneMeta,
     /// Superposiciones efímeras de los clientes.
     pub overlays: overlays::OverlayStore,
+    /// Lo que había puesto el usuario antes de que mandara una regla: se devuelve entero al
+    /// acabar (puede ser un color o una escena retocada, sin nombre al que volver) y es lo
+    /// que se guarda en `state.toml` mientras tanto.
+    pub rule_return: Option<SceneSnapshot>,
+}
+
+/// Una escena completa, guardada o no.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SceneSnapshot {
+    pub name: String,
+    pub effect: EffectConfig,
+    pub layers: Vec<Layer>,
+    pub transition_ms: u32,
+    /// Retocada respecto a la guardada con ese nombre.
+    pub modified: bool,
+}
+
+/// El mismo brillo para el efecto base y todas las capas.
+fn set_brightness_of(effect: &mut EffectConfig, layers: &mut [Layer], brightness: u8) {
+    effect.brightness = brightness;
+    for l in layers {
+        l.effect.brightness = brightness;
+    }
 }
 
 /// Ventiladores leídos hace poco, con la configuración con la que se leyeron.
@@ -132,6 +155,86 @@ pub struct Ctx {
 }
 
 impl Shared {
+    pub fn scene_snapshot(&self) -> SceneSnapshot {
+        SceneSnapshot {
+            name: self.profile_name.clone(),
+            effect: self.effect,
+            layers: self.layers.clone(),
+            transition_ms: self.transition_ms,
+            modified: self.scene_meta.modified,
+        }
+    }
+
+    pub fn put_scene(&mut self, sc: SceneSnapshot) {
+        self.effect = sc.effect.normalized();
+        self.layers = sc
+            .layers
+            .into_iter()
+            .map(|l| Layer {
+                effect: l.effect.normalized(),
+                ..l
+            })
+            .collect();
+        self.transition_ms = sc.transition_ms.min(5_000);
+        self.profile_name = sc.name;
+        self.scene_meta.modified = sc.modified;
+    }
+
+    /// Pone una escena guardada; devuelve su nombre tal como está escrito.
+    pub fn put_profile(&mut self, name: &str) -> Result<String, String> {
+        let p = self
+            .profiles
+            .get(name)
+            .cloned()
+            .ok_or_else(|| format!("no existe el perfil «{name}»"))?;
+        self.put_scene(SceneSnapshot {
+            name: p.name.clone(),
+            effect: p.effect,
+            layers: p.layers,
+            transition_ms: p.transition_ms,
+            modified: self.scene_meta.modified,
+        });
+        Ok(p.name)
+    }
+
+    pub fn put_brightness(&mut self, brightness: u8) -> u8 {
+        let b = brightness.min(100);
+        set_brightness_of(&mut self.effect, &mut self.layers, b);
+        b
+    }
+
+    /// El usuario eligió una escena a mano: las reglas no la pisan al terminar.
+    pub fn mark_user_scene(&mut self) {
+        self.user_scene_changed = true;
+        self.rule_return = None;
+    }
+
+    /// El usuario movió el brillo a mano: también vale para la escena a la que se volverá.
+    pub fn mark_user_brightness(&mut self, brightness: u8) {
+        self.user_brightness_changed = true;
+        if let Some(r) = &mut self.rule_return {
+            set_brightness_of(&mut r.effect, &mut r.layers, brightness);
+        }
+    }
+
+    /// Lo que se guarda en disco: con una regla mandando, la escena del usuario.
+    fn saved_state(&self) -> SavedState {
+        let (name, effect, layers) = match &self.rule_return {
+            Some(r) => (&r.name, r.effect, &r.layers),
+            None => (&self.profile_name, self.effect, &self.layers),
+        };
+        SavedState {
+            profile_name: name.clone(),
+            effect,
+            layers: layers.clone(),
+            fan_profile: (!self.fan_profile.is_empty()).then(|| self.fan_profile.clone()),
+            fan_manual: self.fan_manual.clone(),
+            audio_source: self.audio_source.clone(),
+            disabled_devices: self.disabled_devices.clone(),
+            device_brightness: self.device_brightness.clone(),
+        }
+    }
+
     /// ¿Algún efecto de la escena (base o capas) cumple `f`?
     pub fn scene_uses(&self, f: impl Fn(EffectKind) -> bool) -> bool {
         f(self.effect.kind) || self.layers.iter().any(|l| f(l.effect.kind))
@@ -245,17 +348,7 @@ impl Ctx {
     }
 
     fn saved_state(&self) -> SavedState {
-        let s = self.lock();
-        SavedState {
-            profile_name: s.profile_name.clone(),
-            effect: s.effect,
-            layers: s.layers.clone(),
-            fan_profile: (!s.fan_profile.is_empty()).then(|| s.fan_profile.clone()),
-            fan_manual: s.fan_manual.clone(),
-            audio_source: s.audio_source.clone(),
-            disabled_devices: s.disabled_devices.clone(),
-            device_brightness: s.device_brightness.clone(),
-        }
+        self.lock().saved_state()
     }
 
     pub fn snapshot(&self) -> Snapshot {
@@ -358,53 +451,35 @@ impl Ctx {
     ) {
         {
             let mut s = self.lock();
-            s.effect = effect.normalized();
-            s.layers = layers
-                .into_iter()
-                .map(|l| Layer {
-                    effect: l.effect.normalized(),
-                    ..l
-                })
-                .collect();
-            s.transition_ms = transition_ms.min(5_000);
-            s.profile_name = name.into();
+            let modified = s.scene_meta.modified;
+            s.put_scene(SceneSnapshot {
+                name: name.into(),
+                effect,
+                layers,
+                transition_ms,
+                modified,
+            });
         }
+        self.scene_changed();
+    }
+
+    /// Tras cambiar la escena: repinta, guarda y avisa.
+    pub fn scene_changed(&self) {
         self.effect_changed.notify_one();
         self.save_requested.notify_one();
         self.bump();
     }
 
     pub fn apply_profile(&self, name: &str) -> Result<String, String> {
-        let profile = self.lock().profiles.get(name).cloned();
-        match profile {
-            Some(p) => {
-                self.apply_scene(p.effect, p.layers, p.transition_ms, p.name.clone());
-                Ok(p.name)
-            }
-            None => Err(format!("no existe el perfil «{name}»")),
-        }
+        let name = self.lock().put_profile(name)?;
+        self.scene_changed();
+        Ok(name)
     }
 
     pub fn set_brightness(&self, brightness: u8) -> u8 {
-        let (mut effect, layers, transition, name) = {
-            let s = self.lock();
-            (
-                s.effect,
-                s.layers.clone(),
-                s.transition_ms,
-                s.profile_name.clone(),
-            )
-        };
-        effect.brightness = brightness.min(100);
-        let layers = layers
-            .into_iter()
-            .map(|mut l| {
-                l.effect.brightness = effect.brightness;
-                l
-            })
-            .collect();
-        self.apply_scene(effect, layers, transition, name);
-        effect.brightness
+        let b = self.lock().put_brightness(brightness);
+        self.scene_changed();
+        b
     }
 }
 
@@ -451,7 +526,7 @@ pub async fn handle(ctx: &Arc<Ctx>, req: Request) -> Response {
 async fn handle_inner(ctx: &Arc<Ctx>, req: Request) -> Response {
     // Un cambio de escena a mano: las reglas no deben devolver la anterior al terminar.
     if scene_meta::is_user_scene_change(&req) {
-        ctx.lock().user_scene_changed = true;
+        ctx.lock().mark_user_scene();
     }
     match req {
         Request::Status => {
@@ -534,7 +609,7 @@ async fn handle_inner(ctx: &Arc<Ctx>, req: Request) -> Response {
         },
         Request::SetBrightness { brightness } => {
             let b = ctx.set_brightness(brightness);
-            ctx.lock().user_brightness_changed = true;
+            ctx.lock().mark_user_brightness(b);
             Response::msg(format!("Brillo: {b}%"))
         }
         Request::SetOverlay {
@@ -616,7 +691,7 @@ async fn handle_inner(ctx: &Arc<Ctx>, req: Request) -> Response {
                 // reglas llaman a `power::set_mode` directamente y no pasan por aquí.)
                 let mut s = ctx.lock();
                 if power::mode_sets_scene(&s, mode) {
-                    s.user_scene_changed = true;
+                    s.mark_user_scene();
                 }
                 Response::msg(msg)
             }
@@ -994,6 +1069,7 @@ pub async fn run() -> Result<()> {
             device_brightness: saved.device_brightness,
             scene_meta: scene_meta::SceneMeta::new(scene_meta::now_unix()),
             overlays: Default::default(),
+            rule_return: None,
             profile_name: saved.profile_name,
             devices: vec![],
             openrgb_connected: false,
@@ -1082,12 +1158,12 @@ pub async fn run() -> Result<()> {
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use lumina_core::events::EventConfig;
     use lumina_core::scene::OverlayContent;
 
-    pub(super) fn test_shared() -> Shared {
+    pub(crate) fn test_shared() -> Shared {
         Shared {
             cfg: Config::default(),
             config_error: None,
@@ -1122,6 +1198,7 @@ mod tests {
             device_brightness: BTreeMap::new(),
             scene_meta: scene_meta::SceneMeta::new(0),
             overlays: overlays::OverlayStore::default(),
+            rule_return: None,
         }
     }
 
