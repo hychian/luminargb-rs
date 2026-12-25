@@ -87,7 +87,6 @@ pub async fn run(ctx: Arc<Ctx>) {
         record_history(&ctx, &t, &mut last_history_save);
         ctx.lock().telemetry = t.clone();
         super::fans::safety_check(&ctx, &mut guard, &t).await;
-        super::fans::conflict_check(&ctx);
         // La bandeja solo necesita refrescarse cada ~10 s; los suscriptores reciben
         // la telemetría con sus propios eventos periódicos.
         if should_bump(period, subscribed, ticks) {

@@ -298,10 +298,17 @@ struct Device {
     /// Cambió una superposición, el brillo o la calibración: recomponer en cuanto lo permita
     /// su ritmo (si el fotograma sale igual, `send` no escribe nada).
     dirty: bool,
+    /// Empieza o acaba un destello: dura poco y no puede esperar ni en SMBus.
+    urgent: bool,
 }
 
-/// ¿Toca componer este dispositivo? Sin fotograma previo, siempre; si está `dirty`, enseguida
-/// salvo SMBus (a su límite de fps); si no, al vencer su periodo.
+fn smbus_period(fps: f64) -> Duration {
+    Duration::from_secs_f64(1.0 / fps.clamp(1.0, 60.0))
+}
+
+/// ¿Toca componer este dispositivo? Lo primero que se pinta, siempre; si hay algo nuevo que
+/// enseñar (`dirty`, o el fotograma anterior ya no vale), enseguida, salvo SMBus, que va a su
+/// límite de fps; si no, al vencer su periodo.
 fn is_due(
     no_frame: bool,
     dirty: bool,
@@ -310,12 +317,9 @@ fn is_due(
     dev_period: Duration,
     smbus_fps: f64,
 ) -> bool {
-    if no_frame {
-        return true;
-    }
     let past = |p: Duration| since_sent.is_none_or(|e| e >= p.mul_f64(0.9));
-    if dirty {
-        return !smbus || past(Duration::from_secs_f64(1.0 / smbus_fps.clamp(1.0, 60.0)));
+    if dirty || no_frame {
+        return !smbus || past(smbus_period(smbus_fps));
     }
     past(dev_period)
 }
@@ -400,6 +404,7 @@ async fn drive(ctx: &Arc<Ctx>, client: &OpenRgbClient, controllers: Vec<Controll
             last_frame: vec![],
             last_composed: vec![],
             dirty: false,
+            urgent: false,
             sent: 0,
             fade_from: None,
         });
@@ -542,6 +547,7 @@ async fn drive(ctx: &Arc<Ctx>, client: &OpenRgbClient, controllers: Vec<Controll
                 flash_was_active = flash.is_some();
                 for d in &mut devices {
                     d.last_frame.clear();
+                    d.urgent = true;
                 }
             }
             let FadeStep {
@@ -642,22 +648,23 @@ async fn drive(ctx: &Arc<Ctx>, client: &OpenRgbClient, controllers: Vec<Controll
                 period = period.min(dev_period);
                 // Margen del 10 %: el envío anterior acabó un poco después de empezar su
                 // fotograma, y sin margen se saltaría uno de cada dos.
-                let due = is_due(
-                    d.last_frame.is_empty(),
-                    d.dirty,
-                    d.layout.kind.is_smbus(),
-                    d.last_sent.map(|s| s.elapsed()),
-                    dev_period,
-                    smbus_fps,
-                );
+                let due = d.urgent
+                    || is_due(
+                        d.last_frame.is_empty(),
+                        d.dirty,
+                        d.layout.kind.is_smbus(),
+                        d.last_sent.map(|s| s.elapsed()),
+                        dev_period,
+                        smbus_fps,
+                    );
                 if !due {
-                    if d.dirty && d.layout.kind.is_smbus() {
-                        period =
-                            period.min(Duration::from_secs_f64(1.0 / smbus_fps.clamp(1.0, 60.0)));
+                    if (d.dirty || d.last_frame.is_empty()) && d.layout.kind.is_smbus() {
+                        period = period.min(smbus_period(smbus_fps));
                     }
                     continue;
                 }
                 d.dirty = false;
+                d.urgent = false;
                 let fade = match (&d.fade_from, fade_k) {
                     (Some(from), Some(k)) if fading => Some((from.as_slice(), k)),
                     _ => None,
@@ -760,8 +767,13 @@ mod tests {
         assert!(is_due(false, true, false, Some(ms(1)), slow, 10.0));
         // Sin cambios ni fotograma vencido: nada.
         assert!(!is_due(false, false, false, Some(ms(1)), slow, 10.0));
-        // Sin fotograma previo: siempre.
-        assert!(is_due(true, false, true, Some(ms(1)), slow, 10.0));
+        // Escena nueva: la RAM también espera su ritmo (arrastrar un color la inundaba); el
+        // teclado, no.
+        assert!(!is_due(true, false, true, Some(ms(20)), slow, 10.0));
+        assert!(is_due(true, false, true, Some(ms(95)), slow, 10.0));
+        assert!(is_due(true, false, false, Some(ms(1)), slow, 10.0));
+        // Lo primero que se pinta tras conectar, siempre.
+        assert!(is_due(true, false, true, None, slow, 10.0));
         assert!(is_due(false, false, true, Some(ms(950)), ms(1000), 10.0));
     }
 

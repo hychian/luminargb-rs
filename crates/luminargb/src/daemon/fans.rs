@@ -135,6 +135,7 @@ pub async fn apply(ctx: &Arc<Ctx>, name: &str) -> Result<String> {
         s.fan_notice = None;
     }
     ctx.request_save();
+    ctx.fans_wanted.notify_one();
     ctx.bump();
     Ok(format!("Ventiladores: {canonical}"))
 }
@@ -514,9 +515,84 @@ pub fn on_shutdown(ctx: &Ctx) {
     }
 }
 
-/// Estado para la bandeja, la ventana y la CLI (lecturas baratas de sysfs).
+/// Lo último que se leyó del chip.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FanReading {
+    available: bool,
+    writable: bool,
+    fans: Vec<FanStatus>,
+}
+
+/// Lee rpm y porcentajes. El nct6798 tarda ~100 ms cuando caduca su caché: solo se llama desde
+/// [`watch`], nunca al armar el estado.
+fn read_chip(cfg: &FanConfig) -> FanReading {
+    if !cfg.enabled {
+        return FanReading::default();
+    }
+    let Some(hw) = find_hwmon(&cfg.chip) else {
+        return FanReading::default();
+    };
+    let fans = cfg
+        .channels
+        .iter()
+        .filter_map(|c| {
+            let i = c.index()?;
+            Some(FanStatus {
+                id: c.id.clone(),
+                label: c.label.clone(),
+                rpm: read_num(&hw, &format!("fan{i}_input")).unwrap_or(0),
+                percent: pwm_to_pct(read_num(&hw, &format!("pwm{i}")).unwrap_or(0).min(255) as u8),
+                min_percent: c.min_percent,
+            })
+        })
+        .collect();
+    FanReading {
+        available: true,
+        writable: can_write(&hw, &cfg.channels),
+        fans,
+    }
+}
+
+/// Cada cuánto se releen los ventiladores con alguien mirando, y sin nadie (la bandeja).
+const READ_WATCHED: Duration = Duration::from_secs(5);
+const READ_IDLE: Duration = Duration::from_secs(10);
+
+/// Lee el chip a su ritmo en un hilo aparte, y comprueba si otro programa lo controla.
+pub async fn watch(ctx: Arc<Ctx>) {
+    loop {
+        let (cfg, watched) = {
+            let s = ctx.lock();
+            (s.cfg.fans.clone(), s.subscribers > 0)
+        };
+        let c = ctx.clone();
+        let reading = tokio::task::spawn_blocking(move || {
+            conflict_check(&c);
+            read_chip(&cfg)
+        })
+        .await
+        .unwrap_or_default();
+        let changed = {
+            let mut last = ctx.fan_reading.lock().unwrap_or_else(|e| e.into_inner());
+            let changed = *last != reading;
+            *last = reading;
+            changed
+        };
+        if changed && watched {
+            ctx.bump();
+        }
+        let every = if watched { READ_WATCHED } else { READ_IDLE };
+        tokio::select! {
+            _ = tokio::time::sleep(every) => {}
+            // Perfil recién cambiado: un momento para que giren y se vuelve a leer.
+            _ = ctx.fans_wanted.notified() => tokio::time::sleep(Duration::from_secs(1)).await,
+        }
+    }
+}
+
+/// Estado para la bandeja, Control Center y la CLI: lo último leído con el perfil de ahora.
 pub fn snapshot(
     cfg: &FanConfig,
+    reading: &FanReading,
     profile: &str,
     manual: &BTreeMap<String, u8>,
     notice: Option<String>,
@@ -524,39 +600,15 @@ pub fn snapshot(
     if !cfg.enabled {
         return FansSnapshot::default();
     }
-    let hw = find_hwmon(&cfg.chip);
-    let fans = hw
-        .as_deref()
-        .map(|hw| {
-            cfg.channels
-                .iter()
-                .filter_map(|c| {
-                    let i = c.index()?;
-                    Some(FanStatus {
-                        id: c.id.clone(),
-                        label: c.label.clone(),
-                        rpm: read_num(hw, &format!("fan{i}_input")).unwrap_or(0),
-                        percent: pwm_to_pct(
-                            read_num(hw, &format!("pwm{i}")).unwrap_or(0).min(255) as u8
-                        ),
-                        min_percent: c.min_percent,
-                    })
-                })
-                .collect()
-        })
-        .unwrap_or_default();
     let mut manual_full = cfg.manual.clone();
     manual_full.extend(manual.iter().map(|(k, v)| (k.clone(), *v)));
     FansSnapshot {
-        available: hw.is_some(),
-        writable: hw
-            .as_deref()
-            .map(|h| can_write(h, &cfg.channels))
-            .unwrap_or(false),
+        available: reading.available,
+        writable: reading.writable,
         profile: profile.to_string(),
         profiles: cfg.profile_names(),
         manual: manual_full,
-        fans,
+        fans: reading.fans.clone(),
         notice,
     }
 }
@@ -795,5 +847,30 @@ mod tests {
         // Se borró el perfil propio que estaba puesto.
         let old = slow_fixed();
         assert_eq!(again(&old, &cfg, "Noche").as_deref(), Some("Equilibrado"));
+    }
+
+    #[test]
+    fn state_uses_the_last_reading_with_the_current_profile() {
+        let cfg = FanConfig::default();
+        let reading = FanReading {
+            available: true,
+            writable: true,
+            fans: vec![FanStatus {
+                id: "fan2".into(),
+                rpm: 1200,
+                ..Default::default()
+            }],
+        };
+        let manual = BTreeMap::from([("fan2".to_string(), 33)]);
+        let s = snapshot(&cfg, &reading, MANUAL, &manual, Some("aviso".into()));
+        assert_eq!((s.profile.as_str(), s.fans[0].rpm), (MANUAL, 1200));
+        assert_eq!((s.manual["fan2"], s.manual["fan5"]), (33, 70));
+        assert_eq!(s.notice.as_deref(), Some("aviso"));
+        let off = FanConfig {
+            enabled: false,
+            ..cfg
+        };
+        let s = snapshot(&off, &reading, MANUAL, &manual, None);
+        assert_eq!(s, FansSnapshot::default());
     }
 }

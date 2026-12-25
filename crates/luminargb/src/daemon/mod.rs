@@ -108,20 +108,6 @@ fn set_brightness_of(effect: &mut EffectConfig, layers: &mut [Layer], brightness
     }
 }
 
-/// Ventiladores leídos hace poco, con la configuración con la que se leyeron.
-pub struct FansCache {
-    at: Instant,
-    key: (
-        String,
-        std::collections::BTreeMap<String, u8>,
-        Option<String>,
-    ),
-    snapshot: lumina_core::fans::FansSnapshot,
-}
-
-/// Cada cuánto se releen los ventiladores para el estado (las rpm no necesitan más).
-const FANS_CACHE_FOR: Duration = Duration::from_secs(5);
-
 pub struct Ctx {
     state: Mutex<Shared>,
     /// Cambia con cualquier modificación visible (bandeja, suscriptores).
@@ -149,9 +135,10 @@ pub struct Ctx {
     pub frame_subscribers: std::sync::atomic::AtomicUsize,
     /// Suscritos a `Topic::Car`: con alguno se escucha OutGauge aunque la escena no lo use.
     pub car_subscribers: std::sync::atomic::AtomicUsize,
-    /// Última lectura de los ventiladores para el estado: leer el chip (nct6798) cuesta
-    /// ~100 ms de kernel cuando caduca su caché, y el estado se arma cada segundo por cliente.
-    pub fans_cache: Mutex<Option<FansCache>>,
+    /// Última lectura de los ventiladores (la hace [`fans::watch`]).
+    pub fan_reading: Mutex<fans::FanReading>,
+    /// Pide releer los ventiladores ya.
+    pub fans_wanted: Notify,
 }
 
 impl Shared {
@@ -352,33 +339,19 @@ impl Ctx {
     }
 
     pub fn snapshot(&self) -> Snapshot {
-        let (fan_cfg, fan_profile, fan_manual, fan_notice) = {
-            let s = self.lock();
-            (
-                s.cfg.fans.clone(),
-                s.fan_profile.clone(),
-                s.fan_manual.clone(),
-                s.fan_notice.clone(),
-            )
-        };
-        let key = (fan_profile.clone(), fan_manual.clone(), fan_notice.clone());
-        let cached = self
-            .fans_cache
+        let reading = self
+            .fan_reading
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .filter(|c| c.at.elapsed() < FANS_CACHE_FOR && c.key == key)
-            .map(|c| c.snapshot.clone());
-        let fans = cached.unwrap_or_else(|| {
-            let snap = fans::snapshot(&fan_cfg, &fan_profile, &fan_manual, fan_notice);
-            *self.fans_cache.lock().unwrap_or_else(|e| e.into_inner()) = Some(FansCache {
-                at: Instant::now(),
-                key,
-                snapshot: snap.clone(),
-            });
-            snap
-        });
+            .clone();
         let s = self.lock();
+        let fans = fans::snapshot(
+            &s.cfg.fans,
+            &reading,
+            &s.fan_profile,
+            &s.fan_manual,
+            s.fan_notice.clone(),
+        );
         Snapshot {
             fans,
             profile_name: s.profile_name.clone(),
@@ -1118,7 +1091,8 @@ pub async fn run() -> Result<()> {
         history: Mutex::new(lumina_core::history::History::load()),
         frame_subscribers: std::sync::atomic::AtomicUsize::new(0),
         car_subscribers: std::sync::atomic::AtomicUsize::new(0),
-        fans_cache: Mutex::new(None),
+        fan_reading: Mutex::default(),
+        fans_wanted: Notify::new(),
     });
 
     power::init(&ctx).await;
@@ -1138,6 +1112,7 @@ pub async fn run() -> Result<()> {
     supervise("estado", ctx.clone(), |c| Box::pin(saver(c)));
     supervise("motor RGB", ctx.clone(), |c| Box::pin(engine::run(c)));
     supervise("telemetría", ctx.clone(), |c| Box::pin(telemetry::run(c)));
+    supervise("ventiladores", ctx.clone(), |c| Box::pin(fans::watch(c)));
     supervise("audio", ctx.clone(), |c| Box::pin(audio::manage(c)));
     supervise("beamng", ctx.clone(), |c| Box::pin(beamng::manage(c)));
     supervise("eventos", ctx.clone(), |c| Box::pin(events::run(c)));
