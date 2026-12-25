@@ -402,6 +402,52 @@ pub fn scenes_to_toml(scenes: &[Profile]) -> Result<String> {
     })?)
 }
 
+/// Las escenas pedidas por nombre; sin nombres, todas las propias.
+pub fn pick_scenes(all: Vec<ProfileInfo>, names: &[String]) -> Result<Vec<Profile>> {
+    if names.is_empty() {
+        let mine: Vec<Profile> = all
+            .into_iter()
+            .filter(|p| !p.builtin)
+            .map(|p| p.profile)
+            .collect();
+        if mine.is_empty() {
+            bail!("no tienes escenas propias; di el nombre de una de fábrica");
+        }
+        return Ok(mine);
+    }
+    names
+        .iter()
+        .map(|n| {
+            all.iter()
+                .find(|p| p.profile.name.eq_ignore_ascii_case(n.trim()))
+                .map(|p| p.profile.clone())
+                .with_context(|| format!("no existe la escena «{n}»"))
+        })
+        .collect()
+}
+
+/// Dispositivos con número de serie que nombra una escena.
+pub fn serials_in(scenes: &[Profile]) -> Vec<String> {
+    use crate::scene::Target;
+    fn device(t: &Target) -> Option<&str> {
+        match t {
+            Target::Device { id } | Target::Zone { id, .. } => Some(id.as_str()),
+            Target::Part { target, .. } => device(target),
+            Target::All | Target::Kind { .. } => None,
+        }
+    }
+    let mut out: Vec<String> = scenes
+        .iter()
+        .flat_map(|s| &s.layers)
+        .filter_map(|l| device(&l.target))
+        .filter(|id| id.contains(":sn-"))
+        .map(str::to_string)
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
 /// Lee escenas de un archivo ajeno. O valen todas o ninguna.
 pub fn scenes_from_toml(text: &str) -> Result<Vec<Profile>> {
     let file: ProfilesFile = toml::from_str(text).context("no es un archivo de escenas")?;
@@ -1133,5 +1179,41 @@ sensitivity = 50
         ] {
             assert!(scenes_from_toml(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn scene_export_picks_mine_and_warns_about_serials() {
+        use crate::scene::{Layer, Target};
+        let info = |name: &str, builtin| ProfileInfo {
+            profile: Profile {
+                name: name.into(),
+                description: String::new(),
+                effect: Default::default(),
+                layers: Vec::new(),
+                transition_ms: 300,
+            },
+            builtin,
+        };
+        let all = vec![info("Fuego", true), info("Mía", false)];
+        let names = |v: &[Profile]| v.iter().map(|p| p.name.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&pick_scenes(all.clone(), &[]).unwrap()), ["Mía"]);
+        let one = pick_scenes(all.clone(), &["fuego".into()]).unwrap();
+        assert_eq!(names(&one), ["Fuego"]);
+        assert!(pick_scenes(all.clone(), &["No".into()]).is_err());
+        assert!(pick_scenes(vec![info("Fuego", true)], &[]).is_err());
+        let mut mine = all[1].profile.clone();
+        for id in ["mat:prueba:sn-DEMO1", "ram:prueba:i2c-0x58"] {
+            mine.layers.push(Layer {
+                target: Target::Part {
+                    target: Box::new(Target::Device {
+                        id: crate::device::DeviceId(id.into()),
+                    }),
+                    index: 0,
+                    count: 2,
+                },
+                effect: Default::default(),
+            });
+        }
+        assert_eq!(serials_in(&[mine]), ["mat:prueba:sn-DEMO1"]);
     }
 }

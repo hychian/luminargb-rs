@@ -19,7 +19,6 @@ use lumina_core::events::EventUpdate;
 use lumina_core::fans::FanSafety;
 use lumina_core::ipc::{GuiMode, OriginKind, Request, Response, Snapshot, socket_path};
 use lumina_core::power::PowerMode;
-use lumina_core::profiles::{Profile, ProfileInfo};
 use lumina_core::rules::{Rule, RuleAction, RuleInputs, RuleState};
 use lumina_core::scene::Target;
 use lumina_core::settings::Settings;
@@ -184,52 +183,6 @@ fn expect_ok(resp: Response) -> Result<()> {
     }
 }
 
-/// Las escenas pedidas por nombre; sin nombres, todas las propias.
-fn pick_scenes(all: Vec<ProfileInfo>, names: &[String]) -> Result<Vec<Profile>> {
-    if names.is_empty() {
-        let mine: Vec<Profile> = all
-            .into_iter()
-            .filter(|p| !p.builtin)
-            .map(|p| p.profile)
-            .collect();
-        if mine.is_empty() {
-            bail!("no tienes escenas propias; di el nombre de una de fábrica");
-        }
-        return Ok(mine);
-    }
-    names
-        .iter()
-        .map(|n| {
-            all.iter()
-                .find(|p| p.profile.name.eq_ignore_ascii_case(n.trim()))
-                .map(|p| p.profile.clone())
-                .with_context(|| format!("no existe la escena «{n}»"))
-        })
-        .collect()
-}
-
-/// Dispositivos con número de serie que nombra una escena.
-fn serials_in(scenes: &[Profile]) -> Vec<String> {
-    use lumina_core::scene::Target;
-    fn device(t: &Target) -> Option<&str> {
-        match t {
-            Target::Device { id } | Target::Zone { id, .. } => Some(id.as_str()),
-            Target::Part { target, .. } => device(target),
-            Target::All | Target::Kind { .. } => None,
-        }
-    }
-    let mut out: Vec<String> = scenes
-        .iter()
-        .flat_map(|s| &s.layers)
-        .filter_map(|l| device(&l.target))
-        .filter(|id| id.contains(":sn-"))
-        .map(str::to_string)
-        .collect();
-    out.sort();
-    out.dedup();
-    out
-}
-
 fn scene(cmd: SceneCmd) -> Result<()> {
     match cmd {
         SceneCmd::Export {
@@ -241,9 +194,9 @@ fn scene(cmd: SceneCmd) -> Result<()> {
                 Response::Profiles { profiles } => profiles,
                 other => bail!("respuesta inesperada: {other:?}"),
             };
-            let scenes = pick_scenes(all, &names)?;
+            let scenes = lumina_core::profiles::pick_scenes(all, &names)?;
             let text = lumina_core::profiles::scenes_to_toml(&scenes)?;
-            for id in serials_in(&scenes) {
+            for id in lumina_core::profiles::serials_in(&scenes) {
                 eprintln!("[!] lleva el número de serie de un aparato tuyo: {id}");
             }
             let Some(path) = output else {
@@ -1696,44 +1649,5 @@ mod tests {
             timer_request(&["stop".into()]).unwrap(),
             Request::Timer { secs: 0, .. }
         ));
-    }
-
-    #[test]
-    fn scene_export_picks_mine_and_warns_about_serials() {
-        use lumina_core::scene::{Layer, Target};
-        let info = |name: &str, builtin| super::ProfileInfo {
-            profile: super::Profile {
-                name: name.into(),
-                description: String::new(),
-                effect: Default::default(),
-                layers: Vec::new(),
-                transition_ms: 300,
-            },
-            builtin,
-        };
-        let all = vec![info("Fuego", true), info("Mía", false)];
-        let names = |v: &[super::Profile]| v.iter().map(|p| p.name.clone()).collect::<Vec<_>>();
-        assert_eq!(
-            names(&super::pick_scenes(all.clone(), &[]).unwrap()),
-            ["Mía"]
-        );
-        let one = super::pick_scenes(all.clone(), &["fuego".into()]).unwrap();
-        assert_eq!(names(&one), ["Fuego"]);
-        assert!(super::pick_scenes(all.clone(), &["No".into()]).is_err());
-        assert!(super::pick_scenes(vec![info("Fuego", true)], &[]).is_err());
-        let mut mine = all[1].profile.clone();
-        for id in ["mat:prueba:sn-DEMO1", "ram:prueba:i2c-0x58"] {
-            mine.layers.push(Layer {
-                target: Target::Part {
-                    target: Box::new(Target::Device {
-                        id: lumina_core::device::DeviceId(id.into()),
-                    }),
-                    index: 0,
-                    count: 2,
-                },
-                effect: Default::default(),
-            });
-        }
-        assert_eq!(super::serials_in(&[mine]), ["mat:prueba:sn-DEMO1"]);
     }
 }

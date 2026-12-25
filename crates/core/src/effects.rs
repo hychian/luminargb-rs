@@ -623,6 +623,27 @@ pub(crate) fn on_tower(cfg: &EffectConfig, dev: &DeviceLayout, inputs: &Inputs) 
     geom::on_tower(cfg, dev, inputs)
 }
 
+/// Dónde cae cada LED en el conjunto (0–1, `y` hacia arriba) según los sitios de `inputs`; vacío
+/// si el dispositivo no tiene sitio.
+pub fn tower_spots(dev: &DeviceLayout, inputs: &Inputs) -> Vec<Option<(f64, f64)>> {
+    let cfg = EffectConfig {
+        kind: EffectKind::ALL
+            .into_iter()
+            .find(|k| k.spans_tower())
+            .unwrap_or(EffectKind::Off),
+        tower: true,
+        ..Default::default()
+    };
+    if !geom::on_tower(&cfg, dev, inputs) {
+        return Vec::new();
+    }
+    geom::place_in(&cfg, dev, inputs)
+        .spots
+        .iter()
+        .map(|s| s.map(|s| (s.x, s.y)))
+        .collect()
+}
+
 /// Fotograma del dispositivo entero con sus LEDs en el orden físico: el efecto se calcula
 /// sobre el recorrido del marco y cada LED toma el color de su casilla.
 pub fn render_placed(cfg: &EffectConfig, dev: &DeviceLayout, t: f64, inputs: &Inputs) -> Vec<Rgb> {
@@ -2769,6 +2790,25 @@ kind = "load_reactive"
             ..Default::default()
         };
         (devs, inputs)
+    }
+
+    #[test]
+    fn spots_follow_where_each_device_is() {
+        let (devs, mut inputs) = tower();
+        let x = |i: usize, inputs: &Inputs| -> Vec<f64> {
+            let all = tower_spots(&devs[i], inputs);
+            all.into_iter().flatten().map(|s| s.0).collect()
+        };
+        assert!(
+            x(0, &inputs).iter().all(|v| *v <= 0.3),
+            "el teclado, a la izquierda"
+        );
+        assert!(
+            x(2, &inputs).iter().all(|v| *v >= 0.7),
+            "la alfombrilla, a la derecha"
+        );
+        inputs.positions.remove("kb:0");
+        assert!(tower_spots(&devs[0], &inputs).is_empty());
     }
 
     #[test]
