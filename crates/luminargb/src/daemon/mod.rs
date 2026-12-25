@@ -1030,9 +1030,13 @@ pub async fn run() -> Result<()> {
     init_logging();
 
     let dir = config_dir();
-    let cfg = Config::load_or_create(&Config::path())
-        .with_context(|| format!("config inválida en {}", Config::path().display()))?;
-    let config_error = config_warnings(&cfg);
+    let (cfg, problem) = Config::load_for_start(&Config::path());
+    let warnings = config_warnings(&cfg);
+    if let Some(p) = &problem {
+        tracing::error!("[config] {p}");
+        spawn::notify("LuminaRGB · Configuración", p);
+    }
+    let config_error = problem.or(warnings);
     let profiles = ProfileStore::load(&dir.join("profiles.toml"));
     let saved = SavedState::load(&dir);
     let cfg_events = cfg.events.clone();

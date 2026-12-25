@@ -452,6 +452,37 @@ impl Config {
         }
     }
 
+    /// La configuración con la que arranca el daemon: siempre hay una. Un `config.toml` con un
+    /// error no puede dejar el PC sin luces ni control de ventiladores. El archivo malo no se
+    /// toca: al arreglarlo se recarga solo.
+    pub fn load_for_start(path: &Path) -> (Self, Option<String>) {
+        let problem = match Self::load_or_create(path) {
+            Ok(cfg) => return (cfg, None),
+            Err(e) => format!("{}: {e:#}", path.display()),
+        };
+        let mut bak = path.as_os_str().to_os_string();
+        bak.push(".bak");
+        match Self::load(Path::new(&bak)) {
+            Ok(cfg) => (
+                cfg,
+                Some(format!(
+                    "{problem}. Se usa la copia anterior (config.toml.bak)"
+                )),
+            ),
+            Err(_) => {
+                let mut cfg = Self::default();
+                // Los canales de serie pueden no ser los de este PC.
+                cfg.fans.enabled = false;
+                (
+                    cfg,
+                    Some(format!(
+                        "{problem}. Se usan los valores de serie y no se tocan los ventiladores"
+                    )),
+                )
+            }
+        }
+    }
+
     pub fn ssh_user(&self) -> String {
         if self.remote.ssh_user.trim().is_empty() {
             std::env::var("USER").unwrap_or_else(|_| "user".into())
@@ -1067,5 +1098,37 @@ value = []
         assert_eq!(warnings.len(), 2, "{warnings:?}");
         assert!(warnings[0].starts_with("rules[0].when:"));
         assert!(warnings[1].starts_with("layout.\"mat:0\":"));
+    }
+
+    #[test]
+    fn start_survives_a_broken_config() {
+        let dir = std::env::temp_dir().join(format!("lumina-arranque-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        let (path, bak) = (dir.join("config.toml"), dir.join("config.toml.bak"));
+        // Primera vez: se crea y sin problemas.
+        let (cfg, problem) = Config::load_for_start(&path);
+        assert_eq!((cfg, problem), (Config::default(), None));
+        assert!(path.exists());
+        // Roto, con una copia buena.
+        let broken = "[lighting]\nsmbus_max_fps = 0.0\n";
+        std::fs::write(&path, broken).unwrap();
+        std::fs::write(&bak, "[lighting]\nsmbus_max_fps = 7.0\n").unwrap();
+        let (cfg, problem) = Config::load_for_start(&path);
+        assert_eq!(cfg.lighting.smbus_max_fps, 7.0);
+        assert!(cfg.fans.enabled);
+        let problem = problem.unwrap();
+        assert!(
+            problem.contains("smbus_max_fps") && problem.contains(".bak"),
+            "{problem}"
+        );
+        // Rotos los dos: valores de serie, sin tocar los ventiladores.
+        std::fs::write(&bak, "esto no es toml [").unwrap();
+        let (cfg, problem) = Config::load_for_start(&path);
+        assert!(!cfg.fans.enabled);
+        assert!(problem.unwrap().contains("ventiladores"));
+        // El archivo del usuario sigue como estaba, para que lo arregle.
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), broken);
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
