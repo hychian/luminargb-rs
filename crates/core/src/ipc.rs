@@ -145,6 +145,13 @@ pub enum Request {
     SaveProfile {
         profile: Profile,
     },
+    /// Guarda escenas traídas de un archivo sin cambiar la que se ve: o todas o ninguna, y sin
+    /// `replace` no pisa las propias (3.0).
+    ImportProfiles {
+        profiles: Vec<Profile>,
+        #[serde(default)]
+        replace: bool,
+    },
     DeleteProfile {
         name: String,
     },

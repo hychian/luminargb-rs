@@ -91,6 +91,8 @@ luminargb set cyan -b 60         # solid color (#hex or name)
 luminargb brightness 40
 luminargb off
 luminargb on          # the scene that was on before `off`
+luminargb scene export "My scene" -o mine.toml   # without names, all of yours
+luminargb scene import mine.toml                # never overwrites yours without --force
 luminargb back        # previous scene (repeat to go further back)
 luminargb flash red --ms 800 --target kind:keyboard
 luminargb event build --id kernel --progress 0.4     # used by cc-build

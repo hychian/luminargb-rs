@@ -395,6 +395,49 @@ struct ProfilesFile {
     profiles: Vec<Profile>,
 }
 
+/// Escenas en un texto TOML para llevarlas a otro sitio (el mismo formato de `profiles.toml`).
+pub fn scenes_to_toml(scenes: &[Profile]) -> Result<String> {
+    Ok(toml::to_string_pretty(&ProfilesFile {
+        profiles: scenes.to_vec(),
+    })?)
+}
+
+/// Lee escenas de un archivo ajeno. O valen todas o ninguna.
+pub fn scenes_from_toml(text: &str) -> Result<Vec<Profile>> {
+    let file: ProfilesFile = toml::from_str(text).context("no es un archivo de escenas")?;
+    let mut out: Vec<Profile> = Vec::new();
+    for (i, p) in file.profiles.into_iter().enumerate() {
+        let p = cleaned(p).with_context(|| format!("escena {}", i + 1))?;
+        if out.iter().any(|o| o.name.eq_ignore_ascii_case(&p.name)) {
+            bail!("«{}» está dos veces en el archivo", p.name);
+        }
+        out.push(p);
+    }
+    if out.is_empty() {
+        bail!("el archivo no trae ninguna escena");
+    }
+    Ok(out)
+}
+
+/// Lo que se exige a una escena para guardarla, con los valores en su rango.
+fn cleaned(mut p: Profile) -> Result<Profile> {
+    p.name = p.name.trim().to_string();
+    if p.name.is_empty() {
+        bail!("el perfil necesita un nombre");
+    }
+    if p.uses_unknown() {
+        bail!(
+            "«{}»: la escena usa un efecto que esta versión no conoce",
+            p.name
+        );
+    }
+    p.effect = p.effect.normalized();
+    for layer in &mut p.layers {
+        layer.effect = layer.effect.normalized();
+    }
+    Ok(p)
+}
+
 #[derive(Clone, Debug)]
 struct BrokenFile {
     copy: Option<PathBuf>,
@@ -549,34 +592,44 @@ impl ProfileStore {
             .any(|p| p.name.eq_ignore_ascii_case(name.trim()))
     }
 
-    pub fn save(&mut self, mut profile: Profile) -> Result<()> {
+    pub fn save(&mut self, profile: Profile) -> Result<()> {
+        self.import(vec![profile], true)
+    }
+
+    /// Guarda varias escenas de una vez: o todas o ninguna. Con `replace` a `false` no pisa las
+    /// que ya existen.
+    pub fn import(&mut self, scenes: Vec<Profile>, replace: bool) -> Result<()> {
         self.ensure_not_broken()?;
-        profile.name = profile.name.trim().to_string();
-        if profile.name.is_empty() {
-            bail!("el perfil necesita un nombre");
+        let before = self.custom.clone();
+        for p in scenes {
+            let done = cleaned(p).and_then(|p| self.place(p, replace));
+            if let Err(e) = done {
+                self.custom = before;
+                return Err(e);
+            }
         }
-        if self.is_builtin(&profile.name) {
-            bail!(
-                "«{}» es un perfil de fábrica; usa otro nombre",
-                profile.name
-            );
+        let saved = self.write();
+        if saved.is_err() {
+            self.custom = before;
         }
-        if profile.uses_unknown() {
-            bail!("la escena usa un efecto que esta versión no conoce");
-        }
-        profile.effect = profile.effect.normalized();
-        for layer in &mut profile.layers {
-            layer.effect = layer.effect.normalized();
+        saved
+    }
+
+    fn place(&mut self, p: Profile, replace: bool) -> Result<()> {
+        if self.is_builtin(&p.name) {
+            bail!("«{}» es un perfil de fábrica; usa otro nombre", p.name);
         }
         match self
             .custom
             .iter_mut()
-            .find(|p| p.name.eq_ignore_ascii_case(&profile.name))
+            .find(|c| c.name.eq_ignore_ascii_case(&p.name))
         {
-            Some(existing) => *existing = profile,
-            None => self.custom.push(profile),
+            Some(old) if *old == p => {}
+            Some(_) if !replace => bail!("ya tienes una escena «{}»", p.name),
+            Some(old) => *old = p,
+            None => self.custom.push(p),
         }
-        self.write()
+        Ok(())
     }
 
     pub fn delete(&mut self, name: &str) -> Result<()> {
@@ -1030,5 +1083,55 @@ sensitivity = 50
 
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).ok();
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn scenes_travel_and_never_step_on_mine() {
+        let dir = std::env::temp_dir().join(format!("lumina-import-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("profiles.toml");
+        let mut store = ProfileStore::load(&path);
+        let mut mine = store.get("Acuario").unwrap().clone();
+        mine.name = "Mía".into();
+        store.save(mine.clone()).unwrap();
+        // Ida y vuelta.
+        let text = scenes_to_toml(std::slice::from_ref(&mine)).unwrap();
+        assert_eq!(scenes_from_toml(&text).unwrap(), vec![mine.clone()]);
+        store.import(vec![mine.clone()], false).unwrap();
+        // Otra con el mismo nombre no la pisa, y la que venía con ella tampoco entra.
+        let mut other = mine.clone();
+        other.effect.speed = 1;
+        let new = Profile {
+            name: "Nueva".into(),
+            ..mine.clone()
+        };
+        assert!(
+            store
+                .import(vec![new.clone(), other.clone()], false)
+                .is_err()
+        );
+        assert_eq!(store.get("mía"), Some(&mine));
+        assert_eq!(store.get("Nueva"), None, "o todas o ninguna");
+        assert_eq!(ProfileStore::load(&path).get("Nueva"), None);
+        // Con permiso, sí.
+        store.import(vec![new, other.clone()], true).unwrap();
+        assert_eq!(ProfileStore::load(&path).get("Mía"), Some(&other));
+        assert!(ProfileStore::load(&path).get("Nueva").is_some());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_bad_scene_file_is_refused_whole() {
+        let ok = "[[profile]]\nname = \"A\"\n[profile.effect]\nkind = \"fire\"\nspeed = 200\n";
+        assert_eq!(scenes_from_toml(ok).unwrap()[0].effect.speed, 100);
+        for bad in [
+            "",
+            "esto no es toml",
+            "[[profile]]\nname = \" \"\n[profile.effect]\nkind = \"fire\"\n",
+            "[[profile]]\nname = \"F\"\n[profile.effect]\nkind = \"del_futuro\"\n",
+            &format!("{ok}{}", ok.replace("\"A\"", "\"a\"")),
+        ] {
+            assert!(scenes_from_toml(bad).is_err(), "{bad}");
+        }
     }
 }

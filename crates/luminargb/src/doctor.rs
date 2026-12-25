@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::time::{Duration, Instant};
 
+use lumina_core::client::request_at;
 use lumina_core::config::{Config, config_dir};
 use lumina_core::fans::FanConfig;
 use lumina_core::ipc::{PROTOCOL, Request, Response, Snapshot, socket_path};
@@ -193,6 +194,8 @@ pub struct Facts {
     pub rules_need_virsh: bool,
     pub programs: ProgramsProbe,
     pub control_center: Option<PathBuf>,
+    /// Sistema inmutable (Silverblue, Bazzite…): ahí `dnf install` no vale.
+    pub ostree: bool,
 }
 
 fn trigger_uses_virsh(t: &Trigger) -> bool {
@@ -570,6 +573,14 @@ fn check_tuned(facts: &Facts) -> Check {
     }
 }
 
+fn install_command(package: &str, ostree: bool) -> String {
+    if ostree {
+        format!("rpm-ostree install {package}   (y reiniciar)")
+    } else {
+        format!("sudo dnf install {package}")
+    }
+}
+
 fn check_programs(facts: &Facts) -> Vec<Check> {
     let required = [
         ("pw-record", &facts.programs.pw_record, "pipewire-utils"),
@@ -601,7 +612,7 @@ fn check_programs(facts: &Facts) -> Vec<Check> {
             out.push(Check::fail(
                 format!("Programa «{name}»"),
                 "no encontrado en PATH",
-                format!("sudo dnf install {pkg}"),
+                install_command(pkg, facts.ostree),
             ));
         }
     }
@@ -615,7 +626,7 @@ fn check_programs(facts: &Facts) -> Vec<Check> {
             None => out.push(Check::warn(
                 "Programa «virsh»",
                 "no encontrado en PATH (usado por una regla VmRunning)",
-                "sudo dnf install libvirt-client",
+                install_command("libvirt-client", facts.ostree),
             )),
         }
     }
@@ -721,6 +732,7 @@ fn collect_facts() -> Facts {
         rules_need_virsh,
         programs,
         control_center,
+        ostree: Path::new("/run/ostree-booted").exists(),
     }
 }
 
@@ -1007,8 +1019,10 @@ mod tests {
     }
 
     fn healthy_facts() -> Facts {
-        let mut snapshot = Snapshot::default();
-        snapshot.openrgb_connected = true;
+        let mut snapshot = Snapshot {
+            openrgb_connected: true,
+            ..Default::default()
+        };
         snapshot.devices = vec![
             DeviceLayout {
                 index: 0,
@@ -1081,6 +1095,7 @@ mod tests {
             rules_need_virsh: false,
             programs: all_programs(),
             control_center: Some(PathBuf::from("/tmp/bin/control-center")),
+            ostree: false,
         }
     }
 
@@ -1207,6 +1222,19 @@ mod tests {
             Some("systemctl --user restart luminargb")
         );
         assert_eq!(exit_status_code(&list_proto), 1);
+    }
+
+    #[test]
+    fn immutable_systems_are_not_told_to_use_dnf() {
+        let mut f = healthy_facts();
+        f.programs.wl_copy = None;
+        let fix = |f: &Facts| {
+            let bad = checks(f).into_iter().find(|c| c.level == Level::Fail);
+            bad.and_then(|c| c.fix).unwrap()
+        };
+        assert_eq!(fix(&f), "sudo dnf install wl-clipboard");
+        f.ostree = true;
+        assert!(fix(&f).starts_with("rpm-ostree install wl-clipboard"));
     }
 
     #[test]

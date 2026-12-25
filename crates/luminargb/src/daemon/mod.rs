@@ -661,6 +661,17 @@ async fn handle_inner(ctx: &Arc<Ctx>, req: Request) -> Response {
                 Err(e) => Response::err(e.to_string()),
             }
         }
+        Request::ImportProfiles { profiles, replace } => {
+            let n = profiles.len();
+            let res = ctx.lock().profiles.import(profiles, replace);
+            match res {
+                Ok(()) => {
+                    ctx.bump();
+                    Response::msg(format!("Escenas guardadas: {n}"))
+                }
+                Err(e) => Response::err(format!("{e:#}")),
+            }
+        }
         Request::DeleteProfile { name } => {
             let res = ctx.lock().profiles.delete(&name);
             match res {

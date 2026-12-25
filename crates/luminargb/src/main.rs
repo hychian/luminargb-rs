@@ -19,9 +19,31 @@ use lumina_core::events::EventUpdate;
 use lumina_core::fans::FanSafety;
 use lumina_core::ipc::{GuiMode, OriginKind, Request, Response, Snapshot, socket_path};
 use lumina_core::power::PowerMode;
+use lumina_core::profiles::{Profile, ProfileInfo};
 use lumina_core::rules::{Rule, RuleAction, RuleInputs, RuleState};
 use lumina_core::scene::Target;
 use lumina_core::settings::Settings;
+
+#[derive(Subcommand)]
+enum SceneCmd {
+    /// Escribe escenas en TOML (sin nombres, todas las tuyas)
+    Export {
+        names: Vec<String>,
+        /// Archivo de destino (sin él, por la salida estándar)
+        #[arg(short, long)]
+        output: Option<std::path::PathBuf>,
+        /// Sobrescribe el archivo si existe
+        #[arg(long)]
+        force: bool,
+    },
+    /// Trae las escenas de un archivo; no pisa las tuyas
+    Import {
+        file: std::path::PathBuf,
+        /// Sustituye las que ya tengas con el mismo nombre
+        #[arg(long)]
+        force: bool,
+    },
+}
 
 #[derive(Parser)]
 #[command(
@@ -81,6 +103,9 @@ enum Cmd {
     Profile { name: Vec<String> },
     /// Lista los perfiles
     Profiles,
+    /// Lleva escenas a un archivo o las trae de él
+    #[command(subcommand)]
+    Scene(SceneCmd),
     /// Lista los efectos por grupos y qué ajustes usa cada uno (sin daemon)
     Effects,
     /// Muestra los ajustes actuales de configuración (solo lectura)
@@ -153,6 +178,98 @@ fn expect_ok(resp: Response) -> Result<()> {
         }
         Response::Error { message } => bail!("{message}"),
         other => bail!("respuesta inesperada: {other:?}"),
+    }
+}
+
+/// Las escenas pedidas por nombre; sin nombres, todas las propias.
+fn pick_scenes(all: Vec<ProfileInfo>, names: &[String]) -> Result<Vec<Profile>> {
+    if names.is_empty() {
+        let mine: Vec<Profile> = all
+            .into_iter()
+            .filter(|p| !p.builtin)
+            .map(|p| p.profile)
+            .collect();
+        if mine.is_empty() {
+            bail!("no tienes escenas propias; di el nombre de una de fábrica");
+        }
+        return Ok(mine);
+    }
+    names
+        .iter()
+        .map(|n| {
+            all.iter()
+                .find(|p| p.profile.name.eq_ignore_ascii_case(n.trim()))
+                .map(|p| p.profile.clone())
+                .with_context(|| format!("no existe la escena «{n}»"))
+        })
+        .collect()
+}
+
+/// Dispositivos con número de serie que nombra una escena.
+fn serials_in(scenes: &[Profile]) -> Vec<String> {
+    use lumina_core::scene::Target;
+    fn device(t: &Target) -> Option<&str> {
+        match t {
+            Target::Device { id } | Target::Zone { id, .. } => Some(id.as_str()),
+            Target::Part { target, .. } => device(target),
+            Target::All | Target::Kind { .. } => None,
+        }
+    }
+    let mut out: Vec<String> = scenes
+        .iter()
+        .flat_map(|s| &s.layers)
+        .filter_map(|l| device(&l.target))
+        .filter(|id| id.contains(":sn-"))
+        .map(str::to_string)
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+fn scene(cmd: SceneCmd) -> Result<()> {
+    match cmd {
+        SceneCmd::Export {
+            names,
+            output,
+            force,
+        } => {
+            let all = match request(&Request::ListProfiles)? {
+                Response::Profiles { profiles } => profiles,
+                other => bail!("respuesta inesperada: {other:?}"),
+            };
+            let scenes = pick_scenes(all, &names)?;
+            let text = lumina_core::profiles::scenes_to_toml(&scenes)?;
+            for id in serials_in(&scenes) {
+                eprintln!("[!] lleva el número de serie de un aparato tuyo: {id}");
+            }
+            let Some(path) = output else {
+                print!("{text}");
+                return Ok(());
+            };
+            let mut open = std::fs::OpenOptions::new();
+            open.write(true).create(true).truncate(true);
+            if !force {
+                open.create_new(true);
+            }
+            let mut f = open
+                .open(&path)
+                .with_context(|| format!("no se pudo escribir {}", path.display()))?;
+            std::io::Write::write_all(&mut f, text.as_bytes())?;
+            println!("[✓] {} escenas en {}", scenes.len(), path.display());
+            Ok(())
+        }
+        SceneCmd::Import { file, force } => {
+            let text = std::fs::read_to_string(&file)
+                .with_context(|| format!("no se pudo leer {}", file.display()))?;
+            let profiles = lumina_core::profiles::scenes_from_toml(&text)
+                .with_context(|| format!("{}", file.display()))?;
+            expect_ok(request(&Request::ImportProfiles {
+                profiles,
+                replace: force,
+            })?)
+            .context("no se ha traído ninguna (con --force se sustituyen las tuyas)")
+        }
     }
 }
 
@@ -952,6 +1069,7 @@ fn run_cli(cmd: Cmd) -> Result<()> {
             }
             other => bail!("respuesta inesperada: {other:?}"),
         },
+        Cmd::Scene(cmd) => scene(cmd)?,
         Cmd::Effects => print!("{}", format_effects()),
         Cmd::Settings => {
             let (settings, devices) = fetch_settings()?;
@@ -1568,5 +1686,44 @@ mod tests {
             timer_request(&["stop".into()]).unwrap(),
             Request::Timer { secs: 0, .. }
         ));
+    }
+
+    #[test]
+    fn scene_export_picks_mine_and_warns_about_serials() {
+        use lumina_core::scene::{Layer, Target};
+        let info = |name: &str, builtin| super::ProfileInfo {
+            profile: super::Profile {
+                name: name.into(),
+                description: String::new(),
+                effect: Default::default(),
+                layers: Vec::new(),
+                transition_ms: 300,
+            },
+            builtin,
+        };
+        let all = vec![info("Fuego", true), info("Mía", false)];
+        let names = |v: &[super::Profile]| v.iter().map(|p| p.name.clone()).collect::<Vec<_>>();
+        assert_eq!(
+            names(&super::pick_scenes(all.clone(), &[]).unwrap()),
+            ["Mía"]
+        );
+        let one = super::pick_scenes(all.clone(), &["fuego".into()]).unwrap();
+        assert_eq!(names(&one), ["Fuego"]);
+        assert!(super::pick_scenes(all.clone(), &["No".into()]).is_err());
+        assert!(super::pick_scenes(vec![info("Fuego", true)], &[]).is_err());
+        let mut mine = all[1].profile.clone();
+        for id in ["mat:prueba:sn-DEMO1", "ram:prueba:i2c-0x58"] {
+            mine.layers.push(Layer {
+                target: Target::Part {
+                    target: Box::new(Target::Device {
+                        id: lumina_core::device::DeviceId(id.into()),
+                    }),
+                    index: 0,
+                    count: 2,
+                },
+                effect: Default::default(),
+            });
+        }
+        assert_eq!(super::serials_in(&[mine]), ["mat:prueba:sn-DEMO1"]);
     }
 }
