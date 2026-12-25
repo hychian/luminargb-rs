@@ -166,6 +166,9 @@ fn print_power(s: &Snapshot) {
     let line = "=".repeat(64);
     println!("\n{line}\n         LUMINARGB — ENERGÍA Y RED\n{line}");
     println!(" Modo actual:        {badge} ({})", s.power.tuned_profile);
+    if let Some(n) = &s.power.notice {
+        println!(" ⚠ {n}");
+    }
     println!(
         " Suspensión:         {}",
         if s.power.sleep_inhibited {

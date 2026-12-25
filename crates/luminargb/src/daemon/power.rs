@@ -1,6 +1,7 @@
 //! Modos de energía: TuneD y logind por D-Bus, PowerDevil y DPMS solo al cambiar de modo.
 
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
 use futures_util::StreamExt;
@@ -191,58 +192,93 @@ pub async fn watch_sleep(ctx: Arc<Ctx>) {
             while let Some(sig) = stream.next().await {
                 if sig.args().is_ok_and(|a| !a.start) {
                     // Un momento para que el driver del chip termine de despertar.
-                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                    tokio::time::sleep(Duration::from_secs(2)).await;
                     super::fans::after_resume(&ctx).await;
                 }
             }
         }
-        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+        tokio::time::sleep(Duration::from_secs(30)).await;
     }
 }
 
+/// Cada cuánto se reintenta con TuneD si no estaba al arrancar o se cortó la señal.
+const TUNED_RETRY: Duration = Duration::from_secs(30);
+
 /// Sigue los cambios de perfil de TuneD hechos fuera de LuminaRGB.
 pub async fn watch_tuned(ctx: Arc<Ctx>) {
-    let Ok(proxy) = tuned(&ctx).await else { return };
-    let Ok(mut stream) = proxy.receive_profile_changed().await else {
+    loop {
+        if let Ok(proxy) = tuned(&ctx).await
+            && let Ok(mut stream) = proxy.receive_profile_changed().await
+        {
+            sync_tuned(&ctx, &proxy).await;
+            loop {
+                let unknown = ctx.lock().power.tuned_profile.is_empty();
+                tokio::select! {
+                    sig = stream.next() => match sig {
+                        Some(sig) if sig.args().is_ok_and(|a| a.result) => {
+                            sync_tuned(&ctx, &proxy).await;
+                        }
+                        Some(_) => {}
+                        None => break,
+                    },
+                    // TuneD puede arrancar después que nosotros, sin anunciar ningún cambio.
+                    _ = tokio::time::sleep(TUNED_RETRY), if unknown => {
+                        sync_tuned(&ctx, &proxy).await;
+                    }
+                }
+            }
+        }
+        tokio::time::sleep(TUNED_RETRY).await;
+    }
+}
+
+/// Pone al día el modo con el perfil que TuneD tiene ahora.
+async fn sync_tuned(ctx: &Arc<Ctx>, proxy: &TunedProxy<'_>) {
+    // `set_mode` provoca esta misma señal: se espera a que acabe y se mira el perfil que quedó.
+    // Si es el que ya apuntó, el cambio era suyo y no hay nada que hacer.
+    let _guard = ctx.power_ctl.switching.lock().await;
+    let Ok(profile) = proxy.active_profile().await else {
         return;
     };
-    while let Some(sig) = stream.next().await {
-        if let Ok(args) = sig.args() {
-            if !args.result {
-                continue;
-            }
-            // `set_mode` provoca esta misma señal: se espera a que acabe y se mira el perfil
-            // que quedó. Si es el que ya apuntó, el cambio era suyo y no hay nada que hacer.
-            let _guard = ctx.power_ctl.switching.lock().await;
-            let profile = proxy
-                .active_profile()
-                .await
-                .unwrap_or_else(|_| args.profile.clone());
-            let mode = PowerMode::from_tuned(&profile);
-            let wants_inhibit = {
-                let s = ctx.lock();
-                if s.power.tuned_profile == profile {
-                    continue;
-                }
-                s.cfg.modes.get(mode).inhibit_sleep
-            };
-            ctx.power_ctl.sync_inhibit(&ctx, wants_inhibit).await;
-            {
-                let mut s = ctx.lock();
-                s.power.tuned_profile = profile;
-                s.power.mode = mode;
-                s.power.sleep_inhibited = ctx.power_ctl.is_inhibited();
-            }
-            ctx.bump();
+    let mode = PowerMode::from_tuned(&profile);
+    let wants_inhibit = {
+        let s = ctx.lock();
+        if s.power.tuned_profile == profile {
+            return;
         }
+        s.cfg.modes.get(mode).inhibit_sleep
+    };
+    ctx.power_ctl.sync_inhibit(ctx, wants_inhibit).await;
+    {
+        let mut s = ctx.lock();
+        s.power.tuned_profile = profile;
+        s.power.mode = mode;
+        s.power.notice = None;
+        s.power.sleep_inhibited = ctx.power_ctl.is_inhibited();
     }
+    ctx.bump();
+}
+
+/// Perfil que hay que enseñar tras pedir `wanted`, y el aviso si TuneD no hizo caso.
+fn tuned_outcome(
+    wanted: &str,
+    active: Option<String>,
+    error: Option<&str>,
+) -> (String, Option<String>) {
+    let active = active.unwrap_or_default();
+    let notice = match error {
+        _ if active == wanted => None,
+        Some(e) => Some(format!("TuneD no cambió a «{wanted}»: {e}")),
+        None => Some(format!("TuneD sigue en «{active}», no en «{wanted}»")),
+    };
+    (active, notice)
 }
 
 async fn run_cmd(program: &str, args: &[&str]) -> Result<String> {
     let mut cmd = Command::new(program);
     cmd.args(args).kill_on_drop(true);
     ensure_wayland_env(&mut cmd);
-    let out = tokio::time::timeout(std::time::Duration::from_secs(10), cmd.output())
+    let out = tokio::time::timeout(Duration::from_secs(10), cmd.output())
         .await
         .with_context(|| format!("{program} tardó demasiado"))?
         .with_context(|| format!("no se pudo ejecutar {program}"))?;
@@ -362,18 +398,24 @@ pub async fn set_mode(ctx: &Arc<Ctx>, mode: PowerMode) -> Result<String> {
     }
 
     // 4. TuneD (puede tardar unos segundos)
-    let tuned_res = async {
-        let t = tuned(ctx).await?;
-        let (ok, msg) = t.switch_profile(&mc.tuned_profile).await?;
-        if !ok {
-            return Err(anyhow!("{msg}"));
-        }
-        anyhow::Ok(())
-    }
-    .await;
-    if let Err(e) = tuned_res {
-        warnings.push(format!("TuneD: {e:#}"));
-    }
+    let (tuned_profile, tuned_notice) = {
+        let proxy = tuned(ctx).await;
+        let error = match &proxy {
+            Ok(t) => match t.switch_profile(&mc.tuned_profile).await {
+                Ok((true, _)) => None,
+                Ok((false, msg)) => Some(msg),
+                Err(e) => Some(e.to_string()),
+            },
+            Err(e) => Some(format!("{e:#}")),
+        };
+        // Se apunta el que TuneD dice tener, no el pedido.
+        let active = match &proxy {
+            Ok(t) => t.active_profile().await.ok(),
+            Err(_) => None,
+        };
+        tuned_outcome(&mc.tuned_profile, active, error.as_deref())
+    };
+    warnings.extend(tuned_notice.clone());
 
     // 5. Ventiladores
     let fan_profile = {
@@ -397,7 +439,8 @@ pub async fn set_mode(ctx: &Arc<Ctx>, mode: PowerMode) -> Result<String> {
     {
         let mut s = ctx.lock();
         s.power.mode = mode;
-        s.power.tuned_profile = mc.tuned_profile.clone();
+        s.power.tuned_profile = tuned_profile;
+        s.power.notice = tuned_notice;
         s.power.sleep_inhibited = ctx.power_ctl.is_inhibited();
     }
     ctx.bump();
@@ -414,6 +457,7 @@ pub async fn set_mode(ctx: &Arc<Ctx>, mode: PowerMode) -> Result<String> {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::super::tests::test_shared;
     use super::*;
@@ -436,5 +480,26 @@ mod tests {
         assert!(!mode_sets_scene(&s, PowerMode::Desktop));
         s.cfg.modes.desktop.profile.clear();
         assert!(!mode_sets_scene(&s, PowerMode::Desktop));
+    }
+
+    #[test]
+    fn state_says_what_tuned_really_has() {
+        let has = |s: &str| Some(s.to_string());
+        assert_eq!(
+            tuned_outcome("rapido", has("rapido"), None),
+            ("rapido".into(), None)
+        );
+        // Falló, pero no se queda diciendo que está puesto.
+        let (p, n) = tuned_outcome("rapido", has("ahorro"), Some("no existe el perfil"));
+        assert_eq!(p, "ahorro");
+        assert!(n.unwrap().contains("no existe el perfil"));
+        // Dijo que sí y no lo hizo.
+        let (p, n) = tuned_outcome("rapido", has("ahorro"), None);
+        assert_eq!(p, "ahorro");
+        assert!(n.unwrap().contains("ahorro"));
+        // Sin TuneD no se sabe cuál hay.
+        let (p, n) = tuned_outcome("rapido", None, Some("sin bus del sistema"));
+        assert_eq!(p, "");
+        assert!(n.is_some());
     }
 }

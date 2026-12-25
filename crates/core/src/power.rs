@@ -56,7 +56,11 @@ impl PowerMode {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PowerStatus {
     pub mode: PowerMode,
+    /// El perfil que TuneD dice tener puesto ("" = no se sabe).
     pub tuned_profile: String,
+    /// Por qué el perfil de TuneD no es el del modo, si no lo es.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notice: Option<String>,
     pub sleep_inhibited: bool,
     pub lan_ip: Option<String>,
     pub tailscale_ip: Option<String>,
@@ -67,6 +71,7 @@ impl Default for PowerStatus {
         Self {
             mode: PowerMode::Desktop,
             tuned_profile: String::new(),
+            notice: None,
             sleep_inhibited: false,
             lan_ip: None,
             tailscale_ip: None,

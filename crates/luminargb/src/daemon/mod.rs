@@ -1026,6 +1026,20 @@ fn init_logging() {
         .try_init();
 }
 
+/// Lo que se espera una respuesta por el bus de sesión (salvapantallas, systemd, PowerDevil).
+const SESSION_TIMEOUT: Duration = Duration::from_secs(5);
+/// Por el del sistema: cambiar de perfil en TuneD tarda unos segundos.
+const SYSTEM_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Conexión D-Bus con límite de tiempo: sin él, un servicio colgado para las reglas o los
+/// cambios de modo para siempre.
+async fn bus(
+    builder: zbus::Result<zbus::connection::Builder<'_>>,
+    limit: Duration,
+) -> zbus::Result<zbus::Connection> {
+    builder?.method_timeout(limit).build().await
+}
+
 pub async fn run() -> Result<()> {
     init_logging();
 
@@ -1041,10 +1055,10 @@ pub async fn run() -> Result<()> {
     let saved = SavedState::load(&dir);
     let cfg_events = cfg.events.clone();
 
-    let session = zbus::Connection::session()
+    let session = bus(zbus::connection::Builder::session(), SESSION_TIMEOUT)
         .await
         .context("sin bus de sesión D-Bus")?;
-    let system = match zbus::Connection::system().await {
+    let system = match bus(zbus::connection::Builder::system(), SYSTEM_TIMEOUT).await {
         Ok(c) => Some(c),
         Err(e) => {
             tracing::warn!("[dbus] sin bus del sistema: {e}");
@@ -1466,5 +1480,23 @@ value = []
         assert_eq!(s.config_error, None);
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn a_dead_dbus_service_does_not_block_forever() {
+        use zbus::connection::Builder;
+        let (a, b) = tokio::net::UnixStream::pair().unwrap();
+        let guid = zbus::Guid::generate();
+        // Al otro lado no contesta nadie.
+        let server = Builder::unix_stream(a).server(guid).unwrap().p2p().build();
+        let client = bus(
+            Ok(Builder::unix_stream(b).p2p()),
+            Duration::from_millis(200),
+        );
+        let (_server, client) = tokio::join!(server, client);
+        let client = client.unwrap();
+        let call = client.call_method(None::<&str>, "/x", Some("org.ejemplo.X"), "Nunca", &());
+        let res = tokio::time::timeout(Duration::from_secs(3), call).await;
+        assert!(res.expect("sin límite de tiempo").is_err());
     }
 }
