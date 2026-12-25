@@ -1,4 +1,4 @@
-# LuminaRGB 2 (Rust)
+# LuminaRGB 3 (Rust)
 
 RGB lighting engine (OpenRGB), power modes and fan control for my Linux PC. It has no window of its
 own: it runs as a daemon with a KDE tray icon and a CLI. The user interface is **Control Center**
@@ -82,13 +82,13 @@ cargo run -p lumina-core --example contact_sheet -- out.ppm [seconds] [effect...
 ```bash
 luminargb status                 # devices, scene (origin, layers, night limit) and sensors
 luminargb doctor                 # read-only system check (daemon, OpenRGB, fans, sensors, tools)
-luminargb --version              # version and commit: "2.1.0 (v2, abc1234)"
+luminargb --version              # version and commit: "3.0.0 (v3.0.0, abc1234)"
 luminargb gui [--dashboard] [--panel fans]   # Control Center: quick window, dashboard or one panel
 luminargb profiles | profile Magma Core
 luminargb effects                # list effects by group and their controls (works without the daemon)
 luminargb settings               # print current configuration settings from the daemon (read-only)
 luminargb set cyan -b 60         # solid color (#hex or name)
-luminargb brightness 40
+luminargb brightness 40          # overall brightness, on top of the scene's own
 luminargb off
 luminargb on          # the scene that was on before `off`
 luminargb scene export "My scene" -o mine.toml   # without names, all of yours
@@ -103,13 +103,18 @@ luminargb power status|server|desktop|performance|dpms
 luminargb fans [profile]
 ```
 
+The daemon remembers the last 10 scenes, including unsaved ones. `doctor` exits with 1 if something is
+wrong and says how to fix it.
+
 Services with a listening port are no longer in the daemon: Control Center shows them (Services
 panel), and the tray's "Services…" item opens that panel.
 
 ## Configuration
 
 `~/.config/luminargb/config.toml` is created on first start and reloads by itself (about 2 s) when
-saved. If it has an error, the previous one stays in use and the error shows in `luminargb status`.
+saved. If it has an error, the previous one stays in use and the error shows in `luminargb status`;
+at start it falls back to `config.toml.bak`, and then to defaults without touching the fans. The broken
+file is never overwritten. Damaged `profiles.toml` or `state.toml` files are copied aside (`.roto-<date>`).
 Rules that can never work (no weekdays, empty `all`/`any`, impossible CPU load) and wrong `[layout]`
 values only warn there: the rest of the file still applies and the daemon still starts.
 Before each change from Control Center a `config.toml.bak` copy is saved; comments are kept.
@@ -118,7 +123,7 @@ scenes, per-device calibration, per-device LED order and fan safety limits) are 
 Control Center's **Ajustes** tab over IPC via `GetSettings` / `SetSettings`, preserving existing
 comments and formatting in `config.toml`. Use `luminargb settings` for a read-only view from the CLI.
 
-- **Power modes:** scene, units to stop, TuneD profile, display and suspend.
+- **Power modes:** scene (`profile = "@anterior"` goes back to the one before), units to stop, TuneD profile, display and suspend.
 - **Tray:** favorite scenes and quick colors.
 - **Devices:** SMBus max fps (RAM and motherboard) and per-device calibration.
 - **LED order** (`[layout."<device id>"]`): `start`, `reverse` and, for a mouse pad, the LEDs per side
@@ -148,14 +153,10 @@ Rust is installed in `~/.cargo` (rustup, per user).
 ## Going back to the previous version
 
 Each published version has its binaries in
-[Releases](https://github.com/hychian/luminargb-rs/releases). v2 reads v1's configuration and
-profiles as they are (new settings take defaults). Back up `~/.config/luminargb/` before going back.
-To return to `v1`:
-
-```bash
-tar xzf luminargb-v1-linux-x86_64.tar.gz -C ~/.local/bin
-systemctl --user restart luminargb
-```
+[Releases](https://github.com/hychian/luminargb-rs/releases). v3 reads v2's configuration and scenes as
+they are (new settings take defaults), and older versions ignore what v3 adds. Back up
+`~/.config/luminargb/` before going back, install the older binary in `~/.local/bin/` and run
+`systemctl --user restart luminargb`.
 
 ## Fans
 
@@ -171,7 +172,8 @@ Profiles: **Silencioso** (quiet), **Equilibrado** (balanced), **Rendimiento** (p
 
 - **The chip runs the curves** (NCT6798, SmartFan IV): the daemon writes them once and uses no CPU. Each fan follows its usual sensor (CPU or board).
 - **Per-channel minimums:** `fan5` never drops below 60 %, in case it is the AIO pump. Custom curves must rise and end at ≥ 80 %.
-- **Manual:** if the CPU reaches 85 °C, the GPU 90 °C or its hotspot (junction) 105 °C, it switches to "Máximo" by itself and warns. Change the limits in `[fans.safety]` (`cpu`, `gpu`, `gpu_junction`; 60–110 °C). When the daemon exits it leaves a curve on the chip, so fans are never left at a fixed speed unwatched.
+- **Fixed speeds** (Manual or your own profiles): if the CPU reaches 85 °C, the GPU 90 °C or its hotspot (junction) 105 °C, or the CPU temperature cannot be read for 10 s, it switches to "Máximo" by itself and warns. Change the limits in `[fans.safety]` (`cpu`, `gpu`, `gpu_junction`; 60–110 °C). When the daemon exits it leaves a curve on the chip, so fans are never left at a fixed speed unwatched.
+- Changes to `[fans]` and waking from sleep rewrite the chip.
 - **Power modes:** Server → Silencioso, Desktop → Equilibrado, Performance → Rendimiento. Change it in `[fans.modes]`.
 
 ```bash

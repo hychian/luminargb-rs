@@ -614,7 +614,6 @@ pub async fn handle(ctx: &Arc<Ctx>, req: Request) -> Response {
 }
 
 async fn handle_inner(ctx: &Arc<Ctx>, req: Request) -> Response {
-    // Un cambio de escena a mano: las reglas no deben devolver la anterior al terminar.
     match req {
         Request::Status => {
             ctx.power_ctl.refresh_ips(ctx);
@@ -1251,7 +1250,7 @@ pub async fn run() -> Result<()> {
     supervise("eventos", ctx.clone(), |c| Box::pin(events::run(c)));
     supervise("reglas", ctx.clone(), |c| Box::pin(rules::run(c)));
     supervise("config", ctx.clone(), |c| Box::pin(config_watcher(c)));
-    // Sin supervisar: termina a propósito si no hay TuneD.
+    // Se reintentan solas.
     tokio::spawn(power::watch_tuned(ctx.clone()));
     tokio::spawn(power::watch_sleep(ctx.clone()));
     tokio::spawn(ipc::serve(ctx.clone(), listener));
