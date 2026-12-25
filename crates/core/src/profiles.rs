@@ -394,28 +394,129 @@ struct ProfilesFile {
     profiles: Vec<Profile>,
 }
 
+#[derive(Clone, Debug)]
+struct BrokenFile {
+    copy: Option<PathBuf>,
+    note: String,
+}
+
 pub struct ProfileStore {
     path: PathBuf,
     builtin: Vec<Profile>,
     custom: Vec<Profile>,
+    notes: Vec<String>,
+    broken: Option<BrokenFile>,
+}
+
+fn resolve_builtin_collisions(
+    mut profiles: Vec<Profile>,
+    builtin: &[Profile],
+) -> (Vec<Profile>, Vec<String>) {
+    let is_builtin_name = |name: &str| {
+        let trimmed = name.trim();
+        builtin.iter().any(|b| b.name.eq_ignore_ascii_case(trimmed))
+    };
+
+    let mut taken: Vec<String> = builtin.iter().map(|b| b.name.clone()).collect();
+    for p in &profiles {
+        if !is_builtin_name(&p.name) {
+            taken.push(p.name.trim().to_string());
+        }
+    }
+
+    let mut notes = Vec::new();
+    for p in &mut profiles {
+        if !is_builtin_name(&p.name) {
+            continue;
+        }
+        let orig = p.name.trim().to_string();
+        let mut renamed = format!("{orig} (mía)");
+        let mut n = 2usize;
+        while taken.iter().any(|t| t.eq_ignore_ascii_case(&renamed)) {
+            renamed = format!("{orig} (mía {n})");
+            n += 1;
+        }
+        taken.push(renamed.clone());
+        notes.push(format!(
+            "tu escena «{orig}» coincidía con una de fábrica y se cargó como «{renamed}»"
+        ));
+        p.name = renamed;
+    }
+
+    (profiles, notes)
+}
+
+fn load_custom_from_disk(
+    path: &Path,
+    builtin: &[Profile],
+    make_copy: bool,
+) -> (Vec<Profile>, Vec<String>, Option<BrokenFile>) {
+    match crate::read_toml_or_set_aside::<ProfilesFile>(path, make_copy) {
+        crate::TomlLoad::Missing => (Vec::new(), Vec::new(), None),
+        crate::TomlLoad::Ok(file) => {
+            let (custom, notes) = resolve_builtin_collisions(file.profiles, builtin);
+            (custom, notes, None)
+        }
+        crate::TomlLoad::Broken { copy, note } => {
+            let full_note = format!("{note}. Arréglalo o bórralo para volver a guardar.");
+            (
+                Vec::new(),
+                vec![full_note.clone()],
+                Some(BrokenFile {
+                    copy,
+                    note: full_note,
+                }),
+            )
+        }
+    }
 }
 
 impl ProfileStore {
     pub fn load(path: &Path) -> Self {
         let builtin = builtin_profiles();
-        let custom = std::fs::read_to_string(path)
-            .ok()
-            .and_then(|s| toml::from_str::<ProfilesFile>(&s).ok())
-            .map(|f| f.profiles)
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|c| !builtin.iter().any(|b| b.name.eq_ignore_ascii_case(&c.name)))
-            .collect();
+        let (custom, notes, broken) = load_custom_from_disk(path, &builtin, true);
         Self {
             path: path.to_path_buf(),
             builtin,
             custom,
+            notes,
+            broken,
         }
+    }
+
+    /// Avisos producidos al cargar (archivo dañado o nombres repetidos).
+    pub fn notes(&self) -> &[String] {
+        &self.notes
+    }
+
+    fn broken_error(&self, broken: &BrokenFile) -> anyhow::Error {
+        match &broken.copy {
+            Some(copy) => anyhow::anyhow!(
+                "no se puede escribir en {} mientras siga dañado; hay una copia en {}: arréglalo o bórralo para volver a guardar ({})",
+                self.path.display(),
+                copy.display(),
+                broken.note
+            ),
+            None => anyhow::anyhow!(
+                "no se puede escribir en {} mientras no se pueda leer: arréglalo o bórralo para volver a guardar ({})",
+                self.path.display(),
+                broken.note
+            ),
+        }
+    }
+
+    fn ensure_not_broken(&mut self) -> Result<()> {
+        let Some(broken) = self.broken.as_ref() else {
+            return Ok(());
+        };
+        let (custom, notes, still_broken) = load_custom_from_disk(&self.path, &self.builtin, false);
+        if still_broken.is_some() {
+            return Err(self.broken_error(broken));
+        }
+        self.custom = custom;
+        self.notes = notes;
+        self.broken = None;
+        Ok(())
     }
 
     /// Escenas de fábrica y del usuario.
@@ -448,6 +549,7 @@ impl ProfileStore {
     }
 
     pub fn save(&mut self, mut profile: Profile) -> Result<()> {
+        self.ensure_not_broken()?;
         profile.name = profile.name.trim().to_string();
         if profile.name.is_empty() {
             bail!("el perfil necesita un nombre");
@@ -477,6 +579,7 @@ impl ProfileStore {
     }
 
     pub fn delete(&mut self, name: &str) -> Result<()> {
+        self.ensure_not_broken()?;
         if self.is_builtin(name) {
             bail!("los perfiles de fábrica no se pueden borrar");
         }
@@ -707,5 +810,224 @@ sensitivity = 50
         assert!(scene_toml.contains("transition_ms = 500"));
         let back: ProfilesFile = toml::from_str(&scene_toml).unwrap();
         assert_eq!(back.profiles[0], scene);
+    }
+
+    #[test]
+    fn missing_profiles_file_has_no_notes_and_saves_cleanly() {
+        let dir =
+            std::env::temp_dir().join(format!("lumina-profiles-missing-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("profiles.toml");
+
+        let mut store = ProfileStore::load(&path);
+        assert!(store.notes().is_empty());
+        let mut custom = store.get("Magma Core").unwrap().clone();
+        custom.name = "Mi Escena".into();
+        store.save(custom).unwrap();
+        assert!(path.exists());
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn broken_profiles_file_keeps_original_and_copy_across_double_save() {
+        let dir =
+            std::env::temp_dir().join(format!("lumina-profiles-broken-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("profiles.toml");
+        let bak = dir.join("profiles.toml.bak");
+
+        let broken_text = concat!(
+            "[[profile]]\n",
+            "name = \"Mi escena valiosa\"\n",
+            "[profile.effect]\n",
+            "kind = \"static\"\n",
+            "primary = \"#00f0ff\"\n",
+            "secondary = \"#000000\"\n",
+            "speed = 50\n",
+            "brightness = 100\n",
+            "sensitivity = 50\n",
+            "\n",
+            "[[profile]\n", // sintaxis rota a propósito
+        );
+        std::fs::write(&path, broken_text).unwrap();
+        std::fs::write(&bak, "respaldo previo\n").unwrap();
+
+        let mut store = ProfileStore::load(&path);
+        assert!(!store.notes().is_empty());
+        let note = store.notes().join(" ");
+        assert!(note.contains(".roto-"), "aviso sin copia: {note}");
+
+        let roto_files: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("profiles.toml.roto-")
+            })
+            .map(|e| e.path())
+            .collect();
+        assert_eq!(roto_files.len(), 1);
+        let copy_path = &roto_files[0];
+        assert_eq!(std::fs::read_to_string(copy_path).unwrap(), broken_text);
+
+        // Guardar dos veces (y borrar) debe fallar explicando dónde está la copia y qué hacer.
+        let mut nueva = store.get("Magma Core").unwrap().clone();
+        nueva.name = "Otra".into();
+        for err in [
+            store.save(nueva.clone()).unwrap_err().to_string(),
+            store.save(nueva.clone()).unwrap_err().to_string(),
+            store.delete("Otra").unwrap_err().to_string(),
+        ] {
+            assert!(
+                err.contains(&copy_path.display().to_string()),
+                "error sin ruta de copia: {err}"
+            );
+            assert!(
+                err.contains("arréglalo") || err.contains("bórralo"),
+                "error sin instrucciones: {err}"
+            );
+        }
+
+        // Tanto el archivo original como la copia y el .bak siguen intactos.
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), broken_text);
+        assert_eq!(std::fs::read_to_string(copy_path).unwrap(), broken_text);
+        assert_eq!(std::fs::read_to_string(&bak).unwrap(), "respaldo previo\n");
+        assert!(
+            std::fs::read_to_string(copy_path)
+                .unwrap()
+                .contains("Mi escena valiosa")
+        );
+
+        // Recargar con el mismo archivo roto NO crea otra copia duplicada.
+        let store_again = ProfileStore::load(&path);
+        assert!(!store_again.notes().is_empty());
+        let roto_after_reload: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("profiles.toml.roto-")
+            })
+            .collect();
+        assert_eq!(roto_after_reload.len(), 1);
+
+        // UTF-8 inválido también se aparta y bloquea escrituras.
+        let utf8_dir =
+            std::env::temp_dir().join(format!("lumina-profiles-utf8-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&utf8_dir);
+        std::fs::create_dir_all(&utf8_dir).unwrap();
+        let utf8_path = utf8_dir.join("profiles.toml");
+        let bad_bytes = vec![0xff, 0xfe, b'x', b'\n'];
+        std::fs::write(&utf8_path, &bad_bytes).unwrap();
+        let mut utf8_store = ProfileStore::load(&utf8_path);
+        assert!(!utf8_store.notes().is_empty());
+        assert!(utf8_store.save(nueva.clone()).is_err());
+        assert_eq!(std::fs::read(&utf8_path).unwrap(), bad_bytes);
+
+        // Si el usuario arregla el archivo original en disco, vuelve a dejar guardar sin perder lo recuperado.
+        let fixed_text = broken_text.trim_end_matches("[[profile]\n");
+        std::fs::write(&path, fixed_text).unwrap();
+        store.save(nueva).unwrap();
+        assert!(store.notes().is_empty());
+        assert!(store.get("Mi escena valiosa").is_some());
+        assert!(store.get("Otra").is_some());
+
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::remove_dir_all(&utf8_dir).ok();
+    }
+
+    #[test]
+    fn builtin_name_collision_renames_with_note_and_persists() {
+        let dir =
+            std::env::temp_dir().join(format!("lumina-profiles-collide-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("profiles.toml");
+
+        let mut blue_static = fx(EffectKind::Static, Some("#0000ff"), None, 50, 100);
+        blue_static.primary = Rgb::new(0, 0, 255);
+        let green_static = fx(EffectKind::Static, Some("#00ff00"), None, 50, 100);
+        let red_static = fx(EffectKind::Static, Some("#ff0000"), None, 50, 100);
+
+        let file = ProfilesFile {
+            profiles: vec![
+                p("fuego", "La mía de antes", blue_static),
+                p("Magma Core", "Otra que choca", green_static),
+                p("magma core (mía)", "Ya existía", red_static),
+            ],
+        };
+        std::fs::write(&path, toml::to_string_pretty(&file).unwrap()).unwrap();
+
+        let mut store = ProfileStore::load(&path);
+        assert_eq!(store.notes().len(), 2, "{:?}", store.notes());
+        assert!(store.notes()[0].contains("fuego"));
+        assert!(store.notes()[0].contains("fuego (mía)"));
+        assert!(store.notes()[1].contains("Magma Core"));
+        assert!(store.notes()[1].contains("Magma Core (mía 2)"));
+
+        // La de fábrica sigue siendo la original, y la suya conserva su efecto con el nombre nuevo.
+        assert_eq!(store.get("Fuego").unwrap().effect.kind, EffectKind::Fire);
+        let mine_fuego = store.get("FUEGO (mía)").unwrap();
+        assert_eq!(mine_fuego.name, "fuego (mía)");
+        assert_eq!(mine_fuego.effect.kind, EffectKind::Static);
+        assert_eq!(mine_fuego.effect.primary, Rgb::new(0, 0, 255));
+
+        assert_eq!(
+            store.get("Magma Core (mía 2)").unwrap().effect.primary,
+            green_static.primary
+        );
+        assert_eq!(
+            store.get("magma core (mía)").unwrap().effect.primary,
+            red_static.primary
+        );
+
+        // Al guardar otra escena, las renombradas quedan persistidas con su nuevo nombre.
+        let mut extra = p("Extra", "Otra", fx(EffectKind::Static, None, None, 50, 80));
+        extra.name = "Extra".into();
+        store.save(extra).unwrap();
+
+        let reloaded = ProfileStore::load(&path);
+        assert!(reloaded.notes().is_empty(), "{:?}", reloaded.notes());
+        assert_eq!(
+            reloaded.get("fuego (mía)").unwrap().effect.primary,
+            Rgb::new(0, 0, 255)
+        );
+        assert!(reloaded.get("Magma Core (mía 2)").is_some());
+        assert!(reloaded.get("magma core (mía)").is_some());
+        assert!(reloaded.get("Extra").is_some());
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_profiles_file_sets_note_and_blocks_writes() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("lumina-profiles-perm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("profiles.toml");
+        std::fs::write(&path, "[[profile]]\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        if std::fs::read(&path).is_err() {
+            let mut store = ProfileStore::load(&path);
+            assert!(!store.notes().is_empty());
+            let mut nueva = store.get("Magma Core").unwrap().clone();
+            nueva.name = "Nueva".into();
+            let err = store.save(nueva).unwrap_err().to_string();
+            assert!(
+                err.contains("arréglalo") || err.contains("bórralo"),
+                "error inesperado: {err}"
+            );
+        }
+
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).ok();
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

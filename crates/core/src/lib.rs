@@ -25,8 +25,10 @@ pub mod settings;
 pub use color::Rgb;
 
 use std::ffi::{OsStr, OsString};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -70,6 +72,170 @@ pub fn write_atomic_with_backup(path: &Path, contents: &str) -> anyhow::Result<(
         Err(e) => return Err(e.into()),
     }
     write_atomic(path, contents)
+}
+
+fn utc_stamp_from_secs(secs: u64) -> String {
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let hour = rem / 3_600;
+    let min = (rem % 3_600) / 60;
+    let sec = rem % 60;
+
+    // Conversión civil UTC desde días Unix sin dependencias externas.
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(month <= 2);
+
+    format!("{year:04}{month:02}{day:02}-{hour:02}{min:02}{sec:02}")
+}
+
+fn roto_candidate(path: &Path, stamp: &str, attempt: usize) -> PathBuf {
+    let mut name: OsString = path.as_os_str().to_os_string();
+    name.push(".roto-");
+    name.push(stamp);
+    if attempt > 1 {
+        name.push(format!("-{attempt}"));
+    }
+    PathBuf::from(name)
+}
+
+/// Copia `path` al lado como `<nombre>.roto-<AAAAMMDD-HHMMSS>` sin borrar ni mover
+/// el original; si ese nombre ya existe, prueba `-2`, `-3`, ...
+pub fn set_aside(path: &Path) -> io::Result<PathBuf> {
+    let mut src = std::fs::File::open(path)?;
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let stamp = utc_stamp_from_secs(secs);
+    let mut attempt = 1usize;
+    loop {
+        let dest = roto_candidate(path, &stamp, attempt);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&dest)
+        {
+            Ok(mut dst) => {
+                if let Err(e) = io::copy(&mut src, &mut dst) {
+                    let _ = std::fs::remove_file(&dest);
+                    return Err(e);
+                }
+                return Ok(dest);
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => attempt += 1,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+fn find_existing_roto(path: &Path, bytes: &[u8]) -> Option<PathBuf> {
+    let file_name = path.file_name()?;
+    let mut prefix = file_name.to_os_string();
+    prefix.push(".roto-");
+    let prefix_bytes = prefix.as_encoded_bytes();
+    let dir = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => Some(p),
+        _ => None,
+    };
+    let mut matches: Vec<PathBuf> = std::fs::read_dir(dir.unwrap_or_else(|| Path::new(".")))
+        .ok()?
+        .filter_map(Result::ok)
+        .filter(|entry| {
+            entry
+                .file_name()
+                .as_encoded_bytes()
+                .starts_with(prefix_bytes)
+        })
+        .map(|entry| match dir {
+            Some(d) => d.join(entry.file_name()),
+            None => PathBuf::from(entry.file_name()),
+        })
+        .filter(|candidate| {
+            std::fs::read(candidate)
+                .map(|existing| existing == bytes)
+                .unwrap_or(false)
+        })
+        .collect();
+    matches.sort();
+    matches.into_iter().next()
+}
+
+/// Como [`set_aside`], pero reutiliza una copia `.roto-*` existente si ya tiene el mismo contenido.
+pub(crate) fn set_aside_once(path: &Path, bytes: &[u8]) -> io::Result<PathBuf> {
+    if let Some(existing) = find_existing_roto(path, bytes) {
+        return Ok(existing);
+    }
+    set_aside(path)
+}
+
+pub(crate) enum TomlLoad<T> {
+    Missing,
+    Ok(T),
+    Broken { copy: Option<PathBuf>, note: String },
+}
+
+fn format_broken(
+    path: &Path,
+    reason: &str,
+    copy: Option<io::Result<PathBuf>>,
+) -> (Option<PathBuf>, String) {
+    match copy {
+        Some(Ok(copy_path)) => {
+            let note = format!(
+                "no se pudo leer {}; se guardó una copia en {} ({reason})",
+                path.display(),
+                copy_path.display()
+            );
+            (Some(copy_path), note)
+        }
+        Some(Err(copy_err)) => (
+            None,
+            format!(
+                "no se pudo leer {} ({reason}); tampoco se pudo guardar copia ({copy_err})",
+                path.display()
+            ),
+        ),
+        None => (
+            None,
+            format!("no se pudo leer {} ({reason})", path.display()),
+        ),
+    }
+}
+
+pub(crate) fn read_toml_or_set_aside<T: serde::de::DeserializeOwned>(
+    path: &Path,
+    make_copy: bool,
+) -> TomlLoad<T> {
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return TomlLoad::Missing,
+        Err(e) => {
+            let copy_res = make_copy.then(|| set_aside(path));
+            let (copy, note) = format_broken(path, &e.to_string(), copy_res);
+            return TomlLoad::Broken { copy, note };
+        }
+    };
+
+    let parsed = std::str::from_utf8(&bytes)
+        .map_err(|e| format!("no es UTF-8 válido: {e}"))
+        .and_then(|s| toml::from_str::<T>(s).map_err(|e| e.to_string()));
+
+    match parsed {
+        Ok(val) => TomlLoad::Ok(val),
+        Err(reason) => {
+            let copy_res = make_copy.then(|| set_aside_once(path, &bytes));
+            let (copy, note) = format_broken(path, &reason, copy_res);
+            TomlLoad::Broken { copy, note }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -189,6 +355,51 @@ mod tests {
             .collect();
         assert_eq!(entries, vec![OsString::from("carpeta")]);
         assert_eq!(std::fs::read_dir(&dest_dir).unwrap().count(), 0);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn set_aside_copies_with_utc_stamp_and_increments_suffix() {
+        let dir = std::env::temp_dir().join(format!("lumina-set-aside-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let src = dir.join("profiles.toml");
+        std::fs::write(&src, "contenido roto\n").unwrap();
+
+        let first = set_aside(&src).unwrap();
+        let second = set_aside(&src).unwrap();
+        let third = set_aside(&src).unwrap();
+
+        assert_eq!(std::fs::read_to_string(&src).unwrap(), "contenido roto\n");
+        assert_eq!(std::fs::read_to_string(&first).unwrap(), "contenido roto\n");
+        assert_eq!(
+            std::fs::read_to_string(&second).unwrap(),
+            "contenido roto\n"
+        );
+        assert_eq!(std::fs::read_to_string(&third).unwrap(), "contenido roto\n");
+
+        let n1 = first.file_name().unwrap().to_str().unwrap();
+        let n2 = second.file_name().unwrap().to_str().unwrap();
+        let n3 = third.file_name().unwrap().to_str().unwrap();
+        assert!(n1.starts_with("profiles.toml.roto-"), "{n1}");
+        assert_eq!(n1.len(), "profiles.toml.roto-YYYYMMDD-HHMMSS".len(), "{n1}");
+        assert!(n2.ends_with("-2"), "{n2}");
+        assert!(n3.ends_with("-3"), "{n3}");
+        assert_ne!(first, second);
+        assert_ne!(second, third);
+
+        // Fecha UTC conocida: 1970-01-01 00:00:00 y 2024-02-29 12:34:56.
+        assert_eq!(utc_stamp_from_secs(0), "19700101-000000");
+        assert_eq!(utc_stamp_from_secs(1_709_210_096), "20240229-123456");
+
+        // Si el origen no existe, devuelve error sin crear copias.
+        let missing = dir.join("no-existe.toml");
+        assert_eq!(
+            set_aside(&missing).unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
 
         std::fs::remove_dir_all(&dir).ok();
     }
