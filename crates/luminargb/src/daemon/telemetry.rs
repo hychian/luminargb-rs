@@ -63,12 +63,13 @@ pub async fn run(ctx: Arc<Ctx>) {
     sampler.sample();
     let mut ticks: u64 = 0;
     let mut last_history_save = Instant::now();
+    let mut guard = super::fans::FanGuard::default();
     loop {
         let (effect_or_manual, subscribed, rules_want) = {
             let s = ctx.lock();
             (
                 s.any_effect_uses(EffectKind::needs_telemetry)
-                    || s.fan_profile == lumina_core::fans::MANUAL,
+                    || super::fans::is_unattended(&s.cfg.fans, &s.fan_profile, &s.fan_manual),
                 s.subscribers > 0,
                 rules_need_sensors(&s.cfg.rules),
             )
@@ -85,7 +86,7 @@ pub async fn run(ctx: Arc<Ctx>) {
         let t = sampler.sample();
         record_history(&ctx, &t, &mut last_history_save);
         ctx.lock().telemetry = t.clone();
-        super::fans::safety_check(&ctx, &t).await;
+        super::fans::safety_check(&ctx, &mut guard, &t).await;
         super::fans::conflict_check(&ctx);
         // La bandeja solo necesita refrescarse cada ~10 s; los suscriptores reciben
         // la telemetría con sus propios eventos periódicos.

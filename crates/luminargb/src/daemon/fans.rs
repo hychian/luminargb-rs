@@ -11,6 +11,7 @@ use std::ffi::CString;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
 use lumina_core::fans::{
@@ -88,14 +89,23 @@ fn apply_setting(hw: &Path, idx: u8, setting: &FanSetting) -> Result<()> {
 fn write_profile(cfg: &FanConfig, profile: &str, manual: &BTreeMap<String, u8>) -> Result<()> {
     let hw =
         find_hwmon(&cfg.chip).ok_or_else(|| anyhow!("no se encontró el chip «{}»", cfg.chip))?;
-    if !can_write(&hw, &cfg.channels) {
+    write_profile_at(&hw, cfg, profile, manual)
+}
+
+fn write_profile_at(
+    hw: &Path,
+    cfg: &FanConfig,
+    profile: &str,
+    manual: &BTreeMap<String, u8>,
+) -> Result<()> {
+    if !can_write(hw, &cfg.channels) {
         return Err(anyhow!(PERMISSION_HINT));
     }
     for (ch, setting) in cfg.resolve(profile, manual)? {
         let idx = ch
             .index()
             .ok_or_else(|| anyhow!("canal inválido «{}»", ch.id))?;
-        apply_setting(&hw, idx, &setting).with_context(|| format!("{} ({})", ch.label, ch.id))?;
+        apply_setting(hw, idx, &setting).with_context(|| format!("{} ({})", ch.label, ch.id))?;
     }
     Ok(())
 }
@@ -204,31 +214,147 @@ pub async fn init(ctx: &Arc<Ctx>) {
     }
 }
 
-fn manual_safety_alert(
-    cfg: &FanConfig,
-    fan_profile: &str,
-    t: &lumina_core::effects::Telemetry,
-) -> Option<String> {
-    if !cfg.enabled || fan_profile != MANUAL {
-        return None;
-    }
-    let (sensor, temp) =
-        lumina_core::fans::safety_exceeded(&cfg.safety, t.cpu_temp, t.gpu_temp, t.gpu_junction)?;
-    Some(format!(
-        "{sensor} a {temp:.0} °C en modo manual: ventiladores al máximo por seguridad"
-    ))
+/// Sin temperatura de la CPU durante este tiempo, una velocidad fija deja de ser segura.
+const BLIND_AFTER: Duration = Duration::from_secs(10);
+
+/// Vigilancia de las velocidades fijas (Manual o un perfil propio): recuerda desde cuándo no se
+/// lee la temperatura de la CPU.
+#[derive(Default)]
+pub struct FanGuard {
+    blind_since: Option<Instant>,
 }
 
-/// Protección del modo manual: si CPU, GPU o GPU (junction) superan su límite, pasa a Máximo.
-pub async fn safety_check(ctx: &Arc<Ctx>, t: &lumina_core::effects::Telemetry) {
+impl FanGuard {
+    /// Por qué hay que pasar a Máximo ahora, si hay que hacerlo.
+    fn alert(
+        &mut self,
+        cfg: &FanConfig,
+        profile: &str,
+        manual: &BTreeMap<String, u8>,
+        t: &lumina_core::effects::Telemetry,
+        now: Instant,
+    ) -> Option<String> {
+        if !cfg.enabled || !is_unattended(cfg, profile, manual) {
+            self.blind_since = None;
+            return None;
+        }
+        if t.cpu_temp.is_finite() && t.cpu_temp > 0.0 {
+            self.blind_since = None;
+        } else {
+            let since = *self.blind_since.get_or_insert(now);
+            if now.saturating_duration_since(since) >= BLIND_AFTER {
+                return Some(
+                    "No se puede leer la temperatura de la CPU: con velocidad fija los \
+                     ventiladores pasan al máximo por seguridad"
+                        .into(),
+                );
+            }
+        }
+        let (sensor, temp) = lumina_core::fans::safety_exceeded(
+            &cfg.safety,
+            t.cpu_temp,
+            t.gpu_temp,
+            t.gpu_junction,
+        )?;
+        Some(format!(
+            "{sensor} a {temp:.0} °C con velocidad fija: ventiladores al máximo por seguridad"
+        ))
+    }
+}
+
+/// ¿El perfil deja algún ventilador a velocidad fija por debajo del máximo?
+pub fn is_unattended(cfg: &FanConfig, profile: &str, manual: &BTreeMap<String, u8>) -> bool {
+    cfg.resolve(profile, manual)
+        .is_ok_and(|s| lumina_core::fans::unattended(&s))
+}
+
+/// Protección de las velocidades fijas: si CPU, GPU o GPU (junction) superan su límite, o no se
+/// puede leer la CPU, pasa a Máximo.
+pub async fn safety_check(
+    ctx: &Arc<Ctx>,
+    guard: &mut FanGuard,
+    t: &lumina_core::effects::Telemetry,
+) {
     let msg = {
         let s = ctx.lock();
-        manual_safety_alert(&s.cfg.fans, &s.fan_profile, t)
+        guard.alert(
+            &s.cfg.fans,
+            &s.fan_profile,
+            &s.fan_manual,
+            t,
+            Instant::now(),
+        )
     };
     if let Some(msg) = msg {
         tracing::warn!("[ventiladores] {msg}");
         if apply(ctx, lumina_core::fans::SAFETY_PROFILE).await.is_ok() {
             super::spawn::notify("LuminaRGB · Ventiladores", &msg);
+        }
+    }
+}
+
+/// Curva que se deja en el chip cuando nadie va a vigilar: la del modo Escritorio, o Equilibrado
+/// si esa también es de velocidad fija.
+fn watchful_profile(cfg: &FanConfig) -> &str {
+    let desktop = cfg.modes.desktop.as_str();
+    let curve = !desktop.is_empty()
+        && !desktop.eq_ignore_ascii_case(MANUAL)
+        && cfg
+            .resolve(desktop, &BTreeMap::new())
+            .is_ok_and(|s| !lumina_core::fans::unattended(&s));
+    if curve { desktop } else { "Equilibrado" }
+}
+
+/// Si algún ventilador está a velocidad fija, le deja una curva en el chip.
+fn leave_curve_at(
+    hw: &Path,
+    cfg: &FanConfig,
+    profile: &str,
+    manual: &BTreeMap<String, u8>,
+) -> Result<bool> {
+    if !is_unattended(cfg, profile, manual) {
+        return Ok(false);
+    }
+    write_profile_at(hw, cfg, watchful_profile(cfg), &BTreeMap::new()).map(|()| true)
+}
+
+/// Lo que deja de estar vigilado al pasar de `prev` a `next`: todo si se desactiva el control
+/// (o cambia de chip); si no, los canales que se han quitado.
+fn dropped(prev: &FanConfig, next: &FanConfig) -> Option<FanConfig> {
+    if !prev.enabled {
+        return None;
+    }
+    let mut out = prev.clone();
+    if next.enabled && prev.chip == next.chip {
+        out.channels.retain(|c| next.channel(&c.id).is_none());
+    }
+    (!out.channels.is_empty()).then_some(out)
+}
+
+/// La configuración de ventiladores cambió en caliente.
+pub async fn config_changed(ctx: &Arc<Ctx>, prev: FanConfig) {
+    let (next, profile, manual) = {
+        let s = ctx.lock();
+        (
+            s.cfg.fans.clone(),
+            s.fan_profile.clone(),
+            s.fan_manual.clone(),
+        )
+    };
+    if prev == next {
+        return;
+    }
+    if let Some(old) = dropped(&prev, &next) {
+        let left = tokio::task::spawn_blocking(move || {
+            find_hwmon(&old.chip)
+                .map_or(Ok(false), |hw| leave_curve_at(&hw, &old, &profile, &manual))
+        })
+        .await
+        .unwrap_or(Ok(false));
+        match left {
+            Ok(true) => tracing::info!("[ventiladores] sin control: queda una curva en el chip"),
+            Ok(false) => {}
+            Err(e) => tracing::error!("[ventiladores] no se pudo dejar una curva: {e:#}"),
         }
     }
 }
@@ -287,16 +413,24 @@ pub fn conflict_check(ctx: &Ctx) {
     }
 }
 
-/// Al cerrar el daemon: si está en manual (velocidad fija, sin reacción a la
-/// temperatura), deja una curva en el chip. El estado guardado sigue en Manual.
+/// Al cerrar el daemon: si hay velocidades fijas (sin reacción a la temperatura), deja una
+/// curva en el chip. El perfil guardado sigue siendo el mismo.
 pub fn on_shutdown(ctx: &Ctx) {
-    let (cfg, profile) = {
+    let (cfg, profile, manual) = {
         let s = ctx.lock();
-        (s.cfg.fans.clone(), s.fan_profile.clone())
+        (
+            s.cfg.fans.clone(),
+            s.fan_profile.clone(),
+            s.fan_manual.clone(),
+        )
     };
-    if cfg.enabled && profile == MANUAL {
-        let _ = write_profile(&cfg, &cfg.modes.desktop, &BTreeMap::new())
-            .or_else(|_| write_profile(&cfg, "Equilibrado", &BTreeMap::new()));
+    if !cfg.enabled {
+        return;
+    }
+    if let Some(hw) = find_hwmon(&cfg.chip)
+        && let Err(e) = leave_curve_at(&hw, &cfg, &profile, &manual)
+    {
+        tracing::error!("[ventiladores] no se pudo dejar una curva: {e:#}");
     }
 }
 
@@ -353,8 +487,12 @@ mod tests {
     use super::*;
     use lumina_core::effects::Telemetry;
 
+    fn alert(cfg: &FanConfig, profile: &str, t: &Telemetry) -> Option<String> {
+        FanGuard::default().alert(cfg, profile, &BTreeMap::new(), t, Instant::now())
+    }
+
     #[test]
-    fn manual_safety_alert_reports_sensor_only_in_manual() {
+    fn safety_alert_reports_sensor_only_with_fixed_speeds() {
         let cfg = FanConfig::default();
         let hot_gpu = Telemetry {
             cpu_temp: 55.0,
@@ -362,9 +500,9 @@ mod tests {
             gpu_junction: 98.0,
             ..Default::default()
         };
-        assert_eq!(manual_safety_alert(&cfg, "Equilibrado", &hot_gpu), None);
+        assert_eq!(alert(&cfg, "Equilibrado", &hot_gpu), None);
 
-        let gpu_msg = manual_safety_alert(&cfg, MANUAL, &hot_gpu).unwrap();
+        let gpu_msg = alert(&cfg, MANUAL, &hot_gpu).unwrap();
         assert!(gpu_msg.contains("GPU a 92 °C"), "{gpu_msg}");
 
         let hot_junction = Telemetry {
@@ -373,7 +511,7 @@ mod tests {
             gpu_junction: 106.0,
             ..Default::default()
         };
-        let junc_msg = manual_safety_alert(&cfg, MANUAL, &hot_junction).unwrap();
+        let junc_msg = alert(&cfg, MANUAL, &hot_junction).unwrap();
         assert!(junc_msg.contains("GPU (junction) a 106 °C"), "{junc_msg}");
 
         let hot_cpu = Telemetry {
@@ -382,11 +520,122 @@ mod tests {
             gpu_junction: 80.0,
             ..Default::default()
         };
-        let cpu_msg = manual_safety_alert(&cfg, MANUAL, &hot_cpu).unwrap();
+        let cpu_msg = alert(&cfg, MANUAL, &hot_cpu).unwrap();
         assert!(cpu_msg.contains("CPU a 86 °C"), "{cpu_msg}");
 
         let mut disabled = cfg;
         disabled.enabled = false;
-        assert_eq!(manual_safety_alert(&disabled, MANUAL, &hot_cpu), None);
+        assert_eq!(alert(&disabled, MANUAL, &hot_cpu), None);
+    }
+
+    fn slow_fixed() -> FanConfig {
+        FanConfig {
+            profiles: vec![lumina_core::fans::FanProfile {
+                name: "Noche".into(),
+                description: String::new(),
+                default: FanSetting::Fixed { percent: 25 },
+                per_fan: BTreeMap::new(),
+            }],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn own_fixed_profile_is_protected_like_manual() {
+        let hot = lumina_core::effects::Telemetry {
+            cpu_temp: 95.0,
+            ..Default::default()
+        };
+        assert!(alert(&slow_fixed(), "Noche", &hot).is_some());
+    }
+
+    #[test]
+    fn blind_cpu_goes_to_max_after_ten_seconds() {
+        let cfg = FanConfig::default();
+        let (none, manual) = (Telemetry::default(), BTreeMap::new());
+        let ok = Telemetry {
+            cpu_temp: 50.0,
+            ..Default::default()
+        };
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let mut g = FanGuard::default();
+        assert_eq!(g.alert(&cfg, MANUAL, &manual, &none, at(0)), None);
+        assert_eq!(g.alert(&cfg, MANUAL, &manual, &none, at(9)), None);
+        // Una lectura buena vuelve a empezar la cuenta.
+        assert_eq!(g.alert(&cfg, MANUAL, &manual, &ok, at(9)), None);
+        assert_eq!(g.alert(&cfg, MANUAL, &manual, &none, at(10)), None);
+        let msg = g.alert(&cfg, MANUAL, &manual, &none, at(20)).unwrap();
+        assert!(msg.contains("No se puede leer"), "{msg}");
+        // Con una curva, el chip se ocupa solo.
+        let mut g = FanGuard::default();
+        g.alert(&cfg, "Silencioso", &manual, &none, at(0));
+        assert_eq!(g.alert(&cfg, "Silencioso", &manual, &none, at(60)), None);
+        // Y al máximo no hay nada que proteger.
+        g.alert(&cfg, "Máximo", &manual, &none, at(0));
+        assert_eq!(g.alert(&cfg, "Máximo", &manual, &none, at(60)), None);
+    }
+
+    /// Un chip de mentira con los archivos que usa el driver.
+    fn fake_chip(tag: &str, cfg: &FanConfig) -> PathBuf {
+        let hw = std::env::temp_dir().join(format!("lumina-chip-{tag}-{}", std::process::id()));
+        std::fs::remove_dir_all(&hw).ok();
+        std::fs::create_dir_all(&hw).unwrap();
+        for c in &cfg.channels {
+            let i = c.index().unwrap();
+            for f in ["", "_enable"] {
+                std::fs::write(hw.join(format!("pwm{i}{f}")), "0").unwrap();
+            }
+        }
+        hw
+    }
+
+    #[test]
+    fn disabling_control_or_quitting_leaves_a_curve() {
+        let cfg = slow_fixed();
+        let hw = fake_chip("curva", &cfg);
+        write_profile_at(&hw, &cfg, "Noche", &BTreeMap::new()).unwrap();
+        assert_eq!(read_num(&hw, "pwm2_enable"), Some(1));
+        // Desactivar el control en caliente: se suelta todo.
+        let off = FanConfig {
+            enabled: false,
+            ..cfg.clone()
+        };
+        let old = dropped(&cfg, &off).unwrap();
+        assert!(leave_curve_at(&hw, &old, "Noche", &BTreeMap::new()).unwrap());
+        for i in [2, 4, 5] {
+            assert_eq!(read_num(&hw, &format!("pwm{i}_enable")), Some(5), "pwm{i}");
+        }
+        // Con una curva puesta no se toca nada.
+        assert!(!leave_curve_at(&hw, &cfg, "Silencioso", &BTreeMap::new()).unwrap());
+        std::fs::remove_dir_all(&hw).ok();
+    }
+
+    #[test]
+    fn dropped_channels_are_only_the_removed_ones() {
+        let cfg = FanConfig::default();
+        assert!(dropped(&cfg, &cfg).is_none());
+        let mut less = cfg.clone();
+        less.channels.remove(1);
+        let ids: Vec<_> = dropped(&cfg, &less).unwrap().channels;
+        assert_eq!(ids.len(), 1);
+        assert_eq!(ids[0].id, "fan4");
+        let off = FanConfig {
+            enabled: false,
+            ..cfg.clone()
+        };
+        assert!(dropped(&off, &cfg).is_none(), "no se controlaba nada");
+    }
+
+    #[test]
+    fn watchful_profile_is_always_a_curve() {
+        let mut cfg = slow_fixed();
+        assert_eq!(watchful_profile(&cfg), "Equilibrado");
+        cfg.modes.desktop = "Silencioso".into();
+        assert_eq!(watchful_profile(&cfg), "Silencioso");
+        for bad in ["Noche", MANUAL, "", "no existe"] {
+            cfg.modes.desktop = bad.into();
+            assert_eq!(watchful_profile(&cfg), "Equilibrado", "{bad}");
+        }
     }
 }

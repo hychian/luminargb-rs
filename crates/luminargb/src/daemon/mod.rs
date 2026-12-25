@@ -918,7 +918,9 @@ async fn save_config(
         Ok(cfg)
     })
     .await??;
+    let fans_before = ctx.lock().cfg.fans.clone();
     apply_shared_config(&mut ctx.lock(), next);
+    fans::config_changed(ctx, fans_before).await;
     tracing::info!("[config] {what} guardado desde la interfaz");
     ctx.effect_changed.notify_one();
     ctx.bump();
@@ -975,6 +977,7 @@ async fn config_watcher(ctx: Arc<Ctx>) {
         match err {
             None => {
                 apply_shared_config(&mut ctx.lock(), next);
+                fans::config_changed(&ctx, prev.fans).await;
                 tracing::info!("[config] configuración recargada");
                 ctx.effect_changed.notify_one();
                 ctx.bump();

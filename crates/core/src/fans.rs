@@ -71,6 +71,14 @@ pub fn safety_exceeded(
     })
 }
 
+/// ¿Algún ventilador va a una velocidad fija por debajo del máximo? Nadie sube las vueltas si
+/// el equipo se calienta: hay que vigilarlo por software.
+pub fn unattended(settings: &[(FanChannel, FanSetting)]) -> bool {
+    settings
+        .iter()
+        .any(|(_, s)| matches!(s, FanSetting::Fixed { percent } if *percent < 100))
+}
+
 /// Un punto de la curva: (temperatura °C, porcentaje 0–100).
 pub type CurvePoint = (u8, u8);
 

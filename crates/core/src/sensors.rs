@@ -4,7 +4,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::effects::Telemetry;
 
@@ -21,8 +21,8 @@ fn round1(value: f64) -> f64 {
 }
 
 /// Busca todos los chips `hwmon` con ese `name` (el número `hwmonN` cambia entre arranques).
-fn hwmon_all(name: &str) -> Vec<PathBuf> {
-    let Ok(entries) = fs::read_dir("/sys/class/hwmon") else {
+fn hwmon_all(sys: &Path, name: &str) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(sys.join("class/hwmon")) else {
         return Vec::new();
     };
     let mut dirs: Vec<PathBuf> = entries
@@ -35,8 +35,8 @@ fn hwmon_all(name: &str) -> Vec<PathBuf> {
 }
 
 /// Busca el primer chip `hwmon` por nombre.
-fn hwmon(name: &str) -> Option<PathBuf> {
-    hwmon_all(name).into_iter().next()
+fn hwmon(sys: &Path, name: &str) -> Option<PathBuf> {
+    hwmon_all(sys, name).into_iter().next()
 }
 
 /// Ruta de `<kind>N_input` cuya etiqueta `<kind>N_label` coincide exactamente.
@@ -64,19 +64,26 @@ pub struct Sensors {
 impl Sensors {
     /// Descubre las rutas de hwmon y DRM por nombre de chip y etiqueta (nunca por número `hwmonN`).
     pub fn discover() -> Self {
-        let cpu_chip = hwmon("k10temp").or_else(|| hwmon("coretemp"));
-        let zenergy = hwmon("zenergy");
-        let amdgpu = hwmon("amdgpu");
-        let gpu_dev = fs::read_dir("/sys/class/drm").ok().and_then(|entries| {
-            let mut candidates: Vec<PathBuf> = entries
-                .flatten()
-                .map(|entry| entry.path().join("device"))
-                .filter(|path| path.join("gpu_busy_percent").exists())
-                .collect();
-            candidates.sort();
-            candidates.into_iter().next()
-        });
-        let ram_temps = hwmon_all("jc42")
+        Self::discover_in(Path::new(SYS))
+    }
+
+    /// Como [`Self::discover`], con otra raíz de sysfs (pruebas).
+    pub fn discover_in(sys: &Path) -> Self {
+        let cpu_chip = hwmon(sys, "k10temp").or_else(|| hwmon(sys, "coretemp"));
+        let zenergy = hwmon(sys, "zenergy");
+        let amdgpu = hwmon(sys, "amdgpu");
+        let gpu_dev = fs::read_dir(sys.join("class/drm"))
+            .ok()
+            .and_then(|entries| {
+                let mut candidates: Vec<PathBuf> = entries
+                    .flatten()
+                    .map(|entry| entry.path().join("device"))
+                    .filter(|path| path.join("gpu_busy_percent").exists())
+                    .collect();
+                candidates.sort();
+                candidates.into_iter().next()
+            });
+        let ram_temps = hwmon_all(sys, "jc42")
             .into_iter()
             .map(|dir| dir.join("temp1_input"))
             .filter(|path| path.exists())
@@ -107,7 +114,28 @@ impl Sensors {
             ram_temps,
         }
     }
+
+    /// ¿Falta la temperatura de la CPU o ha desaparecido algún sensor encontrado? Pasa si el
+    /// daemon arranca antes que el módulo del kernel o si se recarga un driver: la carpeta
+    /// `hwmonN` cambia de número.
+    fn lost(&self) -> bool {
+        let gone = |p: &Option<PathBuf>| p.as_ref().is_some_and(|p| !p.exists());
+        self.cpu_temp.is_none()
+            || [
+                &self.cpu_temp,
+                &self.gpu_edge,
+                &self.gpu_junction,
+                &self.gpu_dev,
+            ]
+            .into_iter()
+            .any(gone)
+            || self.ram_temps.iter().any(|p| !p.exists())
+    }
 }
+
+const SYS: &str = "/sys";
+/// Cada cuánto se vuelven a buscar los sensores mientras falte alguno.
+const RESCAN_EVERY: Duration = Duration::from_secs(30);
 
 /// Parsea `/proc/stat` y devuelve `(ocupado, total)` para la línea `cpu` y cada `cpuN`.
 pub fn parse_proc_stat(text: &str) -> Vec<(u64, u64)> {
@@ -243,7 +271,9 @@ struct Prev {
 
 /// Muestreador con estado entre lecturas para calcular cargas de CPU y tasas por segundo.
 pub struct Sampler {
+    sys: PathBuf,
     sensors: Sensors,
+    searched: Instant,
     prev: Prev,
 }
 
@@ -256,15 +286,31 @@ impl Default for Sampler {
 impl Sampler {
     /// Descubre los sensores del sistema e inicializa el historial.
     pub fn new() -> Self {
+        Self::with_sys(Path::new(SYS))
+    }
+
+    /// Como [`Self::new`], con otra raíz de sysfs (pruebas).
+    pub fn with_sys(sys: &Path) -> Self {
         Self {
-            sensors: Sensors::discover(),
+            sys: sys.to_path_buf(),
+            sensors: Sensors::discover_in(sys),
+            searched: Instant::now(),
             prev: Prev::default(),
+        }
+    }
+
+    /// Vuelve a buscar los sensores si falta alguno y ya toca.
+    fn search_again(&mut self, now: Instant) {
+        if now.saturating_duration_since(self.searched) >= RESCAN_EVERY && self.sensors.lost() {
+            self.sensors = Sensors::discover_in(&self.sys);
+            self.searched = now;
         }
     }
 
     /// Toma una lectura completa de telemetría. En la primera llamada las tasas salen a `0`.
     pub fn sample(&mut self) -> Telemetry {
         let now = Instant::now();
+        self.search_again(now);
         let dt = self
             .prev
             .at
@@ -500,5 +546,45 @@ enp5s0:    1500     12    0    0    0     0          0         0     2500     18
         assert!((energy_watts(Some(1_000_000.0), 26_000_000.0, 0.5) - 50.0).abs() < 1e-9);
         assert_eq!(energy_watts(Some(26_000_000.0), 100_000.0, 0.5), 0.0);
         assert_eq!(energy_watts(None, 1_000_000.0, 0.5), 0.0);
+    }
+
+    /// Un `/sys` de mentira con un k10temp en `hwmonN`.
+    fn fake_sys(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("lumina-sys-{tag}-{}", std::process::id()));
+        fs::remove_dir_all(&dir).ok();
+        fs::create_dir_all(dir.join("class/hwmon")).unwrap();
+        dir
+    }
+
+    fn put_cpu(sys: &Path, n: u8, celsius: u32) {
+        let d = sys.join(format!("class/hwmon/hwmon{n}"));
+        fs::create_dir_all(&d).unwrap();
+        fs::write(d.join("name"), "k10temp\n").unwrap();
+        fs::write(d.join("temp1_label"), "Tctl\n").unwrap();
+        fs::write(d.join("temp1_input"), format!("{}\n", celsius * 1000)).unwrap();
+    }
+
+    #[test]
+    fn cpu_sensor_is_found_again_when_it_moves_or_arrives_late() {
+        let sys = fake_sys("mueve");
+        // Aún no está el módulo: sin lectura.
+        let mut s = Sampler::with_sys(&sys);
+        assert_eq!(s.sample().cpu_temp, 0.0);
+        put_cpu(&sys, 3, 50);
+        assert_eq!(s.sample().cpu_temp, 0.0, "solo se busca cada 30 s");
+        s.searched -= RESCAN_EVERY;
+        assert_eq!(s.sample().cpu_temp, 50.0);
+        // Se recarga el driver: vuelve con otro número.
+        fs::remove_dir_all(sys.join("class/hwmon/hwmon3")).unwrap();
+        put_cpu(&sys, 7, 61);
+        assert_eq!(s.sample().cpu_temp, 0.0);
+        s.searched -= RESCAN_EVERY;
+        assert_eq!(s.sample().cpu_temp, 61.0);
+        // Con todo en su sitio no se vuelve a buscar.
+        s.searched -= RESCAN_EVERY;
+        let before = s.searched;
+        s.sample();
+        assert_eq!(s.searched, before);
+        fs::remove_dir_all(&sys).ok();
     }
 }
