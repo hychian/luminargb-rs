@@ -19,6 +19,8 @@ Tu escena ya no se pierde, los ventiladores nunca se quedan sin vigilar, y hay b
 - Arrastrar un color no satura la RAM. Leer los ventiladores ya no frena nada.
 - Detalles: la red no cuenta dos veces los túneles, un disco Samsung no pasa por un Android, y el temporizador admite 24 h como máximo.
 
+**Licencia:** GPL-2.0. LuminaRGB no tenía ninguna hasta ahora.
+
 **Compatible:** la configuración y las escenas de la 2.x valen tal cual, y Control Center 2.7 sigue funcionando con este daemon.
 
 **Volver a la 2.1.0:** haz antes una copia de `~/.config/luminargb/`, pon el binario anterior en `~/.local/bin/` y ejecuta `systemctl --user restart luminargb`. La 2.1.0 ignora lo nuevo (brillo general, historial y posiciones).

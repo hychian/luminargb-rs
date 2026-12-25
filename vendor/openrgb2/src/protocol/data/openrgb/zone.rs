@@ -1,4 +1,4 @@
-use flagset::{FlagSet, flags};
+use crate::flags::{FlagSet, flags};
 
 use crate::protocol::{DeserFromBuf, ReceivedMessage};
 use crate::{

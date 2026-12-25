@@ -195,3 +195,8 @@ systemctl --user restart luminargb
 
 - **udev rule:** gives write access to the NCT6798's `pwm*` only to the `wheel` group.
 - **Fixed boot script:** finds the `hwmonN`, applies "Equilibrado" from power-on and no longer runs `chmod 0666`.
+
+## License
+
+GPL-2.0 (see [`LICENSE`](LICENSE)), the license of [openrgb2](https://crates.io/crates/openrgb2), which
+talks to OpenRGB. A patched copy is in `vendor/openrgb2`; its changes are listed in `PARCHE.md` there.

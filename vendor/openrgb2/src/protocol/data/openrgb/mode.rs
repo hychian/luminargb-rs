@@ -1,4 +1,4 @@
-use flagset::{FlagSet, flags};
+use crate::flags::{FlagSet, flags};
 
 use crate::data::ProtocolOption;
 use crate::protocol::{DeserFromBuf, SerToBuf, WriteMessage};
@@ -23,7 +23,7 @@ flags! {
         HasDirectionHV = 1 << 3,
 
         /// Mode has direction parameter.
-        HasDirection = (ModeFlag::HasDirectionLR | ModeFlag::HasDirectionUD | ModeFlag::HasDirectionHV).bits(),
+        HasDirection = (1 << 1) | (1 << 2) | (1 << 3),
 
         /// Mode has brightness parameter.
         HasBrightness = 1 << 4,
@@ -382,7 +382,7 @@ impl SerToBuf for ModeData {
 mod tests {
     use std::error::Error;
 
-    use flagset::FlagSet;
+    use crate::flags::FlagSet;
 
     use crate::{
         Color, ModeData, ProtocolOption, WriteMessage,
