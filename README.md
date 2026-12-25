@@ -82,7 +82,7 @@ cargo run -p lumina-core --example contact_sheet -- out.ppm [seconds] [effect...
 ```bash
 luminargb status                 # devices, scene (origin, layers, night limit) and sensors
 luminargb doctor                 # read-only system check (daemon, OpenRGB, fans, sensors, tools)
-luminargb --version              # version and commit: "3.0.0 (v3.0.0, abc1234)"
+luminargb --version              # version and commit: "3.0.0 (abc1234)"
 luminargb gui [--dashboard] [--panel fans]   # Control Center: quick window, dashboard or one panel
 luminargb profiles | profile Magma Core
 luminargb effects                # list effects by group and their controls (works without the daemon)

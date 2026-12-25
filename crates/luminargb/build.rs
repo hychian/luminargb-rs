@@ -1,4 +1,4 @@
-//! Versión con el commit: `2.0.0 (v2, abc1234)`, para distinguir v2 de v1 (que ya decía 2.0.0).
+//! Versión con el commit: `3.0.0 (abc1234)`.
 
 fn main() {
     let git = |args: &[&str]| {
@@ -13,7 +13,7 @@ fn main() {
     let hash = git(&["rev-parse", "--short", "HEAD"]).unwrap_or_else(|| "sin git".into());
     let dirty = git(&["status", "--porcelain", "--untracked-files=no"]).is_some();
     let version = format!(
-        "{} (v2, {hash}{})",
+        "{} ({hash}{})",
         std::env::var("CARGO_PKG_VERSION").unwrap_or_default(),
         if dirty { "+cambios" } else { "" }
     );
