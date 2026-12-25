@@ -69,29 +69,38 @@ impl Timer {
     }
 }
 
-/// `25m`, `90s`, `1h30m`, `45` (minutos) → duración.
+const MAX_TIMER_SECS: u64 = 24 * 3600;
+
+/// `25m`, `90s`, `1h30m`, `45` (minutos) → duración (máximo 24 h).
 pub fn parse_duration(s: &str) -> Option<Duration> {
     let s = s.trim().to_lowercase();
-    if let Ok(min) = s.parse::<u64>() {
-        return (min > 0).then(|| Duration::from_secs(min * 60));
-    }
-    let mut total = 0u64;
-    let mut num = String::new();
-    for c in s.chars() {
-        if c.is_ascii_digit() {
-            num.push(c);
-            continue;
+    let total = if let Ok(min) = s.parse::<u64>() {
+        min.checked_mul(60)?
+    } else {
+        let mut total = 0u64;
+        let mut num = String::new();
+        for c in s.chars() {
+            if c.is_ascii_digit() {
+                num.push(c);
+                continue;
+            }
+            let n: u64 = num.parse().ok()?;
+            num.clear();
+            let unit = match c {
+                'h' => 3600,
+                'm' => 60,
+                's' => 1,
+                _ => return None,
+            };
+            let secs = n.checked_mul(unit)?;
+            total = total.checked_add(secs)?;
         }
-        let n: u64 = num.parse().ok()?;
-        num.clear();
-        total += n * match c {
-            'h' => 3600,
-            'm' => 60,
-            's' => 1,
-            _ => return None,
-        };
-    }
-    (num.is_empty() && total > 0 && total <= 24 * 3600).then(|| Duration::from_secs(total))
+        if !num.is_empty() {
+            return None;
+        }
+        total
+    };
+    (total > 0 && total <= MAX_TIMER_SECS).then(|| Duration::from_secs(total))
 }
 
 /// Bucle de fondo: caducidad, temporizador y tablet (cada segundo).
@@ -189,10 +198,20 @@ mod tests {
         assert_eq!(parse_duration("25"), Some(Duration::from_secs(1500)));
         assert_eq!(parse_duration("1h30m"), Some(Duration::from_secs(5400)));
         assert_eq!(parse_duration("90s"), Some(Duration::from_secs(90)));
+        assert_eq!(parse_duration("1440"), Some(Duration::from_secs(24 * 3600)));
+        assert_eq!(parse_duration("24h"), Some(Duration::from_secs(24 * 3600)));
         assert_eq!(parse_duration("0"), None);
+        assert_eq!(parse_duration("0m"), None);
+        assert_eq!(parse_duration(""), None);
         assert_eq!(parse_duration("10x"), None);
         assert_eq!(parse_duration("5m3"), None);
         assert_eq!(parse_duration("48h"), None);
+        assert_eq!(parse_duration("24h1s"), None);
+        assert_eq!(parse_duration("1441"), None);
+        assert_eq!(parse_duration("9999999999999999999"), None);
+        assert_eq!(parse_duration("18446744073709551615"), None);
+        assert_eq!(parse_duration("99999999999999999h"), None);
+        assert_eq!(parse_duration("18446744073709551615s1s"), None);
     }
 
     #[test]
