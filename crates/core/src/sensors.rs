@@ -144,10 +144,19 @@ pub fn parse_meminfo(text: &str) -> (f64, f64, f64) {
     ((total - avail).max(0.0), total, swap)
 }
 
-/// Parsea `/proc/net/dev` (sin `lo` ni interfaces virtuales) y devuelve `(rx_bytes, tx_bytes)`.
+/// Parsea `/proc/net/dev` (sin `lo`, interfaces virtuales ni túneles) y devuelve `(rx_bytes, tx_bytes)`.
 pub fn parse_net_dev(text: &str) -> (u64, u64) {
-    const SKIP_PREFIXES: [&str; 7] = [
-        "veth", "docker", "br-", "virbr", "podman", "waydroid", "vnet",
+    const SKIP_PREFIXES: [&str; 10] = [
+        "veth",
+        "docker",
+        "br-",
+        "virbr",
+        "podman",
+        "waydroid",
+        "vnet",
+        "tailscale",
+        "tun",
+        "wg",
     ];
     text.lines()
         .skip(2)
@@ -459,6 +468,19 @@ enp5s0:    1500     12    0    0    0     0          0         0     2500     18
  wlan0:     500      4    0    0    0     0          0         0      300      3    0    0    0     0       0          0
 ";
         assert_eq!(parse_net_dev(sample), (2000, 2800));
+    }
+
+    #[test]
+    fn parses_net_dev_skips_tunnel_interfaces() {
+        let sample = "\
+Inter-|   Receive                                                |  Transmit
+ face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed
+tailscale0: 8000  20    0    0    0     0          0         0     9000     20    0    0    0     0       0          0
+  tun0:     4000  10    0    0    0     0          0         0     5000     10    0    0    0     0       0          0
+   wg0:     3000   8    0    0    0     0          0         0     3500      8    0    0    0     0       0          0
+enp5s0:     1200  12    0    0    0     0          0         0     2400     18    0    0    0     0       0          0
+";
+        assert_eq!(parse_net_dev(sample), (1200, 2400));
     }
 
     #[test]
