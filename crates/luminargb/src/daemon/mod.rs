@@ -495,6 +495,7 @@ impl Ctx {
             ),
             recent_flashes: s.scene_meta.flashes.iter().cloned().collect(),
             overlays: s.overlays.names(),
+            positions: s.cfg.position.clone(),
             led_layout: s
                 .devices
                 .iter()

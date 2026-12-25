@@ -95,6 +95,9 @@ pub struct Snapshot {
     /// Orden físico de los LEDs de los dispositivos conectados que lo tienen configurado.
     #[serde(default)]
     pub led_layout: std::collections::BTreeMap<String, crate::config::LedLayout>,
+    /// Dónde está cada dispositivo (`[position]`), también los que no están conectados.
+    #[serde(default)]
+    pub positions: std::collections::BTreeMap<String, crate::position::Position>,
 }
 
 impl Snapshot {

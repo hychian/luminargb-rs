@@ -1,6 +1,6 @@
 //! Efectos en campos bidimensionales puros de `t`: plasma y ondas concéntricas.
 
-use super::geom::{self, Shape};
+use super::geom::{self, Placement, Shape};
 use super::{DeviceLayout, EffectConfig, Rgb};
 
 fn speed_frac(speed: u8) -> f64 {
@@ -58,13 +58,16 @@ pub(super) fn plasma(cfg: &EffectConfig, dev: &DeviceLayout, t: f64) -> Vec<Rgb>
 }
 
 /// Distancia normalizada `0..=1` desde el origen del efecto en cada forma de dispositivo.
-fn ripple_distance(shape: Shape, x: f64, y: f64) -> f64 {
-    match shape {
-        Shape::Grid { cols, rows } => {
-            let aspect = rows as f64 / cols.max(1) as f64;
-            let (dx, dy) = ((x - 0.5) * 2.0, (y - 0.5) * 2.0 * aspect);
-            (dx.hypot(dy) / 1.0_f64.hypot(aspect)).clamp(0.0, 1.0)
-        }
+fn ripple_distance(placement: &Placement, x: f64, y: f64) -> f64 {
+    let round = |aspect: f64| {
+        let (dx, dy) = ((x - 0.5) * 2.0, (y - 0.5) * 2.0 * aspect);
+        (dx.hypot(dy) / 1.0_f64.hypot(aspect)).clamp(0.0, 1.0)
+    };
+    if let Some(aspect) = placement.tower {
+        return round(aspect);
+    }
+    match placement.shape {
+        Shape::Grid { cols, rows } => round(rows as f64 / cols.max(1) as f64),
         Shape::Column { .. } => y.clamp(0.0, 1.0),
         Shape::Strip => ((x - 0.5).abs() * 2.0).clamp(0.0, 1.0),
     }
@@ -75,8 +78,12 @@ fn ripple_distance(shape: Shape, x: f64, y: f64) -> f64 {
 ///
 /// En el teclado corrige la relación de aspecto para mantener anillos redondos; en tiras sale
 /// desde `x = 0,5` hacia ambos lados y en RAM desde abajo (`led0_top` soportado).
-pub(super) fn ripple(cfg: &EffectConfig, dev: &DeviceLayout, t: f64) -> Vec<Rgb> {
-    let placement = geom::place(cfg, dev);
+pub(super) fn ripple(
+    cfg: &EffectConfig,
+    dev: &DeviceLayout,
+    placement: &Placement,
+    t: f64,
+) -> Vec<Rgb> {
     if dev.leds == 0 {
         return Vec::new();
     }
@@ -92,12 +99,12 @@ pub(super) fn ripple(cfg: &EffectConfig, dev: &DeviceLayout, t: f64) -> Vec<Rgb>
 
     placement
         .spots
-        .into_iter()
+        .iter()
         .map(|spot| {
-            let Some(spot) = spot else {
+            let Some(spot) = *spot else {
                 return Rgb::BLACK;
             };
-            let d = ripple_distance(placement.shape, spot.x, spot.y);
+            let d = ripple_distance(placement, spot.x, spot.y);
             let mut ring_intensity = 0.0_f64;
             for k in k_min..=k_max {
                 let age = t - k as f64 * emit_period;
@@ -122,6 +129,10 @@ pub(super) fn ripple(cfg: &EffectConfig, dev: &DeviceLayout, t: f64) -> Vec<Rgb>
 mod tests {
     use super::super::{DeviceKind, EffectKind, KeyMap, ZoneLayout};
     use super::*;
+
+    fn ripple(cfg: &EffectConfig, dev: &DeviceLayout, t: f64) -> Vec<Rgb> {
+        super::ripple(cfg, dev, &geom::place(cfg, dev), t)
+    }
 
     fn strip(leds: usize) -> DeviceLayout {
         DeviceLayout {

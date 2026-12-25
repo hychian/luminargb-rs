@@ -2,11 +2,13 @@
 
 use std::f64::consts::TAU;
 
-use super::geom::{self, Shape, Spot};
+use super::geom::{Placement, Shape, Spot};
 use super::{DeviceLayout, EffectConfig, Rgb};
 
 const SCANNER_TRAIL_FRAC: f64 = 0.18;
 const SCANNER_TRAIL_STEPS: usize = 16;
+/// Pasos de lado a lado de la torre, para el grueso de la cabeza y del haz.
+const TOWER_STEPS: usize = 16;
 
 /// Frecuencia en ciclos por segundo para `speed` (1–100): de ~8 s/ciclo a ~1 s/ciclo.
 fn cycle_hz(speed: u8) -> f64 {
@@ -80,19 +82,26 @@ fn comet_pixel(
 ///
 /// Da la vuelta sin saltos en tiras/marcos, recorre las filas del teclado en zigzag y sube
 /// por cada módulo de RAM desfasado por columna.
-pub(super) fn comet(cfg: &EffectConfig, dev: &DeviceLayout, t: f64) -> Vec<Rgb> {
-    let placement = geom::place(cfg, dev);
+pub(super) fn comet(
+    cfg: &EffectConfig,
+    dev: &DeviceLayout,
+    placement: &Placement,
+    t: f64,
+) -> Vec<Rgb> {
     let phase = (t.max(0.0) * cycle_hz(cfg.speed)).rem_euclid(1.0);
     let br = cfg.brightness as i32;
 
     placement
         .spots
-        .into_iter()
+        .iter()
         .map(|spot| {
-            let Some(spot) = spot else {
+            let Some(spot) = *spot else {
                 return Rgb::BLACK;
             };
-            let (pos, head, path_len) = comet_track(placement.shape, dev.leds, spot, phase);
+            let (pos, head, path_len) = match placement.tower {
+                Some(_) => (placement.along(spot), phase, TOWER_STEPS),
+                None => comet_track(placement.shape, dev.leds, spot, phase),
+            };
             comet_pixel(pos, head, path_len, cfg.primary, cfg.secondary, br)
         })
         .collect()
@@ -126,9 +135,14 @@ fn scanner_bounds(axis_len: usize) -> (f64, f64, f64) {
 /// Escáner que va y vuelve con suavizado en los extremos y estela `secondary`.
 ///
 /// En el teclado barre una columna a lo ancho; en la RAM sube y baja por cada módulo.
-pub(super) fn scanner(cfg: &EffectConfig, dev: &DeviceLayout, t: f64) -> Vec<Rgb> {
-    let placement = geom::place(cfg, dev);
+pub(super) fn scanner(
+    cfg: &EffectConfig,
+    dev: &DeviceLayout,
+    placement: &Placement,
+    t: f64,
+) -> Vec<Rgb> {
     let (use_y, axis_len) = match placement.shape {
+        _ if placement.tower.is_some() => (false, TOWER_STEPS),
         Shape::Grid { cols, .. } => (false, cols),
         Shape::Column { .. } => (true, dev.leds),
         Shape::Strip => (false, dev.leds),
@@ -147,12 +161,12 @@ pub(super) fn scanner(cfg: &EffectConfig, dev: &DeviceLayout, t: f64) -> Vec<Rgb
 
     placement
         .spots
-        .into_iter()
+        .iter()
         .map(|spot| {
-            let Some(spot) = spot else {
+            let Some(spot) = *spot else {
                 return Rgb::BLACK;
             };
-            let coord = if use_y { spot.y } else { spot.x };
+            let coord = if use_y { spot.y } else { placement.along(spot) };
             let head_i = (1.0 - (coord - head).abs() / radius).clamp(0.0, 1.0);
             let trail_i = segments.iter().fold(0.0_f64, |acc, &(a, b, decay)| {
                 let dist = seg_dist(coord, a, b);
@@ -182,10 +196,10 @@ fn wave_add(bg: (f64, f64, f64), primary: Rgb, secondary: Rgb, w1: f64, w2: f64)
 /// Dos ondas senoidales (`primary` y `secondary`) en sentidos contrarios sobre fondo oscuro.
 ///
 /// En el teclado se inclinan en 2D; donde se cruzan suman su luz.
-pub(super) fn waves(cfg: &EffectConfig, dev: &DeviceLayout, t: f64) -> Vec<Rgb> {
-    let placement = geom::place(cfg, dev);
+pub(super) fn waves(cfg: &EffectConfig, placement: &Placement, t: f64) -> Vec<Rgb> {
     let phase = t.max(0.0) * cycle_hz(cfg.speed);
     let (k1, k2) = match placement.shape {
+        _ if placement.tower.is_some() => (1.5, 2.0),
         Shape::Strip => (1.0, 2.0),
         Shape::Grid { .. } => (1.5, 2.0),
         Shape::Column { .. } => (1.0, 1.5),
@@ -200,12 +214,15 @@ pub(super) fn waves(cfg: &EffectConfig, dev: &DeviceLayout, t: f64) -> Vec<Rgb> 
 
     placement
         .spots
-        .into_iter()
+        .iter()
         .map(|spot| {
-            let Some(spot) = spot else {
+            let Some(spot) = *spot else {
                 return Rgb::BLACK;
             };
             let coord = match placement.shape {
+                _ if let Some(aspect) = placement.tower => {
+                    (spot.x + spot.y * aspect) / (1.0 + aspect) * 1.4
+                }
                 Shape::Strip => spot.x,
                 Shape::Grid { .. } => spot.x * 0.75 + spot.y * 0.65,
                 Shape::Column { index, .. } => spot.y + index as f64 * 0.22,
@@ -219,20 +236,29 @@ pub(super) fn waves(cfg: &EffectConfig, dev: &DeviceLayout, t: f64) -> Vec<Rgb> 
 
 /// Degradado continuo de `primary` a `secondary` y vuelta, a mitad de velocidad y desfasado por
 /// dispositivo (`dev.index`).
-pub(super) fn gradient(cfg: &EffectConfig, dev: &DeviceLayout, t: f64) -> Vec<Rgb> {
-    let placement = geom::place(cfg, dev);
+pub(super) fn gradient(
+    cfg: &EffectConfig,
+    dev: &DeviceLayout,
+    placement: &Placement,
+    t: f64,
+) -> Vec<Rgb> {
     let phase = t.max(0.0) * cycle_hz(cfg.speed) * 0.5;
-    let dev_offset = dev.index as f64 * 0.15;
+    // Por la torre el degradado es uno solo.
+    let dev_offset = match placement.tower {
+        Some(_) => 0.0,
+        None => dev.index as f64 * 0.15,
+    };
     let br = cfg.brightness as i32;
 
     placement
         .spots
-        .into_iter()
+        .iter()
         .map(|spot| {
-            let Some(spot) = spot else {
+            let Some(spot) = *spot else {
                 return Rgb::BLACK;
             };
             let coord = match placement.shape {
+                _ if placement.tower.is_some() => placement.along(spot),
                 Shape::Strip => spot.x,
                 Shape::Grid { .. } => spot.x * 0.85 + spot.y * 0.15,
                 // En RAM solo usamos `spot.x`: este efecto no declara `led0_top`.
@@ -248,8 +274,25 @@ pub(super) fn gradient(cfg: &EffectConfig, dev: &DeviceLayout, t: f64) -> Vec<Rg
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+    use super::super::geom;
     use super::super::{DeviceKind, EffectKind, KeyMap, ZoneLayout};
     use super::*;
+
+    fn comet(cfg: &EffectConfig, dev: &DeviceLayout, t: f64) -> Vec<Rgb> {
+        super::comet(cfg, dev, &geom::place(cfg, dev), t)
+    }
+
+    fn scanner(cfg: &EffectConfig, dev: &DeviceLayout, t: f64) -> Vec<Rgb> {
+        super::scanner(cfg, dev, &geom::place(cfg, dev), t)
+    }
+
+    fn waves(cfg: &EffectConfig, dev: &DeviceLayout, t: f64) -> Vec<Rgb> {
+        super::waves(cfg, &geom::place(cfg, dev), t)
+    }
+
+    fn gradient(cfg: &EffectConfig, dev: &DeviceLayout, t: f64) -> Vec<Rgb> {
+        super::gradient(cfg, dev, &geom::place(cfg, dev), t)
+    }
 
     fn strip(leds: usize) -> DeviceLayout {
         DeviceLayout {

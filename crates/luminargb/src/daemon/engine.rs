@@ -438,6 +438,7 @@ async fn drive(ctx: &Arc<Ctx>, client: &OpenRgbClient, controllers: Vec<Controll
             s.cfg.calibration.clone(),
             s.cfg.lighting.gpu_zones.clone(),
             s.cfg.layout.clone(),
+            s.cfg.position.clone(),
         )
     };
     let mut last_mask: (
@@ -460,7 +461,7 @@ async fn drive(ctx: &Arc<Ctx>, client: &OpenRgbClient, controllers: Vec<Controll
                 gpu_zones,
                 telemetry,
                 calibration,
-                led_layouts,
+                (led_layouts, positions),
                 events,
                 night_cap,
                 dev_mask,
@@ -477,7 +478,7 @@ async fn drive(ctx: &Arc<Ctx>, client: &OpenRgbClient, controllers: Vec<Controll
                     s.cfg.lighting.gpu_zones.clone(),
                     s.telemetry.clone(),
                     s.cfg.calibration.clone(),
-                    s.cfg.layout.clone(),
+                    (s.cfg.layout.clone(), s.cfg.position.clone()),
                     // De noche (todo apagado) solo se ven los eventos con `when_dark`.
                     s.events
                         .layers(s.effect.kind == EffectKind::Off && s.layers.is_empty()),
@@ -504,8 +505,14 @@ async fn drive(ctx: &Arc<Ctx>, client: &OpenRgbClient, controllers: Vec<Controll
             if last_output_cfg.0 != calibration
                 || last_output_cfg.1 != gpu_zones
                 || last_output_cfg.2 != led_layouts
+                || last_output_cfg.3 != positions
             {
-                last_output_cfg = (calibration.clone(), gpu_zones.clone(), led_layouts.clone());
+                last_output_cfg = (
+                    calibration.clone(),
+                    gpu_zones.clone(),
+                    led_layouts.clone(),
+                    positions.clone(),
+                );
                 for d in &mut devices {
                     d.dirty = true;
                 }
@@ -594,6 +601,7 @@ async fn drive(ctx: &Arc<Ctx>, client: &OpenRgbClient, controllers: Vec<Controll
                 gpu_zone_patterns: gpu_zones.iter().map(|z| z.to_lowercase()).collect(),
                 car: ctx.car(),
                 led_layouts: led_layouts.clone(),
+                positions: positions.clone(),
             };
 
             // Límite nocturno (1,0 fuera de la franja) y brillo general. Al cambiar, reenvío sin

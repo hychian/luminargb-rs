@@ -10,6 +10,7 @@ use toml_edit::{Array, DocumentMut, Item, Table, TableLike, Value};
 use crate::calibration::Calibration;
 use crate::config::{Config, LedLayout, NightCap};
 use crate::fans::{FanSafety, SAFETY_MAX_TEMP, SAFETY_MIN_TEMP};
+use crate::position::Position;
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Settings {
@@ -26,6 +27,10 @@ pub struct Settings {
     pub calibration: BTreeMap<String, Calibration>,
     #[serde(default)]
     pub layout: BTreeMap<String, LedLayout>,
+    /// Dónde está cada dispositivo. `None`: un cliente anterior a la 3.0, que no lo conoce; se
+    /// deja como esté.
+    #[serde(default)]
+    pub position: Option<BTreeMap<String, Position>>,
     #[serde(default)]
     pub fan_safety: FanSafety,
 }
@@ -39,6 +44,7 @@ impl Settings {
             night_cap: cfg.lighting.night_cap.clone(),
             calibration: cfg.calibration.clone(),
             layout: cfg.layout.clone(),
+            position: Some(cfg.position.clone()),
             fan_safety: cfg.fans.safety,
         }
         .trimmed()
@@ -58,6 +64,11 @@ impl Settings {
         }
         for (id, l) in &self.layout {
             if let Some(w) = l.warning(id) {
+                bail!("{w}");
+            }
+        }
+        for (id, p) in self.position.iter().flatten() {
+            if let Some(w) = p.warning(id) {
                 bail!("{w}");
             }
         }
@@ -133,9 +144,13 @@ fn sync_map<T: PartialEq>(
 /// Pone `new` en el texto de `config.toml`. Devuelve el texto y la configuración que resulta;
 /// si algo no es válido, no hay texto que guardar.
 pub fn apply(text: &str, new: &Settings) -> Result<(String, Config)> {
-    let new = new.clone().trimmed();
+    let mut new = new.clone().trimmed();
     new.check()?;
     let old = Settings::of(&Config::parse(text)?);
+    let position = new
+        .position
+        .get_or_insert_with(|| old.position.clone().unwrap_or_default())
+        .clone();
     let mut doc: DocumentMut = text.parse()?;
 
     let light_changed = old.smbus_max_fps != new.smbus_max_fps
@@ -193,6 +208,17 @@ pub fn apply(text: &str, new: &Settings) -> Result<(String, Config)> {
             None => {
                 t.remove("sides");
             }
+        }
+    })?;
+    let was = old.position.clone().unwrap_or_default();
+    sync_map(&mut doc, "position", &was, &position, |t, p| {
+        for (key, v) in [("x", p.x), ("y", p.y), ("w", p.w), ("h", p.h)] {
+            put(t, key, f64::from(v));
+        }
+        if p.turn == 0 {
+            t.remove("turn");
+        } else {
+            put(t, "turn", i64::from(p.turn));
         }
     })?;
     if old.fan_safety != new.fan_safety {
@@ -343,5 +369,30 @@ kind = "outgauge_active"
             change(&mut s);
             assert!(apply(TEXT, &s).is_err(), "{name}");
         }
+    }
+
+    #[test]
+    fn positions_are_saved_and_older_clients_do_not_erase_them() {
+        let mut s = Settings::of(&Config::parse(TEXT).unwrap());
+        let at = |x| Position {
+            x,
+            y: 0.0,
+            w: 30.0,
+            h: 12.5,
+            turn: 90,
+        };
+        s.position = Some([("kb:0".to_string(), at(1.5))].into());
+        let (text, cfg) = apply(TEXT, &s).unwrap();
+        assert!(text.contains("# la RAM no puede más"), "{text}");
+        assert_eq!(cfg.position["kb:0"], at(1.5));
+        // Un cliente que no sabe de sitios cambia otra cosa.
+        s.position = None;
+        s.smbus_max_fps = 12.0;
+        let (text, cfg) = apply(&text, &s).unwrap();
+        assert_eq!(cfg.position["kb:0"], at(1.5));
+        s.position = Some(BTreeMap::new());
+        assert!(apply(&text, &s).unwrap().1.position.is_empty());
+        s.position = Some([("kb:0".to_string(), Position { w: 0.0, ..at(1.0) })].into());
+        assert!(apply(&text, &s).is_err());
     }
 }

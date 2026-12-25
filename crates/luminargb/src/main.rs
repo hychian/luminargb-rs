@@ -287,6 +287,9 @@ fn format_effect_controls(c: EffectControls) -> String {
     if c.brightness {
         parts.push("brillo");
     }
+    if c.tower {
+        parts.push("toda la torre");
+    }
     let audio_opts = audio_control_labels(c.audio);
     if parts.is_empty() && audio_opts.is_empty() {
         return "sin ajustes".into();

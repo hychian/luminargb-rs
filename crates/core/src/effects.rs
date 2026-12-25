@@ -296,6 +296,10 @@ pub struct EffectConfig {
     pub audio: AudioOptions,
     /// 0–100, para `Progress` (lo pone el evento: una build, un pomodoro…).
     pub progress: u8,
+    /// Cruza de un aparato a otro en vez de repetirse en cada uno (ver
+    /// [`EffectKind::spans_tower`]). Sin `[position]` no hace nada.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub tower: bool,
 }
 
 impl Default for EffectConfig {
@@ -309,6 +313,7 @@ impl Default for EffectConfig {
             sensitivity: 50,
             audio: AudioOptions::default(),
             progress: 0,
+            tower: false,
         }
     }
 }
@@ -597,6 +602,8 @@ pub struct Inputs {
     pub car: CarState,
     /// Orden físico de los LEDs por dispositivo (`[layout]` de la config).
     pub led_layouts: std::collections::BTreeMap<String, crate::config::LedLayout>,
+    /// Dónde está cada dispositivo (`[position]` de la config).
+    pub positions: std::collections::BTreeMap<String, crate::position::Position>,
 }
 
 impl Inputs {
@@ -611,10 +618,19 @@ impl Inputs {
     }
 }
 
+/// ¿`cfg` cruza la torre en este dispositivo?
+pub(crate) fn on_tower(cfg: &EffectConfig, dev: &DeviceLayout, inputs: &Inputs) -> bool {
+    geom::on_tower(cfg, dev, inputs)
+}
+
 /// Fotograma del dispositivo entero con sus LEDs en el orden físico: el efecto se calcula
 /// sobre el recorrido del marco y cada LED toma el color de su casilla.
 pub fn render_placed(cfg: &EffectConfig, dev: &DeviceLayout, t: f64, inputs: &Inputs) -> Vec<Rgb> {
     let logical = render_device(cfg, dev, t, inputs);
+    if geom::on_tower(cfg, dev, inputs) {
+        // Ya va por el sitio de cada LED.
+        return logical;
+    }
     let Some(layout) = inputs.layout_for(dev) else {
         return logical;
     };
@@ -676,16 +692,22 @@ pub fn render_device(cfg: &EffectConfig, dev: &DeviceLayout, t: f64, inputs: &In
         EffectKind::Fire => fx2::fire(cfg, dev, t.max(0.0)),
         EffectKind::Rain => fx2::rain(cfg, dev, t.max(0.0)),
         EffectKind::Progress => progress(cfg, dev),
-        EffectKind::Comet => motion::comet(cfg, dev, t.max(0.0)),
-        EffectKind::Scanner => motion::scanner(cfg, dev, t.max(0.0)),
-        EffectKind::Waves => motion::waves(cfg, dev, t.max(0.0)),
-        EffectKind::Gradient => motion::gradient(cfg, dev, t.max(0.0)),
+        EffectKind::Comet => motion::comet(cfg, dev, &geom::place_in(cfg, dev, inputs), t.max(0.0)),
+        EffectKind::Scanner => {
+            motion::scanner(cfg, dev, &geom::place_in(cfg, dev, inputs), t.max(0.0))
+        }
+        EffectKind::Waves => motion::waves(cfg, &geom::place_in(cfg, dev, inputs), t.max(0.0)),
+        EffectKind::Gradient => {
+            motion::gradient(cfg, dev, &geom::place_in(cfg, dev, inputs), t.max(0.0))
+        }
         EffectKind::Stars => calm::stars(cfg, dev, t.max(0.0)),
         EffectKind::Snow => calm::snow(cfg, dev, t.max(0.0)),
         EffectKind::Candle => calm::candle(cfg, dev, t.max(0.0)),
         EffectKind::Heartbeat => calm::heartbeat(cfg, dev, t.max(0.0)),
         EffectKind::Plasma => field::plasma(cfg, dev, t.max(0.0)),
-        EffectKind::Ripple => field::ripple(cfg, dev, t.max(0.0)),
+        EffectKind::Ripple => {
+            field::ripple(cfg, dev, &geom::place_in(cfg, dev, inputs), t.max(0.0))
+        }
         EffectKind::AudioRipple => reactive::audio_ripple(cfg, dev, &inputs.audio),
         EffectKind::AudioVu => {
             let clockwise = inputs
@@ -2714,5 +2736,140 @@ kind = "load_reactive"
         assert_eq!(t.gpu_fan_rpm, 0);
         assert_eq!(t.uptime_secs, 0);
         assert_eq!(t.load_avg, [0.0; 3]);
+    }
+
+    /// Teclado, módulo de RAM y alfombrilla, de izquierda a derecha.
+    fn tower() -> (Vec<DeviceLayout>, Inputs) {
+        let dev = |id: &str, kind, leds, kind_count| DeviceLayout {
+            id: crate::device::DeviceId(id.into()),
+            kind,
+            leds,
+            kind_count,
+            ..Default::default()
+        };
+        let devs = vec![
+            dev("kb:0", DeviceKind::Keyboard, 12, 1),
+            dev("ram:0", DeviceKind::Dram, 10, 2),
+            dev("mat:0", DeviceKind::Mousemat, 19, 1),
+        ];
+        let at = |x, w| crate::position::Position {
+            x,
+            y: 0.0,
+            w,
+            h: 10.0,
+            turn: 0,
+        };
+        let inputs = Inputs {
+            positions: [
+                ("kb:0".to_string(), at(0.0, 30.0)),
+                ("ram:0".to_string(), at(45.0, 5.0)),
+                ("mat:0".to_string(), at(70.0, 30.0)),
+            ]
+            .into(),
+            ..Default::default()
+        };
+        (devs, inputs)
+    }
+
+    #[test]
+    fn tower_off_or_without_places_changes_nothing() {
+        let (devs, placed) = tower();
+        for kind in EffectKind::ALL {
+            for dev in &devs {
+                for t in [0.0, 0.7, 3.1] {
+                    let own = EffectConfig {
+                        kind,
+                        progress: 60,
+                        ..Default::default()
+                    };
+                    let across = EffectConfig { tower: true, ..own };
+                    let want = render_placed(&own, dev, t, &Inputs::default());
+                    assert_eq!(render_placed(&own, dev, t, &placed), want, "{kind:?}");
+                    let bare = render_placed(&across, dev, t, &Inputs::default());
+                    assert_eq!(bare, want, "{kind:?} sin sitios");
+                    if !kind.spans_tower() {
+                        assert_eq!(render_placed(&across, dev, t, &placed), want, "{kind:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn comet_and_scanner_go_from_one_device_to_the_next() {
+        let (devs, inputs) = tower();
+        for kind in [EffectKind::Comet, EffectKind::Scanner] {
+            let cfg = EffectConfig {
+                kind,
+                tower: true,
+                speed: 1,
+                ..Default::default()
+            };
+            // Cuándo está cada aparato más encendido en la primera pasada (8 s por vuelta).
+            let half = if kind == EffectKind::Comet { 80 } else { 40 };
+            let peak = |dev: &DeviceLayout| {
+                (0..half)
+                    .max_by_key(|i| {
+                        render_placed(&cfg, dev, f64::from(*i) * 0.1, &inputs)
+                            .iter()
+                            .map(|c| u32::from(c.r) + u32::from(c.g) + u32::from(c.b))
+                            .sum::<u32>()
+                    })
+                    .unwrap()
+            };
+            let (a, b, c) = (peak(&devs[0]), peak(&devs[1]), peak(&devs[2]));
+            assert!(a < b && b < c, "{kind:?}: {a} {b} {c}");
+        }
+    }
+
+    #[test]
+    fn the_same_place_has_the_same_color_in_any_device() {
+        // Dos aparatos distintos uno encima del otro: la luz no sabe cuál es cuál.
+        let (devs, mut inputs) = tower();
+        let spot = inputs.positions["kb:0"];
+        inputs.positions.insert("mat:0".into(), spot);
+        for kind in EffectKind::ALL.into_iter().filter(|k| k.spans_tower()) {
+            let cfg = EffectConfig {
+                kind,
+                tower: true,
+                ..Default::default()
+            };
+            let mut kb = devs[0].clone();
+            kb.index = 5;
+            let mat = DeviceLayout {
+                leds: kb.leds,
+                ..devs[2].clone()
+            };
+            let (a, b) = (
+                render_placed(&cfg, &kb, 1.3, &inputs),
+                render_placed(&cfg, &mat, 1.3, &inputs),
+            );
+            assert_eq!(a, b, "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn a_framed_mat_follows_its_sides() {
+        let (devs, mut inputs) = tower();
+        inputs.led_layouts = [(
+            "mat:0".to_string(),
+            crate::config::LedLayout {
+                start: 0,
+                reverse: false,
+                sides: Some([6, 3, 7, 3]),
+            },
+        )]
+        .into();
+        let cfg = EffectConfig {
+            kind: EffectKind::Gradient,
+            tower: true,
+            ..Default::default()
+        };
+        let p = geom::place_in(&cfg, &devs[2], &inputs);
+        let xs: Vec<f64> = p.spots.iter().flatten().map(|s| s.x).collect();
+        assert!(xs[0] > xs[5], "abajo, de derecha a izquierda");
+        assert_eq!((xs[6], xs[7]), (0.7, 0.7), "el lado izquierdo, en vertical");
+        assert!(xs[9] < xs[15], "arriba, de izquierda a derecha");
+        assert_eq!(xs[18], 1.0);
     }
 }

@@ -80,6 +80,7 @@ fn fx(
         sensitivity: 50,
         audio: d.audio,
         progress: 0,
+        tower: false,
     }
 }
 

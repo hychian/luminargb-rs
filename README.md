@@ -122,6 +122,9 @@ comments and formatting in `config.toml`. Use `luminargb settings` for a read-on
   `sides = [bottom, left, top, right]`. Effects follow that physical order; BeamNG turn signals light
   the real left and right sides. Devices with a key matrix or several zones ignore it. Colors painted
   by clients (ambilight, mouse light) already use real LED indexes and are not reordered.
+- **Device positions** (`[position."<device id>"]`): `x`, `y`, `w`, `h` (any unit, `y` grows downwards) and
+  `turn` (0, 90, 180 or 270). With them, *Cometa*, *Olas*, *Degradado*, *Escáner* and *Ondas* can cross from
+  one device to the next when the effect has `tower = true`. Without positions nothing changes.
 - **Events and rules:** see above.
 
 Custom scenes are saved in `profiles.toml`, the last one in `state.toml`. Sensor history (24 h per

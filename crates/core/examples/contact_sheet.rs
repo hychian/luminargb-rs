@@ -1,7 +1,9 @@
 //! Lámina para revisar los efectos a ojo sin tocar los LEDs: una fila por efecto y ocho
 //! instantes, con un teclado, cuatro módulos de RAM, la alfombrilla y la placa.
 //!
-//! `cargo run -p lumina-core --example contact_sheet -- salida.ppm [segundos] [efecto…]`
+//! `cargo run -p lumina-core --example contact_sheet -- salida.ppm [--torre] [segundos] [efecto…]`
+//!
+//! Con `--torre`, los efectos que pueden cruzan de un aparato a otro según su sitio en la lámina.
 
 use lumina_core::color::Rgb;
 use lumina_core::config::LedLayout;
@@ -10,6 +12,7 @@ use lumina_core::effects::{
     AUDIO_BANDS, AudioLevels, DeviceKind, DeviceLayout, EffectConfig, EffectKind, Inputs, KeyMap,
     Telemetry, ZoneLayout, render_placed,
 };
+use lumina_core::position::Position;
 
 const CELL: usize = 8;
 const COLS: usize = 15;
@@ -22,6 +25,7 @@ const FRAMES: usize = 8;
 fn devices() -> Vec<DeviceLayout> {
     let mut out = vec![
         DeviceLayout {
+            id: DeviceId("keyboard:demo:0".into()),
             kind: DeviceKind::Keyboard,
             leds: COLS * ROWS,
             zones: vec![ZoneLayout {
@@ -45,6 +49,7 @@ fn devices() -> Vec<DeviceLayout> {
         },
         DeviceLayout {
             index: 6,
+            id: DeviceId("motherboard:demo:0".into()),
             kind: DeviceKind::Motherboard,
             leds: 23,
             ..Default::default()
@@ -52,6 +57,7 @@ fn devices() -> Vec<DeviceLayout> {
     ];
     out.extend((0..4).map(|i| DeviceLayout {
         index: i + 1,
+        id: DeviceId(format!("dram:demo:{i}")),
         kind: DeviceKind::Dram,
         leds: 10,
         kind_index: i,
@@ -74,6 +80,29 @@ fn cell(dev: &DeviceLayout, layout: &LedLayout, i: usize) -> (usize, usize) {
         },
         _ => (i % W, H - 1),
     }
+}
+
+/// El sitio de cada uno en la lámina, en casillas.
+fn positions() -> std::collections::BTreeMap<String, Position> {
+    let at = |x: f32, y: f32, w: f32, h: f32| Position {
+        x,
+        y,
+        w,
+        h,
+        turn: 0,
+    };
+    let mut out = std::collections::BTreeMap::from([
+        ("keyboard:demo:0".to_string(), at(0.0, 0.0, 15.0, 5.0)),
+        ("mousemat:demo:0".to_string(), at(0.0, 7.0, 14.0, 5.0)),
+        ("motherboard:demo:0".to_string(), at(0.0, 12.0, 23.0, 1.0)),
+    ]);
+    out.extend((0..4u8).map(|i| {
+        (
+            format!("dram:demo:{i}"),
+            at(17.0 + f32::from(i), 0.0, 1.0, 10.0),
+        )
+    }));
+    out
 }
 
 /// Música a 120 pulsaciones y sensores que suben y bajan.
@@ -134,10 +163,13 @@ fn inputs(t: f64) -> Inputs {
 fn main() -> std::io::Result<()> {
     let mut args = std::env::args().skip(1);
     let path = args.next().unwrap_or_else(|| "lamina.ppm".into());
+    let mut args = args.peekable();
+    let tower = args.next_if(|a| a == "--torre").is_some();
     let span: f64 = args.next().and_then(|s| s.parse().ok()).unwrap_or(4.0);
     let only: Vec<String> = args.map(|s| s.to_lowercase()).collect();
     let kinds: Vec<EffectKind> = EffectKind::ALL
         .into_iter()
+        .filter(|k| !tower || k.spans_tower())
         .filter(|k| only.is_empty() || only.contains(&k.label().to_lowercase()))
         .collect();
     let (pw, ph) = ((W + 1) * CELL * FRAMES, (H + 1) * CELL * kinds.len());
@@ -148,11 +180,15 @@ fn main() -> std::io::Result<()> {
         let cfg = EffectConfig {
             kind: *kind,
             progress: 60,
+            tower,
             ..Default::default()
         };
         for f in 0..FRAMES {
             let t = 1.0 + span * f as f64 / FRAMES as f64;
-            let inputs = inputs(t);
+            let mut inputs = inputs(t);
+            if tower {
+                inputs.positions = positions();
+            }
             for dev in &devs {
                 let layout = inputs.layout_for(dev).copied().unwrap_or_default();
                 for (i, c) in render_placed(&cfg, dev, t, &inputs).iter().enumerate() {

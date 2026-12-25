@@ -317,6 +317,9 @@ pub struct Config {
     /// Orden físico de los LEDs por dispositivo (id estable), para dibujarlos y pintarlos.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub layout: BTreeMap<String, LedLayout>,
+    /// Dónde está cada dispositivo, para las luces que cruzan todo el PC.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub position: BTreeMap<String, crate::position::Position>,
     /// Efectos de evento (build, IA, Android, pomodoro, avisos).
     #[serde(default = "crate::events::default_events")]
     pub events: Vec<crate::events::EventConfig>,
@@ -411,6 +414,7 @@ impl Config {
                 out.push(w);
             }
         }
+        out.extend(self.position.iter().filter_map(|(id, p)| p.warning(id)));
         out
     }
 

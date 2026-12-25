@@ -168,6 +168,10 @@ fn render_segment(seg: &Segment, dev: &DeviceLayout, t: f64, inputs: &Inputs) ->
     if seg.range.start == 0 && seg.range.end == dev.leds {
         return render_placed(&seg.effect, dev, t, inputs);
     }
+    if crate::effects::on_tower(&seg.effect, dev, inputs) {
+        // Una zona no deja de estar donde está: el aparato entero y se corta.
+        return render_placed(&seg.effect, dev, t, inputs)[seg.range.clone()].to_vec();
+    }
     let len = seg.range.len();
     let zones = seg
         .zone

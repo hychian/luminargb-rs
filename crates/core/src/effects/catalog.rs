@@ -74,6 +74,8 @@ pub struct EffectControls {
     pub secondary: bool,
     pub sensitivity: bool,
     pub brightness: bool,
+    /// Puede cruzar de un aparato a otro («Toda la torre»).
+    pub tower: bool,
     pub audio: AudioControls,
 }
 
@@ -95,7 +97,20 @@ impl EffectKind {
         }
     }
 
+    /// Los que tienen sentido repartidos por todo el PC, si se sabe dónde está cada aparato.
+    pub fn spans_tower(self) -> bool {
+        use EffectKind::*;
+        matches!(self, Comet | Waves | Gradient | Scanner | Ripple)
+    }
+
     pub fn controls(self) -> EffectControls {
+        EffectControls {
+            tower: self.spans_tower(),
+            ..self.own_controls()
+        }
+    }
+
+    fn own_controls(self) -> EffectControls {
         use EffectKind::*;
         let base = EffectControls {
             brightness: true,

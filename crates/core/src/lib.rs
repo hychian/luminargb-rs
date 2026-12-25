@@ -14,6 +14,7 @@ pub mod fans;
 pub mod history;
 pub mod ipc;
 pub mod outgauge;
+pub mod position;
 pub mod power;
 pub mod profiles;
 pub mod rules;
