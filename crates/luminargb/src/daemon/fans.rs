@@ -139,21 +139,36 @@ pub async fn apply(ctx: &Arc<Ctx>, name: &str) -> Result<String> {
     Ok(format!("Ventiladores: {canonical}"))
 }
 
-/// Cambia porcentajes del modo manual y lo activa.
-pub async fn set_manual(ctx: &Arc<Ctx>, values: BTreeMap<String, u8>) -> Result<String> {
-    {
-        let mut s = ctx.lock();
-        let known: Vec<String> = s.cfg.fans.channels.iter().map(|c| c.id.clone()).collect();
-        for (k, v) in values {
-            if !known.contains(&k) {
-                return Err(anyhow!(
-                    "canal desconocido «{k}» (disponibles: {})",
-                    known.join(", ")
-                ));
-            }
-            s.fan_manual.insert(k, v.min(100));
+/// Valida todos los canales nuevos antes de construir el mapa manual actualizado.
+pub fn merge_manual(
+    current: &BTreeMap<String, u8>,
+    known: &[String],
+    updates: &BTreeMap<String, u8>,
+) -> Result<BTreeMap<String, u8>> {
+    for k in updates.keys() {
+        if !known.contains(k) {
+            return Err(anyhow!(
+                "canal desconocido «{k}» (disponibles: {})",
+                known.join(", ")
+            ));
         }
     }
+    let mut merged = current.clone();
+    for (k, v) in updates {
+        merged.insert(k.clone(), (*v).min(100));
+    }
+    Ok(merged)
+}
+
+fn apply_manual_updates(s: &mut super::Shared, values: &BTreeMap<String, u8>) -> Result<()> {
+    let known: Vec<String> = s.cfg.fans.channels.iter().map(|c| c.id.clone()).collect();
+    s.fan_manual = merge_manual(&s.fan_manual, &known, values)?;
+    Ok(())
+}
+
+/// Cambia porcentajes del modo manual y lo activa.
+pub async fn set_manual(ctx: &Arc<Ctx>, values: BTreeMap<String, u8>) -> Result<String> {
+    apply_manual_updates(&mut ctx.lock(), &values)?;
     apply(ctx, MANUAL).await
 }
 
@@ -637,5 +652,35 @@ mod tests {
             cfg.modes.desktop = bad.into();
             assert_eq!(watchful_profile(&cfg), "Equilibrado", "{bad}");
         }
+    }
+
+    #[test]
+    fn merge_manual_validates_all_before_applying() {
+        let known = vec!["fan2".to_string(), "fan4".to_string()];
+        let current = BTreeMap::from([("fan2".into(), 40), ("fan4".into(), 55)]);
+
+        let bad = BTreeMap::from([("fan2".into(), 90), ("inexistente".into(), 70)]);
+        let err = merge_manual(&current, &known, &bad).unwrap_err();
+        assert!(err.to_string().contains("inexistente"), "{err}");
+        assert!(err.to_string().contains("fan2, fan4"), "{err}");
+
+        let ok = BTreeMap::from([("fan2".into(), 150)]);
+        let merged = merge_manual(&current, &known, &ok).unwrap();
+        assert_eq!(merged.get("fan2"), Some(&100));
+        assert_eq!(merged.get("fan4"), Some(&55));
+    }
+
+    #[test]
+    fn unknown_channel_leaves_fan_manual_untouched() {
+        let mut s = super::super::tests::test_shared();
+        s.fan_manual.insert("fan2".into(), 40);
+        let mut updates = BTreeMap::new();
+        updates.insert("fan2".into(), 85);
+        updates.insert("zzz_unknown".into(), 60);
+
+        let err = apply_manual_updates(&mut s, &updates).unwrap_err();
+        assert!(err.to_string().contains("zzz_unknown"), "{err}");
+        assert_eq!(s.fan_manual.get("fan2"), Some(&40));
+        assert_eq!(s.fan_manual.len(), 1);
     }
 }

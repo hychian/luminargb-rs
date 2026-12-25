@@ -773,6 +773,23 @@ fn fans_cmd(args: Vec<String>) -> Result<()> {
     })?)
 }
 
+fn timer_request(args: &[String]) -> Result<Request> {
+    let first = args.first().map(String::as_str).unwrap_or("");
+    if matches!(first, "stop" | "parar" | "cancelar") {
+        return Ok(Request::Timer {
+            secs: 0,
+            label: String::new(),
+        });
+    }
+    let d = daemon::events::parse_duration(first).ok_or_else(|| {
+        anyhow::anyhow!("duración no válida: «{first}» (máximo 24 h; p. ej. 25m, 1h30m, 90s)")
+    })?;
+    Ok(Request::Timer {
+        secs: u32::try_from(d.as_secs())?,
+        label: args[1..].join(" "),
+    })
+}
+
 fn run_cli(cmd: Cmd) -> Result<()> {
     match cmd {
         Cmd::Daemon => unreachable!(),
@@ -887,24 +904,7 @@ fn run_cli(cmd: Cmd) -> Result<()> {
             Response::Error { message } => bail!(message),
             _ => bail!("respuesta inesperada del daemon"),
         },
-        Cmd::Timer { args } => {
-            let first = args.first().map(String::as_str).unwrap_or("");
-            let req = if matches!(first, "stop" | "parar" | "cancelar") {
-                Request::Timer {
-                    secs: 0,
-                    label: String::new(),
-                }
-            } else {
-                let d = daemon::events::parse_duration(first).ok_or_else(|| {
-                    anyhow::anyhow!("duración no válida: «{first}» (p. ej. 25m, 1h30m, 90s)")
-                })?;
-                Request::Timer {
-                    secs: d.as_secs() as u32,
-                    label: args[1..].join(" "),
-                }
-            };
-            expect_ok(request(&req)?)?
-        }
+        Cmd::Timer { args } => expect_ok(request(&timer_request(&args)?)?)?,
         Cmd::Devices => {
             let s = snapshot()?;
             for d in &s.devices {
@@ -1021,7 +1021,7 @@ fn open_control_center(mode: GuiMode) -> Result<()> {
 mod tests {
     use super::{
         Cli, Cmd, format_effects, format_rules, format_settings, format_status,
-        parse_settings_response, parse_target, read_night_cap,
+        parse_settings_response, parse_target, read_night_cap, timer_request,
     };
     use clap::Parser;
     use lumina_core::calibration::Calibration;
@@ -1031,7 +1031,7 @@ mod tests {
         DeviceKind, DeviceLayout, EffectCategory, EffectConfig, EffectKind,
     };
     use lumina_core::fans::FanSafety;
-    use lumina_core::ipc::{OriginKind, Response, SceneOrigin, Snapshot};
+    use lumina_core::ipc::{OriginKind, Request, Response, SceneOrigin, Snapshot};
     use lumina_core::power::PowerMode;
     use lumina_core::rules::{Rule, RuleAction, RuleInputs, RuleState, Trigger};
     use lumina_core::scene::{Layer, Target};
@@ -1520,6 +1520,27 @@ mod tests {
                 .unwrap()
                 .command,
             Some(Cmd::Settings)
+        ));
+    }
+
+    #[test]
+    fn timer_request_error_mentions_max_24h() {
+        let err_hours = timer_request(&["25h".into()]).unwrap_err().to_string();
+        assert!(err_hours.contains("24 h"), "{err_hours}");
+        let err_mins = timer_request(&["1441".into()]).unwrap_err().to_string();
+        assert!(err_mins.contains("24 h"), "{err_mins}");
+        let err_overflow = timer_request(&["9999999999999999999".into()])
+            .unwrap_err()
+            .to_string();
+        assert!(err_overflow.contains("24 h"), "{err_overflow}");
+
+        assert!(matches!(
+            timer_request(&["25m".into(), "Estudio".into()]).unwrap(),
+            Request::Timer { secs: 1500, ref label } if label == "Estudio"
+        ));
+        assert!(matches!(
+            timer_request(&["stop".into()]).unwrap(),
+            Request::Timer { secs: 0, .. }
         ));
     }
 }
