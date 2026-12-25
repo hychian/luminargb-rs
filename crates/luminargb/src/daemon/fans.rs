@@ -346,19 +346,75 @@ fn dropped(prev: &FanConfig, next: &FanConfig) -> Option<FanConfig> {
     (!out.channels.is_empty()).then_some(out)
 }
 
+/// Perfil que hay que volver a escribir en el chip al pasar de `prev` a `next`, si cambia lo que
+/// lleva puesto. El chip guarda la curva: si no se reescribe, sigue con la vieja y además parece
+/// que otro programa controla los ventiladores.
+fn reapply(
+    prev: &FanConfig,
+    next: &FanConfig,
+    profile: &str,
+    manual: &BTreeMap<String, u8>,
+    mode: PowerMode,
+) -> Option<String> {
+    if !next.enabled {
+        return None;
+    }
+    let wanted = |cfg: &FanConfig, name: &str| {
+        cfg.resolve(name, manual)
+            .ok()
+            .map(|v| v.into_iter().map(|(c, s)| (c.id, s)).collect::<Vec<_>>())
+    };
+    let name = if profile.is_empty() || wanted(next, profile).is_none() {
+        // Sin perfil todavía, o el que había ya no existe: el del modo de energía.
+        let name = profile_for_mode(next, mode);
+        if name.is_empty() { "Equilibrado" } else { name }
+    } else {
+        profile
+    };
+    let same = prev.enabled
+        && prev.chip == next.chip
+        && name == profile
+        && wanted(prev, profile) == wanted(next, profile);
+    (!same).then(|| name.to_string())
+}
+
+/// Vuelve a escribir en el chip el perfil puesto (al volver de suspensión la BIOS puede haberlo
+/// cambiado).
+pub async fn after_resume(ctx: &Arc<Ctx>) {
+    let profile = {
+        let mut s = ctx.lock();
+        s.fan_conflict_checked = Some(Instant::now());
+        if !s.cfg.fans.enabled {
+            return;
+        }
+        s.fan_profile.clone()
+    };
+    if profile.is_empty() {
+        return;
+    }
+    match apply(ctx, &profile).await {
+        Ok(m) => tracing::info!("[ventiladores] {m} (tras suspender)"),
+        Err(e) => tracing::error!("[ventiladores] tras suspender: {e:#}"),
+    }
+}
+
 /// La configuración de ventiladores cambió en caliente.
 pub async fn config_changed(ctx: &Arc<Ctx>, prev: FanConfig) {
-    let (next, profile, manual) = {
-        let s = ctx.lock();
+    let (next, profile, manual, mode) = {
+        let mut s = ctx.lock();
+        if s.cfg.fans == prev {
+            return;
+        }
+        // Hasta que se reescriba el chip, la comprobación de conflictos daría un falso aviso.
+        s.fan_conflict_checked = Some(Instant::now());
         (
             s.cfg.fans.clone(),
             s.fan_profile.clone(),
             s.fan_manual.clone(),
+            s.power.mode,
         )
     };
-    if prev == next {
-        return;
-    }
+    let again = reapply(&prev, &next, &profile, &manual, mode);
     if let Some(old) = dropped(&prev, &next) {
         let left = tokio::task::spawn_blocking(move || {
             find_hwmon(&old.chip)
@@ -370,6 +426,15 @@ pub async fn config_changed(ctx: &Arc<Ctx>, prev: FanConfig) {
             Ok(true) => tracing::info!("[ventiladores] sin control: queda una curva en el chip"),
             Ok(false) => {}
             Err(e) => tracing::error!("[ventiladores] no se pudo dejar una curva: {e:#}"),
+        }
+    }
+    if let Some(name) = again {
+        match apply(ctx, &name).await {
+            Ok(m) => tracing::info!("[ventiladores] {m} (configuración nueva)"),
+            Err(e) => {
+                tracing::error!("[ventiladores] {e:#}");
+                ctx.lock().fan_notice = Some(format!("{e:#}"));
+            }
         }
     }
 }
@@ -682,5 +747,53 @@ mod tests {
         assert!(err.to_string().contains("zzz_unknown"), "{err}");
         assert_eq!(s.fan_manual.get("fan2"), Some(&40));
         assert_eq!(s.fan_manual.len(), 1);
+    }
+
+    #[test]
+    fn changed_curves_are_written_again() {
+        let cfg = FanConfig::default();
+        let none = BTreeMap::new();
+        let again = |next: &FanConfig| reapply(&cfg, next, "Silencioso", &none, PowerMode::Desktop);
+        assert_eq!(again(&cfg), None);
+        // Un mínimo más alto cambia la curva que hay que escribir.
+        let mut next = cfg.clone();
+        next.channels[0].min_percent = 50;
+        assert_eq!(again(&next).as_deref(), Some("Silencioso"));
+        // Con la curva vieja en el chip parece que manda otro programa: el falso aviso.
+        let hw = fake_chip("reaplica", &cfg);
+        write_profile_at(&hw, &cfg, "Silencioso", &none).unwrap();
+        let foreign = || {
+            let wanted = next.resolve("Silencioso", &none).unwrap();
+            lumina_core::fans::foreign_channels(&wanted, |f| read_num(&hw, f)).len()
+        };
+        assert_eq!(foreign(), 1);
+        write_profile_at(&hw, &next, "Silencioso", &none).unwrap();
+        assert_eq!(foreign(), 0);
+        std::fs::remove_dir_all(&hw).ok();
+    }
+
+    #[test]
+    fn reapply_only_when_the_chip_must_change() {
+        let cfg = FanConfig::default();
+        let none = BTreeMap::new();
+        let again = |prev: &FanConfig, next: &FanConfig, profile: &str| {
+            reapply(prev, next, profile, &none, PowerMode::Desktop)
+        };
+        // Nombres y límites de protección no tocan el chip.
+        let mut next = cfg.clone();
+        next.channels[0].label = "Otro".into();
+        next.safety.cpu = 80.0;
+        assert_eq!(again(&cfg, &next, "Equilibrado"), None);
+        // Activar el control: el perfil guardado, o el del modo si no hay.
+        let off = FanConfig {
+            enabled: false,
+            ..cfg.clone()
+        };
+        assert_eq!(again(&off, &cfg, "Máximo").as_deref(), Some("Máximo"));
+        assert_eq!(again(&off, &cfg, "").as_deref(), Some("Equilibrado"));
+        assert_eq!(again(&cfg, &off, "Máximo"), None);
+        // Se borró el perfil propio que estaba puesto.
+        let old = slow_fixed();
+        assert_eq!(again(&old, &cfg, "Noche").as_deref(), Some("Equilibrado"));
     }
 }

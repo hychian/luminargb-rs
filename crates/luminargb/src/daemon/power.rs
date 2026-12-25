@@ -31,6 +31,8 @@ trait Tuned {
 )]
 trait Login {
     fn inhibit(&self, what: &str, who: &str, why: &str, mode: &str) -> zbus::Result<OwnedFd>;
+    #[zbus(signal)]
+    fn prepare_for_sleep(&self, start: bool) -> zbus::Result<()>;
 }
 
 #[zbus::proxy(
@@ -175,6 +177,27 @@ pub async fn init(ctx: &Arc<Ctx>) {
     s.power.tuned_profile = profile;
     s.power.mode = mode;
     s.power.sleep_inhibited = ctx.power_ctl.is_inhibited();
+}
+
+/// Al volver de suspensión, reescribe los ventiladores en el chip.
+pub async fn watch_sleep(ctx: Arc<Ctx>) {
+    let Some(sys) = ctx.system.clone() else {
+        return;
+    };
+    loop {
+        if let Ok(login) = LoginProxy::new(&sys).await
+            && let Ok(mut stream) = login.receive_prepare_for_sleep().await
+        {
+            while let Some(sig) = stream.next().await {
+                if sig.args().is_ok_and(|a| !a.start) {
+                    // Un momento para que el driver del chip termine de despertar.
+                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                    super::fans::after_resume(&ctx).await;
+                }
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+    }
 }
 
 /// Sigue los cambios de perfil de TuneD hechos fuera de LuminaRGB.

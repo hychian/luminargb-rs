@@ -1127,6 +1127,7 @@ pub async fn run() -> Result<()> {
     supervise("config", ctx.clone(), |c| Box::pin(config_watcher(c)));
     // Sin supervisar: termina a propósito si no hay TuneD.
     tokio::spawn(power::watch_tuned(ctx.clone()));
+    tokio::spawn(power::watch_sleep(ctx.clone()));
     tokio::spawn(ipc::serve(ctx.clone(), listener));
     tokio::spawn(tray::run(ctx.clone(), tray_tx));
 
