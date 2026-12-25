@@ -66,6 +66,11 @@ enum SceneStep {
     },
 }
 
+/// Lo que se atenúa todo al final: el límite nocturno por el brillo general.
+fn overall_dim(night: f64, master: u8) -> f64 {
+    night * f64::from(master.min(100)) / 100.0
+}
+
 fn scene_step(
     last: Option<&(EffectConfig, Vec<Layer>)>,
     next: &(EffectConfig, Vec<Layer>),
@@ -425,7 +430,7 @@ async fn drive(ctx: &Arc<Ctx>, client: &OpenRgbClient, controllers: Vec<Controll
     let mut fade_start: Option<Instant> = None;
     let mut flash_was_active = false;
     let mut last_events: Vec<Layer> = Vec::new();
-    let mut last_night = 1.0_f64;
+    let mut last_dim = 1.0_f64;
     let mut last_overlay_gen = 0u64;
     let mut last_output_cfg = {
         let s = ctx.lock();
@@ -459,6 +464,7 @@ async fn drive(ctx: &Arc<Ctx>, client: &OpenRgbClient, controllers: Vec<Controll
                 events,
                 night_cap,
                 dev_mask,
+                master,
                 (overlays, overlay_gen, overlay_expiry),
             ) = {
                 let mut s = ctx.lock();
@@ -477,6 +483,7 @@ async fn drive(ctx: &Arc<Ctx>, client: &OpenRgbClient, controllers: Vec<Controll
                         .layers(s.effect.kind == EffectKind::Off && s.layers.is_empty()),
                     s.cfg.lighting.night_cap.clone(),
                     (s.disabled_devices.clone(), s.device_brightness.clone()),
+                    s.master_brightness,
                     (
                         s.overlays.active(),
                         s.overlays.generation,
@@ -589,12 +596,14 @@ async fn drive(ctx: &Arc<Ctx>, client: &OpenRgbClient, controllers: Vec<Controll
                 led_layouts: led_layouts.clone(),
             };
 
-            // Límite nocturno de brillo (1,0 fuera de la franja). Al entrar o salir, reenvío.
+            // Límite nocturno (1,0 fuera de la franja) y brillo general. Al cambiar, reenvío sin
+            // fundido y al ritmo de cada dispositivo (es un deslizador).
             let night = night_factor(night_cap.as_ref(), inputs.minutes_of_day as u32);
-            if night != last_night {
-                last_night = night;
+            let dim = overall_dim(night, master);
+            if dim != last_dim {
+                last_dim = dim;
                 for d in &mut devices {
-                    d.last_frame.clear();
+                    d.dirty = true;
                 }
             }
             let frame_start = Instant::now();
@@ -684,9 +693,9 @@ async fn drive(ctx: &Arc<Ctx>, client: &OpenRgbClient, controllers: Vec<Controll
                     flash_target.as_ref().map(|(c, tg)| (*c, tg)),
                 );
                 d.last_composed.clone_from(&frame);
-                if night < 1.0 {
+                if dim < 1.0 {
                     for c in &mut frame {
-                        *c = c.scale(night);
+                        *c = c.scale(dim);
                     }
                 }
                 {
@@ -869,5 +878,13 @@ mod tests {
         assert!(!end.fading && end.just_ended);
         let after = fade_step(None, 300, start + Duration::from_millis(400));
         assert!(!after.fading && !after.just_ended && after.k.is_none());
+    }
+
+    #[test]
+    fn overall_brightness_dims_like_the_night_cap() {
+        assert_eq!(overall_dim(1.0, 100), 1.0);
+        assert_eq!(overall_dim(1.0, 50), 0.5);
+        assert_eq!(overall_dim(0.5, 50), 0.25);
+        assert_eq!(overall_dim(1.0, 0), 0.0);
     }
 }

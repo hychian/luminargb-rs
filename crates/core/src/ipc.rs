@@ -73,6 +73,10 @@ pub struct Snapshot {
     /// Brillo propio de los dispositivos conectados que no están al 100 %.
     #[serde(default)]
     pub device_brightness: Vec<(crate::device::DeviceId, u8)>,
+    /// Brillo general (0–100), encima del de la escena. `None`: un daemon anterior a la 3.0,
+    /// donde `SetBrightness` cambia el de la escena.
+    #[serde(default)]
+    pub master_brightness: Option<u8>,
     /// La escena se ha retocado (ajuste rápido) desde que se aplicó o se guardó.
     #[serde(default)]
     pub scene_modified: bool,
@@ -88,6 +92,13 @@ pub struct Snapshot {
     /// Orden físico de los LEDs de los dispositivos conectados que lo tienen configurado.
     #[serde(default)]
     pub led_layout: std::collections::BTreeMap<String, crate::config::LedLayout>,
+}
+
+impl Snapshot {
+    /// El brillo que cambia `SetBrightness`.
+    pub fn overall_brightness(&self) -> u8 {
+        self.master_brightness.unwrap_or(self.effect.brightness)
+    }
 }
 
 /// Quién puso la escena.
@@ -762,5 +773,17 @@ mod tests {
                 states: Vec::new(),
             }
         );
+    }
+
+    #[test]
+    fn brightness_of_an_older_daemon_is_the_scene_one() {
+        let mut s = Snapshot::default();
+        s.effect.brightness = 40;
+        let mut v = serde_json::to_value(&s).unwrap();
+        v.as_object_mut().unwrap().remove("master_brightness");
+        let old: Snapshot = serde_json::from_value(v).unwrap();
+        assert_eq!(old.overall_brightness(), 40);
+        s.master_brightness = Some(75);
+        assert_eq!(s.overall_brightness(), 75);
     }
 }

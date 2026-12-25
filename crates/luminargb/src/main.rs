@@ -527,6 +527,7 @@ fn format_status(s: &Snapshot, night_cap: Option<&NightCap>, minutes_of_day: u32
         s.effect.brightness,
         s.effect.speed
     );
+    let _ = writeln!(out, " Brillo general: {}%", s.overall_brightness());
     if let Some(origin) = &s.scene_origin {
         let _ = writeln!(out, " Origen: {}", format_origin(&origin.kind));
     }

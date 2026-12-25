@@ -81,6 +81,10 @@ pub struct Shared {
     /// Dispositivos apagados y brillo propio (id estable), guardados en `state.toml`.
     pub disabled_devices: std::collections::BTreeSet<String>,
     pub device_brightness: BTreeMap<String, u8>,
+    /// Brillo general (0–100): se multiplica al final y no toca la escena.
+    pub master_brightness: u8,
+    /// El brillo general del usuario mientras manda una regla de brillo.
+    pub rule_brightness_return: Option<u8>,
     /// Origen de la escena, si está retocada y avisos recientes.
     pub scene_meta: scene_meta::SceneMeta,
     /// Superposiciones efímeras de los clientes.
@@ -100,14 +104,6 @@ pub struct SceneSnapshot {
     pub transition_ms: u32,
     /// Retocada respecto a la guardada con ese nombre.
     pub modified: bool,
-}
-
-/// El mismo brillo para el efecto base y todas las capas.
-fn set_brightness_of(effect: &mut EffectConfig, layers: &mut [Layer], brightness: u8) {
-    effect.brightness = brightness;
-    for l in layers {
-        l.effect.brightness = brightness;
-    }
 }
 
 pub struct Ctx {
@@ -198,24 +194,18 @@ impl Shared {
         Ok(p.name)
     }
 
-    pub fn put_brightness(&mut self, brightness: u8) -> u8 {
-        let b = brightness.min(100);
-        set_brightness_of(&mut self.effect, &mut self.layers, b);
-        b
-    }
-
     /// El usuario eligió una escena a mano: las reglas no la pisan al terminar.
     pub fn mark_user_scene(&mut self) {
         self.user_scene_changed = true;
         self.rule_return = None;
     }
 
-    /// El usuario movió el brillo a mano: también vale para la escena a la que se volverá.
-    pub fn mark_user_brightness(&mut self, brightness: u8) {
+    /// El usuario movió el brillo general: las reglas no lo deshacen al terminar.
+    pub fn set_user_brightness(&mut self, brightness: u8) -> u8 {
+        self.master_brightness = brightness.min(100);
         self.user_brightness_changed = true;
-        if let Some(r) = &mut self.rule_return {
-            set_brightness_of(&mut r.effect, &mut r.layers, brightness);
-        }
+        self.rule_brightness_return = None;
+        self.master_brightness
     }
 
     /// Lo que se guarda en disco: con una regla mandando, la escena del usuario.
@@ -233,6 +223,9 @@ impl Shared {
             audio_source: self.audio_source.clone(),
             disabled_devices: self.disabled_devices.clone(),
             device_brightness: self.device_brightness.clone(),
+            master_brightness: self
+                .rule_brightness_return
+                .unwrap_or(self.master_brightness),
         }
     }
 
@@ -394,6 +387,7 @@ impl Ctx {
                     (b < 100).then(|| (d.id.clone(), b))
                 })
                 .collect(),
+            master_brightness: Some(s.master_brightness),
             scene_modified: s.scene_meta.modified,
             scene_origin: Some(
                 s.scene_meta.shown(
@@ -464,7 +458,7 @@ impl Ctx {
     }
 
     pub fn set_brightness(&self, brightness: u8) -> u8 {
-        let b = self.lock().put_brightness(brightness);
+        let b = self.lock().set_user_brightness(brightness);
         self.scene_changed();
         b
     }
@@ -596,7 +590,6 @@ async fn handle_inner(ctx: &Arc<Ctx>, req: Request) -> Response {
         },
         Request::SetBrightness { brightness } => {
             let b = ctx.set_brightness(brightness);
-            ctx.lock().mark_user_brightness(b);
             Response::msg(format!("Brillo: {b}%"))
         }
         Request::SetOverlay {
@@ -1080,6 +1073,8 @@ pub async fn run() -> Result<()> {
             audio_source: saved.audio_source,
             disabled_devices: saved.disabled_devices,
             device_brightness: saved.device_brightness,
+            master_brightness: saved.master_brightness.min(100),
+            rule_brightness_return: None,
             scene_meta: scene_meta::SceneMeta::new(scene_meta::now_unix()),
             overlays: Default::default(),
             rule_return: None,
@@ -1213,6 +1208,8 @@ pub(crate) mod tests {
             device_fps: Vec::new(),
             disabled_devices: std::collections::BTreeSet::new(),
             device_brightness: BTreeMap::new(),
+            master_brightness: 100,
+            rule_brightness_return: None,
             scene_meta: scene_meta::SceneMeta::new(0),
             overlays: overlays::OverlayStore::default(),
             rule_return: None,
@@ -1514,5 +1511,22 @@ value = []
         apply_shared_config(&mut s, Config::default());
         assert!(s.file_problems().unwrap().contains("profiles.toml"));
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn overall_brightness_leaves_the_scene_alone() {
+        let mut s = test_shared();
+        s.put_profile("Acuario").unwrap();
+        s.layers[0].effect.brightness = 40;
+        let scene = s.scene_snapshot();
+        assert_eq!(s.set_user_brightness(130), 100);
+        assert_eq!(s.set_user_brightness(30), 30);
+        assert_eq!(
+            s.scene_snapshot(),
+            scene,
+            "el brillo de cada capa no se toca"
+        );
+        assert!(!s.scene_meta.modified);
+        assert_eq!(s.saved_state().master_brightness, 30);
     }
 }

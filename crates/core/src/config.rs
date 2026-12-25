@@ -581,6 +581,13 @@ pub struct SavedState {
     /// Brillo propio por dispositivo (id estable → 0–100).
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub device_brightness: std::collections::BTreeMap<String, u8>,
+    /// Brillo general (0–100), aparte del de la escena.
+    #[serde(default = "full")]
+    pub master_brightness: u8,
+}
+
+fn full() -> u8 {
+    100
 }
 
 impl Default for SavedState {
@@ -608,6 +615,7 @@ impl SavedState {
             audio_source: Default::default(),
             disabled_devices: Default::default(),
             device_brightness: Default::default(),
+            master_brightness: full(),
         }
     }
 
@@ -1201,5 +1209,14 @@ value = []
         assert_eq!(copies_again.len(), 1);
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn state_from_before_v3_looks_the_same() {
+        let mut old = toml::Table::try_from(SavedState::default()).unwrap();
+        old.remove("master_brightness").unwrap();
+        let st: SavedState = old.try_into().unwrap();
+        assert_eq!(st, SavedState::default());
+        assert_eq!(st.master_brightness, 100);
     }
 }

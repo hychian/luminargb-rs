@@ -275,13 +275,13 @@ impl Tray for LuminaTray {
                 .collect(),
         ));
         light.push(submenu(
-            format!("Brillo: {}%", s.effect.brightness),
+            format!("Brillo: {}%", s.overall_brightness()),
             [100u8, 75, 50, 25]
                 .into_iter()
                 .map(|b| {
                     CheckmarkItem {
                         label: format!("{b}%"),
-                        checked: s.effect.brightness == b,
+                        checked: s.overall_brightness() == b,
                         activate: Box::new(move |t: &mut Self| {
                             t.send(Request::SetBrightness { brightness: b })
                         }),

@@ -230,7 +230,8 @@ pub async fn run(ctx: Arc<Ctx>) {
         }
         let (testing, holding) = {
             let s = ctx.lock();
-            (s.rule_test.is_some(), s.rule_return.is_some())
+            let holding = s.rule_return.is_some() || s.rule_brightness_return.is_some();
+            (s.rule_test.is_some(), holding)
         };
         if !holding && rules_idle(&rules, testing, engine.active_rule()) {
             let mut s = ctx.lock();
@@ -337,7 +338,7 @@ pub async fn run(ctx: Arc<Ctx>) {
             (
                 Current {
                     scene: s.profile_name.clone(),
-                    brightness: s.effect.brightness,
+                    brightness: s.master_brightness,
                     power: s.power.mode,
                 },
                 std::mem::take(&mut s.user_scene_changed),
@@ -384,10 +385,18 @@ pub async fn run(ctx: Arc<Ctx>) {
     }
 }
 
-/// Antes de que una regla cambie nada, guarda la escena del usuario.
+/// Antes de que una regla cambie nada, guarda la escena y el brillo del usuario.
 fn remember_scene(s: &mut Shared, effects: &[RuleEffect], active: Option<usize>) {
-    if active.is_some() && !effects.is_empty() && s.rule_return.is_none() {
+    if active.is_none() {
+        return;
+    }
+    // Un modo de energía puede traer su escena.
+    let scene = |e: &RuleEffect| !matches!(e, RuleEffect::Brightness(_));
+    if s.rule_return.is_none() && effects.iter().any(scene) {
         s.rule_return = Some(s.scene_snapshot());
+    }
+    if s.rule_brightness_return.is_none() && !effects.iter().all(scene) {
+        s.rule_brightness_return = Some(s.master_brightness);
     }
 }
 
@@ -402,9 +411,10 @@ fn apply_effects(
     active: Option<usize>,
     now_unix: u64,
 ) -> bool {
+    let mut changed = apply_brightness(s, effects, active);
     // El usuario eligió otra mientras tanto (cambiar el modo de energía tarda): manda él.
     if s.user_scene_changed {
-        return false;
+        return changed;
     }
     let origin = rule_origin(rules, active);
     if active.is_none()
@@ -417,7 +427,6 @@ fn apply_effects(
         s.scene_meta.modified = modified;
         return true;
     }
-    let mut changed = false;
     for eff in effects {
         let name = match eff {
             RuleEffect::Scene(n) => n.as_str(),
@@ -445,15 +454,28 @@ fn apply_effects(
             Err(e) => tracing::warn!("[reglas] {e}"),
         }
     }
-    // El brillo, al final: poner una escena trae el suyo.
-    for eff in effects {
-        if let RuleEffect::Brightness(b) = eff {
-            let b = s.put_brightness(*b);
-            tracing::info!("[reglas] brillo: {b}%");
-            changed = true;
-        }
-    }
     changed
+}
+
+/// El brillo general que piden las reglas; al acabar, el que tenía el usuario.
+fn apply_brightness(s: &mut Shared, effects: &[RuleEffect], active: Option<usize>) -> bool {
+    // Lo movió mientras tanto: manda él.
+    if s.user_brightness_changed {
+        return false;
+    }
+    let wanted = match active {
+        Some(_) => effects.iter().find_map(|e| match e {
+            RuleEffect::Brightness(b) => Some(*b),
+            _ => None,
+        }),
+        None => s.rule_brightness_return.take(),
+    };
+    let Some(b) = wanted.filter(|b| *b != s.master_brightness) else {
+        return false;
+    };
+    tracing::info!("[reglas] brillo: {b}%");
+    s.master_brightness = b;
+    true
 }
 
 /// Origen de una escena que ponen las reglas: la regla activa por su nombre (o su escena);
@@ -699,7 +721,7 @@ mod tests {
             };
             let current = Current {
                 scene: self.s.profile_name.clone(),
-                brightness: self.s.effect.brightness,
+                brightness: self.s.master_brightness,
                 power: self.s.power.mode,
             };
             if std::mem::take(&mut self.s.user_scene_changed) {
@@ -766,15 +788,13 @@ mod tests {
             Some(RuleAction::Brightness(10)),
         ] {
             let mut sim = Sim::new(vec![car_rule(action.clone())]);
-            let mine = sim.quick_color();
+            sim.quick_color();
+            let seen = |s: &Shared| (s.scene_snapshot(), s.master_brightness);
+            let mine = seen(&sim.s);
             sim.set(true, false);
-            assert_ne!(
-                sim.s.scene_snapshot(),
-                mine,
-                "{action:?}: la regla no hizo nada"
-            );
+            assert_ne!(seen(&sim.s), mine, "{action:?}: la regla no hizo nada");
             sim.set(false, false);
-            assert_eq!(sim.s.scene_snapshot(), mine, "{action:?}");
+            assert_eq!(seen(&sim.s), mine, "{action:?}");
         }
     }
 
@@ -822,36 +842,53 @@ mod tests {
         assert_eq!(sim.s.scene_snapshot(), picked);
     }
 
-    #[test]
-    fn a_brightness_rule_after_a_scene_rule_dims_my_scene() {
-        let dim = Rule {
+    fn dim_rule() -> Rule {
+        Rule {
             when: Trigger::ScreenOff,
             action: Some(RuleAction::Brightness(10)),
             priority: 90,
             ..Default::default()
-        };
-        let mut sim = Sim::new(vec![car_rule(None), dim]);
+        }
+    }
+
+    #[test]
+    fn a_brightness_rule_after_a_scene_rule_dims_my_scene() {
+        let mut sim = Sim::new(vec![car_rule(None), dim_rule()]);
         let mine = sim.quick_color();
         sim.set(true, false);
         sim.set(true, true);
-        assert_eq!(sim.s.profile_name, mine.name);
-        assert_eq!(sim.s.effect.primary, mine.effect.primary);
-        assert_eq!(sim.s.effect.brightness, 10);
+        // Se atenúa sin tocar la escena: ni su brillo ni el de sus capas.
+        assert_eq!(sim.s.scene_snapshot(), mine);
+        assert_eq!(sim.s.master_brightness, 10);
         sim.set(false, false);
         assert_eq!(sim.s.scene_snapshot(), mine);
+        assert_eq!(sim.s.master_brightness, 100);
     }
 
     #[test]
     fn brightness_moved_during_a_rule_stays() {
-        let mut sim = Sim::new(vec![car_rule(None)]);
-        let mine = sim.quick_color();
-        sim.set(true, false);
-        let b = sim.s.put_brightness(25);
-        sim.s.mark_user_brightness(b);
+        for screen_off in [false, true] {
+            let mut sim = Sim::new(vec![car_rule(None), dim_rule()]);
+            let mine = sim.quick_color();
+            sim.set(true, screen_off);
+            sim.s.set_user_brightness(25);
+            sim.set(true, screen_off);
+            assert_eq!(sim.s.master_brightness, 25, "la regla lo pisó");
+            sim.set(false, false);
+            assert_eq!(sim.s.scene_snapshot(), mine);
+            assert_eq!(sim.s.master_brightness, 25);
+        }
+    }
+
+    #[test]
+    fn restart_while_a_rule_dims_keeps_my_brightness() {
+        let mut sim = Sim::new(vec![dim_rule()]);
+        sim.s.set_user_brightness(70);
+        sim.set(false, true);
+        assert_eq!(sim.s.master_brightness, 10);
+        assert_eq!(sim.s.saved_state().master_brightness, 70);
         sim.set(false, false);
-        assert_eq!(sim.s.profile_name, mine.name);
-        assert_eq!(sim.s.effect.primary, mine.effect.primary);
-        assert_eq!(sim.s.effect.brightness, 25);
+        assert_eq!(sim.s.saved_state().master_brightness, 70);
     }
 
     #[test]
