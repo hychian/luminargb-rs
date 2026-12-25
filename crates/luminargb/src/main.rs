@@ -1,6 +1,7 @@
 //! `luminargb`: daemon (`luminargb daemon`) y CLI que habla con él por el socket local.
 
 mod daemon;
+mod doctor;
 
 use std::fmt::Write as _;
 use std::path::Path;
@@ -128,6 +129,8 @@ enum Cmd {
     },
     /// Ventiladores: `fans` (estado), `fans <perfil>`, `fans manual fan2=40 fan5=70`
     Fans { args: Vec<String> },
+    /// Comprueba el estado de todo el sistema sin modificar nada (funciona sin daemon)
+    Doctor,
 }
 
 fn request(req: &Request) -> Result<Response> {
@@ -966,12 +969,16 @@ fn run_cli(cmd: Cmd) -> Result<()> {
             }
         }
         Cmd::Fans { args } => fans_cmd(args)?,
+        Cmd::Doctor => unreachable!(),
     }
     Ok(())
 }
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    if matches!(cli.command, Some(Cmd::Doctor)) {
+        return doctor::run();
+    }
     let result = match cli.command {
         Some(Cmd::Daemon) => tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -1533,6 +1540,12 @@ mod tests {
                 .unwrap()
                 .command,
             Some(Cmd::Settings)
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["luminargb", "doctor"])
+                .unwrap()
+                .command,
+            Some(Cmd::Doctor)
         ));
     }
 
