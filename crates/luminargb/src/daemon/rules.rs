@@ -367,7 +367,7 @@ pub async fn run(ctx: Arc<Ctx>) {
         // Primero el modo de energía: puede traer su propia escena, y la regla manda sobre ella.
         for eff in &effects {
             if let RuleEffect::Power(mode) = eff
-                && let Err(e) = super::power::set_mode(&ctx, *mode).await
+                && let Err(e) = super::power::set_mode(&ctx, *mode, false).await
             {
                 tracing::warn!("[reglas] modo de energía: {e:#}");
             }
@@ -745,8 +745,8 @@ mod tests {
         }
 
         /// Un color rápido, como `luminargb set`.
-        fn quick_color(&mut self) -> crate::daemon::SceneSnapshot {
-            self.s.put_scene(crate::daemon::SceneSnapshot {
+        fn quick_color(&mut self) -> lumina_core::scene::SceneSnapshot {
+            self.s.put_scene(lumina_core::scene::SceneSnapshot {
                 name: "Color #ff0000".into(),
                 effect: lumina_core::effects::EffectConfig {
                     primary: lumina_core::Rgb::new(255, 0, 0),
@@ -831,8 +831,8 @@ mod tests {
     fn scene_picked_during_a_rule_stays() {
         let mut sim = Sim::new(vec![car_rule(None), off_rule()]);
         sim.set(true, false);
-        sim.s.mark_user_scene();
-        let picked = sim.quick_color();
+        sim.s.load_profile("Acuario").unwrap();
+        let picked = sim.s.scene_snapshot();
         sim.set(true, false);
         assert_eq!(sim.s.scene_snapshot(), picked, "la regla la pisó");
         // Otra regla por encima, y vuelta: la elegida, no la de antes de la primera.

@@ -89,6 +89,8 @@ luminargb settings               # print current configuration settings from the
 luminargb set cyan -b 60         # solid color (#hex or name)
 luminargb brightness 40
 luminargb off
+luminargb on          # the scene that was on before `off`
+luminargb back        # previous scene (repeat to go further back)
 luminargb flash red --ms 800 --target kind:keyboard
 luminargb event build --id kernel --progress 0.4     # used by cc-build
 luminargb events | rules | devices   # `rules` shows each rule's live state and action

@@ -291,7 +291,16 @@ impl Tray for LuminaTray {
                 })
                 .collect(),
         ));
-        light.push(std_item("Apagar LEDs", |t| t.send(Request::Off)));
+        if s.profile_name == lumina_core::rules::OFF_SCENE {
+            light.push(std_item("Encender LEDs", |t| t.send(Request::On)));
+        } else {
+            light.push(std_item("Apagar LEDs", |t| t.send(Request::Off)));
+        }
+        if let Some(prev) = &s.previous_scene {
+            light.push(std_item(format!("Volver a «{prev}»"), |t| {
+                t.send(Request::PreviousScene)
+            }));
+        }
         light.push(std_item("Más opciones…", |t| {
             t.send(Request::OpenGui {
                 mode: GuiMode::Quick,

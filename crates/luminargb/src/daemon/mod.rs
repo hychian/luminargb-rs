@@ -6,6 +6,7 @@ mod devices;
 mod engine;
 pub mod events;
 mod fans;
+mod history;
 mod ipc;
 mod overlays;
 mod power;
@@ -23,13 +24,13 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use lumina_core::Rgb;
 use lumina_core::audio_source::AudioSource;
-use lumina_core::config::{Config, SavedState, config_dir};
+use lumina_core::config::{Config, PREVIOUS_SCENE, SavedState, config_dir};
 use lumina_core::effects::{AudioLevels, DeviceLayout, EffectConfig, EffectKind, Telemetry};
 use lumina_core::events::{ActiveEvent, EventKind, EventManager, EventState, EventUpdate};
 use lumina_core::ipc::{DeviceFrame, GuiMode, Request, Response, Snapshot};
 use lumina_core::power::PowerStatus;
 use lumina_core::profiles::ProfileStore;
-use lumina_core::scene::{Layer, Target};
+use lumina_core::scene::{Layer, SceneSnapshot, Target};
 use lumina_core::settings::Settings;
 use tokio::sync::{Notify, mpsc, watch};
 
@@ -93,17 +94,8 @@ pub struct Shared {
     /// acabar (puede ser un color o una escena retocada, sin nombre al que volver) y es lo
     /// que se guarda en `state.toml` mientras tanto.
     pub rule_return: Option<SceneSnapshot>,
-}
-
-/// Una escena completa, guardada o no.
-#[derive(Clone, Debug, PartialEq)]
-pub struct SceneSnapshot {
-    pub name: String,
-    pub effect: EffectConfig,
-    pub layers: Vec<Layer>,
-    pub transition_ms: u32,
-    /// Retocada respecto a la guardada con ese nombre.
-    pub modified: bool,
+    /// Escenas anteriores del usuario.
+    pub history: history::SceneHistory,
 }
 
 pub struct Ctx {
@@ -177,27 +169,127 @@ impl Shared {
         self.scene_meta.modified = sc.modified;
     }
 
-    /// Pone una escena guardada; devuelve su nombre tal como está escrito.
-    pub fn put_profile(&mut self, name: &str) -> Result<String, String> {
+    fn profile_scene(&self, name: &str) -> Result<SceneSnapshot, String> {
         let p = self
             .profiles
             .get(name)
-            .cloned()
             .ok_or_else(|| format!("no existe el perfil «{name}»"))?;
-        self.put_scene(SceneSnapshot {
+        Ok(SceneSnapshot {
             name: p.name.clone(),
             effect: p.effect,
-            layers: p.layers,
+            layers: p.layers.clone(),
             transition_ms: p.transition_ms,
-            modified: self.scene_meta.modified,
-        });
-        Ok(p.name)
+            modified: false,
+        })
     }
 
-    /// El usuario eligió una escena a mano: las reglas no la pisan al terminar.
-    pub fn mark_user_scene(&mut self) {
+    /// Pone una escena guardada sin que cuente como elegida por el usuario (reglas); devuelve su
+    /// nombre tal como está escrito.
+    pub fn put_profile(&mut self, name: &str) -> Result<String, String> {
+        let sc = self.profile_scene(name)?;
+        let name = sc.name.clone();
+        self.put_scene(sc);
+        Ok(name)
+    }
+
+    /// El usuario elige una escena guardada.
+    pub fn load_profile(&mut self, name: &str) -> Result<String, String> {
+        let sc = self.profile_scene(name)?;
+        let name = sc.name.clone();
+        self.put_user(sc, history::Kind::Whole);
+        Ok(name)
+    }
+
+    /// El usuario pone una escena: la que había pasa al historial y las reglas no pisan la
+    /// nueva al terminar.
+    pub fn put_user(&mut self, sc: SceneSnapshot, kind: history::Kind) {
+        let mine = self.take_mine();
+        self.history.change(mine, &sc, kind, Instant::now());
+        self.put_scene(sc);
+    }
+
+    /// La escena del usuario (la guardada aparte, si manda una regla) antes de cambiarla.
+    fn take_mine(&mut self) -> SceneSnapshot {
         self.user_scene_changed = true;
-        self.rule_return = None;
+        self.rule_return
+            .take()
+            .unwrap_or_else(|| self.scene_snapshot())
+    }
+
+    /// Vuelve a la escena anterior; devuelve su nombre.
+    pub fn back(&mut self) -> Result<String, String> {
+        if self.history.last().is_none() {
+            return Err("todavía no hay una escena anterior".into());
+        }
+        let mine = self.take_mine();
+        let prev = self.history.back(mine).unwrap_or_default();
+        let name = prev.name.clone();
+        self.put_scene(prev);
+        Ok(name)
+    }
+
+    pub fn is_off(&self) -> bool {
+        self.profile_name == lumina_core::rules::OFF_SCENE
+    }
+
+    /// Deshace «Apagar LEDs»: la última escena con luces o, si no se recuerda, la de fábrica.
+    pub fn lights_on(&mut self) -> Result<String, String> {
+        if !self.is_off() {
+            return Err("las luces ya están encendidas".into());
+        }
+        self.take_mine();
+        let sc = self.history.last_lit().unwrap_or_else(|| {
+            let d = SavedState::default();
+            SceneSnapshot {
+                name: d.profile_name,
+                effect: d.effect,
+                layers: d.layers,
+                transition_ms: 300,
+                modified: false,
+            }
+        });
+        let name = sc.name.clone();
+        self.put_scene(sc);
+        Ok(name)
+    }
+
+    /// La escena de un modo de energía; `true` si cambió algo. `by_user`: lo eligió él, y no una
+    /// regla.
+    pub fn put_mode_scene(
+        &mut self,
+        mode: lumina_core::power::PowerMode,
+        by_user: bool,
+    ) -> Result<bool, String> {
+        let wanted = self.cfg.modes.get(mode).profile.clone();
+        match (wanted.as_str(), by_user) {
+            ("", _) => return Ok(false),
+            (PREVIOUS_SCENE, _) => {
+                let mine = self
+                    .rule_return
+                    .as_ref()
+                    .map_or(&self.profile_name, |r| &r.name);
+                let modes = &self.cfg.modes;
+                let from_mode = [&modes.server, &modes.desktop, &modes.performance]
+                    .iter()
+                    .any(|m| m.profile == *mine);
+                if !from_mode {
+                    // La eligió el usuario después: no hay nada que deshacer.
+                    return Ok(false);
+                }
+                if by_user {
+                    self.back()?;
+                } else if let Some(prev) = self.history.last().cloned() {
+                    self.put_scene(prev);
+                }
+            }
+            (name, true) => {
+                self.load_profile(name)?;
+            }
+            (name, false) => {
+                self.put_profile(name)?;
+            }
+        }
+        Ok(true)
     }
 
     /// El usuario movió el brillo general: las reglas no lo deshacen al terminar.
@@ -223,6 +315,7 @@ impl Shared {
             audio_source: self.audio_source.clone(),
             disabled_devices: self.disabled_devices.clone(),
             device_brightness: self.device_brightness.clone(),
+            history: self.history.saved(),
             master_brightness: self
                 .rule_brightness_return
                 .unwrap_or(self.master_brightness),
@@ -388,6 +481,7 @@ impl Ctx {
                 })
                 .collect(),
             master_brightness: Some(s.master_brightness),
+            previous_scene: s.history.last().map(|p| p.name.clone()),
             scene_modified: s.scene_meta.modified,
             scene_origin: Some(
                 s.scene_meta.shown(
@@ -422,7 +516,7 @@ impl Ctx {
         self.apply_scene(effect, layers, transition, name);
     }
 
-    /// Aplica una escena completa (efecto base + capas), la guarda y despierta al motor.
+    /// El usuario pone una escena suelta (efecto base + capas): se guarda y se pinta.
     pub fn apply_scene(
         &self,
         effect: EffectConfig,
@@ -433,13 +527,14 @@ impl Ctx {
         {
             let mut s = self.lock();
             let modified = s.scene_meta.modified;
-            s.put_scene(SceneSnapshot {
+            let sc = SceneSnapshot {
                 name: name.into(),
                 effect,
                 layers,
                 transition_ms,
                 modified,
-            });
+            };
+            s.put_user(sc, history::Kind::Draft);
         }
         self.scene_changed();
     }
@@ -451,8 +546,12 @@ impl Ctx {
         self.bump();
     }
 
-    pub fn apply_profile(&self, name: &str) -> Result<String, String> {
-        let name = self.lock().put_profile(name)?;
+    /// El usuario cambia de escena con `f`, que devuelve el nombre de la nueva.
+    fn change_scene(
+        &self,
+        f: impl FnOnce(&mut Shared) -> Result<String, String>,
+    ) -> Result<String, String> {
+        let name = f(&mut self.lock())?;
         self.scene_changed();
         Ok(name)
     }
@@ -490,15 +589,24 @@ pub async fn handle(ctx: &Arc<Ctx>, req: Request) -> Response {
     };
     let explicit = matches!(req, Request::SetEffect { .. } | Request::SaveProfile { .. });
     let load = matches!(req, Request::LoadProfile { .. });
+    // Estas pueden traer una escena con sus retoques: su marca ya es la buena.
+    let marked = matches!(
+        req,
+        Request::PreviousScene | Request::On | Request::SetPowerMode { .. }
+    );
     let before = scene_of(ctx);
     let resp = handle_inner(ctx, req).await;
     let after = scene_of(ctx);
     if !explicit && after != before {
         // Cargar otra escena o cambiar de nombre la deja «sin ajustar».
         let renamed = load || after.0 != before.0;
-        ctx.lock()
-            .scene_meta
-            .on_user_change(renamed, scene_meta::now_unix());
+        let mut s = ctx.lock();
+        let modified = s.scene_meta.modified;
+        s.scene_meta.on_user_change(renamed, scene_meta::now_unix());
+        if marked {
+            s.scene_meta.modified = modified;
+        }
+        drop(s);
         ctx.bump();
     }
     resp
@@ -506,9 +614,6 @@ pub async fn handle(ctx: &Arc<Ctx>, req: Request) -> Response {
 
 async fn handle_inner(ctx: &Arc<Ctx>, req: Request) -> Response {
     // Un cambio de escena a mano: las reglas no deben devolver la anterior al terminar.
-    if scene_meta::is_user_scene_change(&req) {
-        ctx.lock().mark_user_scene();
-    }
     match req {
         Request::Status => {
             ctx.power_ctl.refresh_ips(ctx);
@@ -535,7 +640,7 @@ async fn handle_inner(ctx: &Arc<Ctx>, req: Request) -> Response {
         Request::ListProfiles => Response::Profiles {
             profiles: ctx.lock().profiles.list(),
         },
-        Request::LoadProfile { name } => match ctx.apply_profile(&name) {
+        Request::LoadProfile { name } => match ctx.change_scene(|s| s.load_profile(&name)) {
             Ok(n) => Response::msg(format!("Perfil activado: {n}")),
             Err(e) => Response::err(e),
         },
@@ -661,20 +766,21 @@ async fn handle_inner(ctx: &Arc<Ctx>, req: Request) -> Response {
             ctx.bump();
             Response::msg(format!("{name}: brillo {b}%"))
         }
-        Request::Off => match ctx.apply_profile(lumina_core::rules::OFF_SCENE) {
+        Request::Off => match ctx.change_scene(|s| s.load_profile(lumina_core::rules::OFF_SCENE)) {
             Ok(_) => Response::msg("LEDs apagados"),
             Err(e) => Response::err(e),
         },
-        Request::SetPowerMode { mode } => match power::set_mode(ctx, mode).await {
-            Ok(msg) => {
-                // Modo elegido a mano: su escena no la deshace una regla al terminar. (Las
-                // reglas llaman a `power::set_mode` directamente y no pasan por aquí.)
-                let mut s = ctx.lock();
-                if power::mode_sets_scene(&s, mode) {
-                    s.mark_user_scene();
-                }
-                Response::msg(msg)
-            }
+        Request::On => match ctx.change_scene(Shared::lights_on) {
+            Ok(n) => Response::msg(format!("LEDs encendidos: {n}")),
+            Err(e) => Response::err(e),
+        },
+        Request::PreviousScene => match ctx.change_scene(Shared::back) {
+            Ok(n) => Response::msg(format!("Escena anterior: {n}")),
+            Err(e) => Response::err(e),
+        },
+        // Modo elegido a mano: su escena no la deshace una regla al terminar.
+        Request::SetPowerMode { mode } => match power::set_mode(ctx, mode, true).await {
+            Ok(msg) => Response::msg(msg),
             Err(e) => Response::err(format!("{e:#}")),
         },
         Request::ScreenOff => match power::set_screen(false).await {
@@ -1078,6 +1184,7 @@ pub async fn run() -> Result<()> {
             scene_meta: scene_meta::SceneMeta::new(scene_meta::now_unix()),
             overlays: Default::default(),
             rule_return: None,
+            history: history::SceneHistory::new(saved.history),
             profile_name: saved.profile_name,
             devices: vec![],
             openrgb_connected: false,
@@ -1213,6 +1320,7 @@ pub(crate) mod tests {
             scene_meta: scene_meta::SceneMeta::new(0),
             overlays: overlays::OverlayStore::default(),
             rule_return: None,
+            history: Default::default(),
         }
     }
 

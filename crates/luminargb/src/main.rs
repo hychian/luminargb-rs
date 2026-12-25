@@ -60,7 +60,11 @@ enum Cmd {
     },
     /// Apaga todos los LEDs
     Off,
-    /// Cambia el brillo del efecto actual (0–100)
+    /// Enciende los LEDs con la escena que había antes de `off`
+    On,
+    /// Vuelve a la escena anterior (repetido, a las de antes: recuerda 10)
+    Back,
+    /// Cambia el brillo general (0–100)
     Brightness { value: u8 },
     /// Aviso de color temporal: `flash red`, `flash #00ff66 --ms 800 --target kind:keyboard`
     Flash {
@@ -814,6 +818,8 @@ fn run_cli(cmd: Cmd) -> Result<()> {
             expect_ok(request(&Request::SetColor { color, brightness })?)?
         }
         Cmd::Off => expect_ok(request(&Request::Off)?)?,
+        Cmd::On => expect_ok(request(&Request::On)?)?,
+        Cmd::Back => expect_ok(request(&Request::PreviousScene)?)?,
         Cmd::Device { id, action, value } => {
             let id = lumina_core::device::DeviceId(id);
             let req = match (action.as_str(), value) {

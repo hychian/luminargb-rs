@@ -559,6 +559,9 @@ pub fn reload(prev: &Config, text: &str) -> (Config, Option<String>) {
     }
 }
 
+/// En `[modes.*] profile`: volver a la escena que había antes de la del modo anterior.
+pub const PREVIOUS_SCENE: &str = "@anterior";
+
 /// Último efecto aplicado, para restaurarlo al arrancar.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SavedState {
@@ -584,6 +587,9 @@ pub struct SavedState {
     /// Brillo general (0–100), aparte del de la escena.
     #[serde(default = "full")]
     pub master_brightness: u8,
+    /// Escenas anteriores del usuario, la más reciente al final.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub history: Vec<crate::scene::SceneSnapshot>,
 }
 
 fn full() -> u8 {
@@ -616,6 +622,7 @@ impl SavedState {
             disabled_devices: Default::default(),
             device_brightness: Default::default(),
             master_brightness: full(),
+            history: Vec::new(),
         }
     }
 

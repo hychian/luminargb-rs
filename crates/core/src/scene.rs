@@ -402,6 +402,26 @@ pub fn frame_period_for(
         .reduce(f64::min)
 }
 
+/// Una escena completa, guardada o no.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SceneSnapshot {
+    pub name: String,
+    pub transition_ms: u32,
+    /// Retocada respecto a la guardada con ese nombre.
+    pub modified: bool,
+    pub effect: EffectConfig,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub layers: Vec<Layer>,
+}
+
+impl SceneSnapshot {
+    /// Se ven igual y se llaman igual.
+    pub fn same_look(&self, o: &Self) -> bool {
+        (&self.name, &self.effect, &self.layers) == (&o.name, &o.effect, &o.layers)
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {

@@ -77,6 +77,9 @@ pub struct Snapshot {
     /// donde `SetBrightness` cambia el de la escena.
     #[serde(default)]
     pub master_brightness: Option<u8>,
+    /// La escena a la que vuelve [`Request::PreviousScene`].
+    #[serde(default)]
+    pub previous_scene: Option<String>,
     /// La escena se ha retocado (ajuste rápido) desde que se aplicó o se guardó.
     #[serde(default)]
     pub scene_modified: bool,
@@ -178,6 +181,10 @@ pub enum Request {
         brightness: u8,
     },
     Off,
+    /// Vuelve a la escena anterior del usuario, entera (3.0).
+    PreviousScene,
+    /// Deshace «Apagar LEDs» (3.0).
+    On,
     SetPowerMode {
         mode: PowerMode,
     },

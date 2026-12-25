@@ -129,12 +129,6 @@ fn inhibit_step(wants: bool, has: bool) -> InhibitStep {
     }
 }
 
-/// ¿Este modo de energía pone una escena (que existe)?
-pub fn mode_sets_scene(s: &super::Shared, mode: PowerMode) -> bool {
-    let name = &s.cfg.modes.get(mode).profile;
-    !name.is_empty() && s.profiles.get(name).is_some()
-}
-
 async fn tuned(ctx: &Ctx) -> Result<TunedProxy<'static>> {
     let sys = ctx
         .system
@@ -364,7 +358,7 @@ pub async fn toggle_screen() -> Result<bool> {
     Ok(!currently_on)
 }
 
-pub async fn set_mode(ctx: &Arc<Ctx>, mode: PowerMode) -> Result<String> {
+pub async fn set_mode(ctx: &Arc<Ctx>, mode: PowerMode, by_user: bool) -> Result<String> {
     let _guard = ctx.power_ctl.switching.lock().await;
     let mc = ctx.lock().cfg.modes.get(mode).clone();
     let mut warnings: Vec<String> = Vec::new();
@@ -430,10 +424,11 @@ pub async fn set_mode(ctx: &Arc<Ctx>, mode: PowerMode) -> Result<String> {
     }
 
     // 6. Iluminación
-    if !mc.profile.is_empty()
-        && let Err(e) = ctx.apply_profile(&mc.profile)
-    {
-        warnings.push(e);
+    let scene = ctx.lock().put_mode_scene(mode, by_user);
+    match scene {
+        Ok(true) => ctx.scene_changed(),
+        Ok(false) => {}
+        Err(e) => warnings.push(e),
     }
 
     {
@@ -459,7 +454,6 @@ pub async fn set_mode(ctx: &Arc<Ctx>, mode: PowerMode) -> Result<String> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
-    use super::super::tests::test_shared;
     use super::*;
 
     #[test]
@@ -468,18 +462,6 @@ mod tests {
         assert_eq!(inhibit_step(true, true), InhibitStep::Keep);
         assert_eq!(inhibit_step(false, true), InhibitStep::Release);
         assert_eq!(inhibit_step(false, false), InhibitStep::Keep);
-    }
-
-    #[test]
-    fn mode_sets_scene_only_if_it_exists() {
-        let mut s = test_shared();
-        let name = s.profiles.list()[0].profile.name.clone();
-        s.cfg.modes.desktop.profile = name;
-        assert!(mode_sets_scene(&s, PowerMode::Desktop));
-        s.cfg.modes.desktop.profile = "No existe".into();
-        assert!(!mode_sets_scene(&s, PowerMode::Desktop));
-        s.cfg.modes.desktop.profile.clear();
-        assert!(!mode_sets_scene(&s, PowerMode::Desktop));
     }
 
     #[test]
