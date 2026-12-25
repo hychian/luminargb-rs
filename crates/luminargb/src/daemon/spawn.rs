@@ -37,12 +37,15 @@ fn control_center_binary() -> PathBuf {
 
 /// Lanza Control Center en la vista pedida (si ya está abierto, el aviso le llega por la
 /// suscripción y no se llama a esto).
-pub fn open_control_center(mode: GuiMode) {
+pub fn open_control_center(mode: GuiMode, panel: Option<&str>) {
     let bin = control_center_binary();
     let bin = bin.to_string_lossy();
     match mode {
         GuiMode::Quick => detached(&[&bin, "--quick"]),
-        GuiMode::Dashboard => detached(&[&bin]),
+        GuiMode::Dashboard => match panel {
+            Some(p) => detached(&[&bin, "--panel", p]),
+            None => detached(&[&bin]),
+        },
     }
 }
 

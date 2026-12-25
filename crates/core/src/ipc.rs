@@ -203,6 +203,9 @@ pub enum Request {
     OpenGui {
         #[serde(default)]
         mode: GuiMode,
+        /// Panel del dashboard que se abre («fans», «services»…).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        panel: Option<String>,
     },
     /// Aplica un perfil de ventiladores (o "Manual").
     SetFanProfile {
@@ -493,6 +496,8 @@ pub enum Response {
     /// o el atajo de teclado).
     ShowUi {
         mode: GuiMode,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        panel: Option<String>,
     },
     /// Respuesta a [`Request::GetSettings`]. Los perfiles de ventiladores (de serie y del
     /// usuario) son solo para enseñar sus curvas.
@@ -705,14 +710,16 @@ mod tests {
         assert_eq!(
             r,
             Request::OpenGui {
-                mode: GuiMode::Quick
+                mode: GuiMode::Quick,
+                panel: None
             }
         );
         let r: Request = serde_json::from_str(r#"{"cmd":"open_gui","mode":"dashboard"}"#).unwrap();
         assert_eq!(
             r,
             Request::OpenGui {
-                mode: GuiMode::Dashboard
+                mode: GuiMode::Dashboard,
+                panel: None
             }
         );
     }
@@ -802,5 +809,24 @@ mod tests {
         assert_eq!(old.overall_brightness(), 40);
         s.master_brightness = Some(75);
         assert_eq!(s.overall_brightness(), 75);
+    }
+
+    #[test]
+    fn opening_a_panel_is_additive() {
+        // Lo de siempre viaja igual que antes, y lo nuevo se entiende.
+        let old = Request::OpenGui {
+            mode: GuiMode::Dashboard,
+            panel: None,
+        };
+        let text = serde_json::to_string(&old).unwrap();
+        assert_eq!(text, r#"{"cmd":"open_gui","mode":"dashboard"}"#);
+        let new = r#"{"type":"show_ui","mode":"dashboard","panel":"fans"}"#;
+        assert_eq!(
+            serde_json::from_str::<Response>(new).unwrap(),
+            Response::ShowUi {
+                mode: GuiMode::Dashboard,
+                panel: Some("fans".into()),
+            }
+        );
     }
 }

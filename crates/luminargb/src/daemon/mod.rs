@@ -116,7 +116,7 @@ pub struct Ctx {
     /// Origen del reloj monótono de los eventos.
     started: Instant,
     /// Peticiones de mostrar Control Center, para los suscritos.
-    pub ui: tokio::sync::broadcast::Sender<GuiMode>,
+    pub ui: tokio::sync::broadcast::Sender<(GuiMode, Option<String>)>,
     /// Historial largo de la telemetría (P2.3.2).
     pub history: Mutex<lumina_core::history::History>,
     /// Último fotograma de cada dispositivo (vista previa, `Topic::Frames`).
@@ -807,13 +807,13 @@ async fn handle_inner(ctx: &Arc<Ctx>, req: Request) -> Response {
             }),
             Err(e) => Response::err(format!("{e:#}")),
         },
-        Request::OpenGui { mode } => {
+        Request::OpenGui { mode, panel } => {
             // Abierto y suscrito: se lo dice por la suscripción (un solo proceso). Si no, lo lanza.
             let delivered = proc::process_running("control-center")
                 && ctx.ui.receiver_count() > 0
-                && ctx.ui.send(mode).is_ok();
+                && ctx.ui.send((mode, panel.clone())).is_ok();
             if !delivered {
-                spawn::open_control_center(mode);
+                spawn::open_control_center(mode, panel.as_deref());
             }
             Response::ok()
         }

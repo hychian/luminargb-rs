@@ -151,6 +151,9 @@ enum Cmd {
         /// El dashboard en lugar de la ventana rápida
         #[arg(long)]
         dashboard: bool,
+        /// Abre el dashboard con ese panel: fans, services, lighting, games, vm…
+        #[arg(long)]
+        panel: Option<String>,
     },
     /// Ventiladores: `fans` (estado), `fans <perfil>`, `fans manual fan2=40 fan5=70`
     Fans { args: Vec<String> },
@@ -1075,15 +1078,19 @@ fn run_cli(cmd: Cmd) -> Result<()> {
             let (settings, devices) = fetch_settings()?;
             print!("{}", format_settings(&settings, &devices));
         }
-        Cmd::Gui { dashboard } => {
-            let mode = if dashboard {
+        Cmd::Gui { dashboard, panel } => {
+            let mode = if dashboard || panel.is_some() {
                 GuiMode::Dashboard
             } else {
                 GuiMode::Quick
             };
             // Sin daemon (o con uno viejo), se abre Control Center directamente.
-            if !matches!(request(&Request::OpenGui { mode }), Ok(Response::Ok { .. })) {
-                open_control_center(mode)?;
+            let req = Request::OpenGui {
+                mode,
+                panel: panel.clone(),
+            };
+            if !matches!(request(&req), Ok(Response::Ok { .. })) {
+                open_control_center(mode, panel.as_deref())?;
             }
         }
         Cmd::Fans { args } => fans_cmd(args)?,
@@ -1137,7 +1144,7 @@ fn parse_target(s: &str) -> Result<lumina_core::scene::Target> {
 }
 
 /// Lanza Control Center sin pasar por el daemon.
-fn open_control_center(mode: GuiMode) -> Result<()> {
+fn open_control_center(mode: GuiMode, panel: Option<&str>) -> Result<()> {
     let bin = std::env::var_os("HOME")
         .map(|h| std::path::PathBuf::from(h).join(".local/bin/control-center"))
         .filter(|p| p.exists())
@@ -1145,6 +1152,9 @@ fn open_control_center(mode: GuiMode) -> Result<()> {
     let mut cmd = std::process::Command::new(bin);
     if mode == GuiMode::Quick {
         cmd.arg("--quick");
+    }
+    if let Some(p) = panel {
+        cmd.args(["--panel", p]);
     }
     cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())

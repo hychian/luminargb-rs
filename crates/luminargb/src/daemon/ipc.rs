@@ -248,8 +248,8 @@ async fn subscribe(
             write_line(&mut w, &Response::Event { snapshot }).await?;
             tokio::select! {
                 r = changed.changed() => if r.is_err() { break },
-                m = ui.recv() => if let Ok(mode) = m {
-                    write_line(&mut w, &Response::ShowUi { mode }).await?;
+                m = ui.recv() => if let Ok((mode, panel)) = m {
+                    write_line(&mut w, &Response::ShowUi { mode, panel }).await?;
                 },
                 _ = tick.tick() => {},
                 // El cliente puede mandar peticiones también por esta conexión.
@@ -347,8 +347,8 @@ async fn subscribe_topics(
             }
             tokio::select! {
                 r = changed.changed() => if r.is_err() { break },
-                m = ui.recv() => if let Ok(mode) = m {
-                    write_line(&mut w, &Response::ShowUi { mode }).await?;
+                m = ui.recv() => if let Ok((mode, panel)) = m {
+                    write_line(&mut w, &Response::ShowUi { mode, panel }).await?;
                 },
                 r = frames.changed(), if want_frames => {
                     if r.is_err() { break }
