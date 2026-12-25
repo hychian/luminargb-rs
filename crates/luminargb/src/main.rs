@@ -558,7 +558,7 @@ fn format_status(s: &Snapshot, night_cap: Option<&NightCap>, minutes_of_day: u32
     } else {
         let total: usize = s.devices.iter().map(|d| d.leds).sum();
         if let Some(e) = &s.config_error {
-            let _ = writeln!(out, " ⚠ config.toml: {e}");
+            let _ = writeln!(out, " ⚠ {e}");
         }
         let _ = writeln!(out, " Dispositivos: {} ({total} LEDs)", s.devices.len());
         for d in &s.devices {

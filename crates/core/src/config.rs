@@ -615,15 +615,26 @@ impl SavedState {
         config_dir().join("state.toml")
     }
 
+    /// Lee `state.toml`; si existe y no se entiende, aparta una copia y devuelve un aviso.
+    /// Si no existe, intenta migrar `last_state.json` de la versión Python.
+    pub fn load_checked(dir: &Path) -> (Self, Option<String>) {
+        let path = dir.join("state.toml");
+        match crate::read_toml_or_set_aside::<SavedState>(&path, true) {
+            crate::TomlLoad::Ok(state) => (state, None),
+            crate::TomlLoad::Missing => (
+                Self::migrate_legacy(&dir.join("last_state.json")).unwrap_or_default(),
+                None,
+            ),
+            crate::TomlLoad::Broken { note, .. } => (
+                Self::migrate_legacy(&dir.join("last_state.json")).unwrap_or_default(),
+                Some(note),
+            ),
+        }
+    }
+
     /// Lee `state.toml`; si no existe, intenta migrar `last_state.json` de la versión Python.
     pub fn load(dir: &Path) -> Self {
-        if let Some(s) = std::fs::read_to_string(dir.join("state.toml"))
-            .ok()
-            .and_then(|s| toml::from_str::<SavedState>(&s).ok())
-        {
-            return s;
-        }
-        Self::migrate_legacy(&dir.join("last_state.json")).unwrap_or_default()
+        Self::load_checked(dir).0
     }
 
     fn migrate_legacy(path: &Path) -> Option<Self> {
@@ -1129,6 +1140,66 @@ value = []
         assert!(problem.unwrap().contains("ventiladores"));
         // El archivo del usuario sigue como estaba, para que lo arregle.
         assert_eq!(std::fs::read_to_string(&path).unwrap(), broken);
+    }
+
+    #[test]
+    fn broken_state_toml_is_set_aside_with_note() {
+        let dir = std::env::temp_dir().join(format!("lumina-state-broken-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Sin archivo: por defecto y sin aviso.
+        let (missing_state, missing_note) = SavedState::load_checked(&dir);
+        assert_eq!(missing_state, SavedState::default());
+        assert!(missing_note.is_none());
+
+        // Archivo válido: carga y sin aviso.
+        let custom_state = SavedState {
+            profile_name: "Mi Luz".into(),
+            ..Default::default()
+        };
+        custom_state.save(&dir).unwrap();
+        let (ok_state, ok_note) = SavedState::load_checked(&dir);
+        assert_eq!(ok_state, custom_state);
+        assert!(ok_note.is_none());
+
+        // Archivo roto: se aparta copia, devuelve por defecto y aviso.
+        let broken_text = "profile_name = \"Mi Luz\"\n[effect\n";
+        let state_path = dir.join("state.toml");
+        std::fs::write(&state_path, broken_text).unwrap();
+
+        let (broken_state, broken_note) = SavedState::load_checked(&dir);
+        assert_eq!(broken_state, SavedState::default());
+        let note = broken_note.expect("debe haber aviso con state.toml roto");
+        assert!(note.contains(".roto-"), "aviso sin copia: {note}");
+
+        let copies: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("state.toml.roto-")
+            })
+            .map(|e| e.path())
+            .collect();
+        assert_eq!(copies.len(), 1);
+        assert_eq!(std::fs::read_to_string(&copies[0]).unwrap(), broken_text);
+        assert_eq!(std::fs::read_to_string(&state_path).unwrap(), broken_text);
+
+        // `SavedState::load` sigue funcionando igual y no repite la copia si es el mismo roto.
+        assert_eq!(SavedState::load(&dir), SavedState::default());
+        let copies_again: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("state.toml.roto-")
+            })
+            .collect();
+        assert_eq!(copies_again.len(), 1);
+
         std::fs::remove_dir_all(&dir).ok();
     }
 }

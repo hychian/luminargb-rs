@@ -37,6 +37,8 @@ pub struct Shared {
     pub cfg: Config,
     /// Último error al recargar `config.toml` en caliente (se expone en `Snapshot`).
     pub config_error: Option<String>,
+    /// Lo que pasó al leer `state.toml` al arrancar, si estaba dañado.
+    pub start_note: Option<String>,
     pub profiles: ProfileStore,
     pub effect: EffectConfig,
     pub profile_name: String,
@@ -142,6 +144,18 @@ pub struct Ctx {
 }
 
 impl Shared {
+    /// Todo lo que el usuario debe saber de sus archivos: `config.toml`, sus escenas y el estado.
+    fn file_problems(&self) -> Option<String> {
+        let all: Vec<&str> = self
+            .config_error
+            .iter()
+            .chain(self.profiles.notes())
+            .chain(&self.start_note)
+            .map(String::as_str)
+            .collect();
+        (!all.is_empty()).then(|| all.join("; "))
+    }
+
     pub fn scene_snapshot(&self) -> SceneSnapshot {
         SceneSnapshot {
             name: self.profile_name.clone(),
@@ -361,7 +375,7 @@ impl Ctx {
             power: s.power.clone(),
             telemetry: s.telemetry.clone(),
             ssh_user: s.cfg.ssh_user(),
-            config_error: s.config_error.clone(),
+            config_error: s.file_problems(),
             device_fps: s.device_fps.clone(),
             events: s.events.active().to_vec(),
             layers: s.layers.clone(),
@@ -1025,7 +1039,11 @@ pub async fn run() -> Result<()> {
     }
     let config_error = problem.or(warnings);
     let profiles = ProfileStore::load(&dir.join("profiles.toml"));
-    let saved = SavedState::load(&dir);
+    let (saved, start_note) = SavedState::load_checked(&dir);
+    for note in profiles.notes().iter().chain(&start_note) {
+        tracing::warn!("[archivos] {note}");
+        spawn::notify("LuminaRGB · Escenas", note);
+    }
     let cfg_events = cfg.events.clone();
 
     let session = bus(zbus::connection::Builder::session(), SESSION_TIMEOUT)
@@ -1044,6 +1062,7 @@ pub async fn run() -> Result<()> {
         state: Mutex::new(Shared {
             cfg,
             config_error,
+            start_note,
             profiles,
             effect: saved.effect.normalized(),
             layers: saved.layers,
@@ -1164,6 +1183,7 @@ pub(crate) mod tests {
         Shared {
             cfg: Config::default(),
             config_error: None,
+            start_note: None,
             profiles: ProfileStore::load(std::path::Path::new("")),
             effect: EffectConfig::default(),
             profile_name: String::new(),
@@ -1473,5 +1493,26 @@ value = []
         let call = client.call_method(None::<&str>, "/x", Some("org.ejemplo.X"), "Nunca", &());
         let res = tokio::time::timeout(Duration::from_secs(3), call).await;
         assert!(res.expect("sin límite de tiempo").is_err());
+    }
+
+    #[test]
+    fn damaged_files_are_reported_together() {
+        let dir = std::env::temp_dir().join(format!("lumina-avisos-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = test_shared();
+        assert_eq!(s.file_problems(), None);
+        std::fs::write(dir.join("profiles.toml"), "roto = [").unwrap();
+        s.profiles = ProfileStore::load(&dir.join("profiles.toml"));
+        s.config_error = Some("config.toml: mal".into());
+        let all = s.file_problems().unwrap();
+        assert!(
+            all.contains("config.toml: mal") && all.contains("profiles.toml"),
+            "{all}"
+        );
+        // Recargar bien config.toml no esconde lo de las escenas.
+        apply_shared_config(&mut s, Config::default());
+        assert!(s.file_problems().unwrap().contains("profiles.toml"));
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
